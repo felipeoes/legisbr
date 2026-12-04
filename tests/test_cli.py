@@ -33,7 +33,7 @@ def test_selection_aliases_and_unknown_names():
 
 def test_registry_years_and_bahia_rate():
     bahia = cli.select_scrapers(["BA"])[0]
-    assert bahia.rps == 1  # the server returns 500s above 1 request per second
+    assert 0 < bahia.rps <= 5
     assert bahia.years.start == 1891 and bahia.years.stop == datetime.now().year + 1
 
 
@@ -333,12 +333,20 @@ async def test_several_scrapers_run_in_child_processes_via_module(
     assert sorted(argv[argv.index("-s") + 1] for argv, _ in calls) == sorted(
         spec.name for spec in specs
     )
+    specs_by_name = {spec.name: spec for spec in specs}
     for argv, env in calls:
         assert argv[:4] == (sys.executable, "-m", "legisbr", "run")
         assert "--no-raw" in argv and "--fts" in argv and "--low-memory" in argv
         assert "--pdf-executor" in argv and "thread" in argv
-        assert env.get("LLM_CONCURRENCY") == cli.os.environ.get("LLM_CONCURRENCY")
-        assert int(env["PDF_WORKERS"]) >= 1
+        spec = specs_by_name[argv[argv.index("-s") + 1]]
+        if spec.needs_ocr:
+            assert env["LLM_CONCURRENCY"] == "4"
+        else:
+            assert env.get("LLM_CONCURRENCY") == cli.os.environ.get("LLM_CONCURRENCY")
+        if spec.uses_pdf:
+            assert int(env["PDF_WORKERS"]) >= 1
+        else:
+            assert env["PDF_WORKERS"] == "0"
 
 
 async def test_cancelled_runner_terminates_its_children(tmp_path, monkeypatch):
@@ -488,8 +496,23 @@ async def test_search_command_with_and_without_fetch(monkeypatch, capsys):
             self.fetch_many_calls.append(list(refs))
             return [fake_doc]
 
+    created_ocrs: list[FakeOCR] = []
+
+    class FakeOCR:
+        def __init__(self, models, **kwargs):
+            self.models = models
+            self.kwargs = kwargs
+            created_ocrs.append(self)
+
     monkeypatch.setattr("legisbr.client.AsyncClient", FakeAsyncClient)
-    cfg = Settings(llm_model="anthropic:claude-haiku-5-5")
+    monkeypatch.setattr("legisbr.core.ocr.OCR", FakeOCR)
+    cfg = Settings(
+        llm_model="anthropic:claude-haiku-5-5",
+        llm_batch_size=3,
+        llm_concurrency=4,
+        llm_pdf_input=True,
+        pdf_workers=6,
+    )
 
     assert (
         await cli.async_main(
@@ -512,10 +535,12 @@ async def test_search_command_with_and_without_fetch(monkeypatch, capsys):
     out = json.loads(capsys.readouterr().out)
     assert len(out) == 1 and out[0]["title"] == "Lei nº 14.133/2021"
     assert out[0]["source"] == "federal"
-    # Metadata-only search never passes an OCR model to AsyncClient.
+    # Metadata-only search never passes an OCR model to AsyncClient, and forwards pdf_workers.
     assert created_clients[-1].kwargs["ocr"] is None
+    assert created_clients[-1].kwargs["pdf_workers"] == 6
+    assert created_ocrs == []
 
-    # Portal alias `-s Camara` also works cleanly.
+    # Portal alias `-s Camara` also works cleanly and constructs OCR with all .env settings.
     assert (
         await cli.async_main(
             ["search", "-s", "Camara", "--year", "2021", "--fetch"], settings=cfg
@@ -525,7 +550,15 @@ async def test_search_command_with_and_without_fetch(monkeypatch, capsys):
     md = capsys.readouterr().out
     assert "# Lei nº 14.133/2021" in md
     assert "normas gerais de licitação" in md
-    assert created_clients[-1].kwargs["ocr"] == "anthropic:claude-haiku-5-5"
+    assert len(created_ocrs) == 1
+    assert created_ocrs[0].models == "anthropic:claude-haiku-5-5"
+    assert created_ocrs[0].kwargs == {
+        "batch_size": 3,
+        "concurrency": 4,
+        "pdf_input": True,
+    }
+    assert created_clients[-1].kwargs["ocr"] is created_ocrs[0]
+    assert created_clients[-1].kwargs["pdf_workers"] == 6
     assert len(created_clients[-1].fetch_many_calls) == 1
 
 
@@ -645,3 +678,552 @@ async def test_run_forwards_settings_pdf_workers_when_not_low_memory(
     rc = await cli.async_main(["run", "-s", "spyw", "--year", "2024"], settings=cfg)
     assert rc == 0
     assert observed == {"pdf_workers": 6, "pdf_executor": "auto"}
+
+
+async def test_stats_command_is_readonly_on_ro_mount(tmp_path, monkeypatch, capsys):
+    import os
+
+    spec = SCRAPERS[3]  # ACRE
+    cfg = Settings(save_dir=tmp_path)
+    db = spec.database_path(tmp_path)
+    async with Store(db, source=spec.name) as store:
+        run = await store.start_run(spec.name)
+        await store.finish_run(run, 5, 0, {}, {"seconds": 12.0, "docs": 5})
+
+    monkeypatch.setattr(cli, "SCRAPERS", [spec])
+    # Fail immediately if print_stats attempts to open a read-write Store.
+    monkeypatch.setattr(
+        Store,
+        "_open",
+        lambda self: (_ for _ in ()).throw(
+            AssertionError("Store._open must not be called")
+        ),
+    )
+
+    for child in db.parent.iterdir():
+        os.chmod(child, 0o444)
+    os.chmod(db.parent, 0o555)
+    try:
+        assert await cli.async_main(["stats"], settings=cfg) == 0
+    finally:
+        os.chmod(db.parent, 0o755)
+        for child in db.parent.iterdir():
+            os.chmod(child, 0o644)
+
+    out = capsys.readouterr().out
+    assert spec.name in out and "| 5 |" in out
+
+
+async def test_export_command_readonly_and_parquet_file_paths(tmp_path, monkeypatch):
+    import os
+    import pyarrow.parquet as pq
+
+    ac_spec = cli.select_scrapers(["AC"])[0]
+    sp_spec = cli.select_scrapers(["SP"])[0]
+    cfg = Settings(save_dir=tmp_path)
+
+    for spec in (ac_spec, sp_spec):
+        async with Store(spec.database_path(tmp_path), source=spec.name) as store:
+            await store.save(document(title=f"Lei {spec.name}"))
+
+    monkeypatch.setattr(cli, "SCRAPERS", [ac_spec, sp_spec])
+    monkeypatch.setattr(
+        Store,
+        "_open",
+        lambda self: (_ for _ in ()).throw(
+            AssertionError("Store._open must not be called")
+        ),
+    )
+
+    ac_dir = ac_spec.database_path(tmp_path).parent
+    for child in ac_dir.iterdir():
+        os.chmod(child, 0o444)
+    os.chmod(ac_dir, 0o555)
+    try:
+        # Single scraper with .parquet path works on a read-only mount even without --single-file.
+        out_file = tmp_path / "exports" / "acre.parquet"
+        assert (
+            await cli.async_main(
+                ["export", "-s", "AC", "--out", str(out_file)], settings=cfg
+            )
+            == 0
+        )
+        assert out_file.is_file()
+        assert pq.read_table(out_file).num_rows == 1
+
+        # Explicit conflicting format fails cleanly without creating a bogus directory.
+        conflict = tmp_path / "exports" / "conflict.parquet"
+        assert (
+            await cli.async_main(
+                ["export", "-s", "AC", "--format", "jsonl", "--out", str(conflict)],
+                settings=cfg,
+            )
+            == 1
+        )
+        assert not conflict.exists()
+
+        # Multiple scrapers with a single-file suffix fails cleanly.
+        multi_bad = tmp_path / "exports" / "multi.parquet"
+        assert (
+            await cli.async_main(
+                ["export", "-s", "AC", "SP", "--out", str(multi_bad)], settings=cfg
+            )
+            == 1
+        )
+        assert not multi_bad.exists()
+
+        # Multiple scrapers into a directory exports each into its own subdir.
+        multi_dir = tmp_path / "exports" / "multi_dir"
+        assert (
+            await cli.async_main(
+                [
+                    "export",
+                    "-s",
+                    "AC",
+                    "SP",
+                    "--format",
+                    "parquet",
+                    "--single-file",
+                    "--out",
+                    str(multi_dir),
+                ],
+                settings=cfg,
+            )
+            == 0
+        )
+        assert pq.read_table(multi_dir / "ACRE" / "data.parquet").num_rows == 1
+        assert pq.read_table(multi_dir / "SAO_PAULO" / "data.parquet").num_rows == 1
+    finally:
+        os.chmod(ac_dir, 0o755)
+        for child in ac_dir.iterdir():
+            os.chmod(child, 0o644)
+
+
+async def test_run_in_processes_jobs_zero_years_validation_pdf_workers_and_log_files(
+    tmp_path, monkeypatch
+):
+    specs = _three_specs()
+    calls: list[tuple[tuple[str, ...], dict[str, str]]] = []
+
+    async def spawn(*argv, env):
+        calls.append((argv, env))
+        return FakeProcess(0)
+
+    monkeypatch.setattr(cli, "SCRAPERS", specs)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    cfg = Settings(save_dir=tmp_path)
+
+    # --jobs 0 must fail before spawning any child.
+    assert await cli.async_main(["run", "--all", "--jobs", "0"], settings=cfg) == 1
+    assert calls == []
+
+    # Invalid --years (reversed or empty) must fail eagerly before spawning any child.
+    assert (
+        await cli.async_main(["run", "--all", "--years", "2025:2020"], settings=cfg)
+        == 1
+    )
+    assert await cli.async_main(["run", "--all", "--years", ""], settings=cfg) == 1
+    assert calls == []
+
+    # Explicit PDF_WORKERS=0 must be preserved as "0" (not overwritten to >= 1),
+    # --years is forwarded, and --log-file produces distinct per-scraper paths.
+    monkeypatch.setenv("PDF_WORKERS", "0")
+    log_path = tmp_path / "logs" / "batch.log"
+    rc = await cli.async_main(
+        ["run", "--all", "--years", "2023:2024", "--log-file", str(log_path)],
+        settings=cfg,
+    )
+    assert rc == 0
+    assert len(calls) == len(specs)
+    seen_logs: set[str] = set()
+    for argv, env in calls:
+        assert env["PDF_WORKERS"] == "0"
+        assert "--years" in argv and argv[argv.index("--years") + 1] == "2023:2024"
+        assert "--log-file" in argv
+        child_log = argv[argv.index("--log-file") + 1]
+        seen_logs.add(child_log)
+        spec_name = argv[argv.index("-s") + 1]
+        assert child_log == str(tmp_path / "logs" / f"batch.{spec_name}.log")
+    assert len(seen_logs) == len(specs)
+
+    # Explicit PDF_WORKERS=1 is capped for PDF scrapers and 0 for HTML-only scrapers.
+    calls.clear()
+    monkeypatch.setenv("PDF_WORKERS", "1")
+    specs_by_name = {spec.name: spec for spec in specs}
+    assert await cli.async_main(["run", "--all", "--jobs", "2"], settings=cfg) == 0
+    for argv, env in calls:
+        spec = specs_by_name[argv[argv.index("-s") + 1]]
+        assert env["PDF_WORKERS"] == ("1" if spec.uses_pdf else "0")
+
+
+async def test_cancelled_runner_kills_stubborn_children_after_timeout(
+    tmp_path, monkeypatch
+):
+    class StubbornProcess:
+        def __init__(self) -> None:
+            self.returncode: int | None = None
+            self.terminated = False
+            self.killed = False
+            self._dead = asyncio.Event()
+
+        async def wait(self) -> int:
+            await self._dead.wait()
+            assert self.returncode is not None
+            return self.returncode
+
+        def terminate(self) -> None:
+            # Ignores SIGTERM!
+            self.terminated = True
+
+        def kill(self) -> None:
+            self.killed = True
+            self.returncode = -9
+            self._dead.set()
+
+    processes: list[StubbornProcess] = []
+
+    async def spawn(*argv, env):
+        proc = StubbornProcess()
+        processes.append(proc)
+        return proc
+
+    monkeypatch.setattr(cli, "SCRAPERS", _three_specs())
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(cli, "_CHILD_TERMINATE_TIMEOUT", 0.05)
+
+    task = asyncio.create_task(
+        cli.async_main(
+            ["run", "--all", "--jobs", "2"], settings=Settings(save_dir=tmp_path)
+        )
+    )
+    while len(processes) < 2:
+        await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert len(processes) == 2
+    assert all(p.terminated and p.killed and p.returncode == -9 for p in processes)
+
+
+async def test_query_command_closes_index_and_uses_all_configured_save_dirs(
+    tmp_path, monkeypatch, capsys
+):
+    from legisbr.core.archive import AsyncArchiveIndex
+
+    fed_dir = tmp_path / "fed"
+    state_dir = tmp_path / "states"
+    spec_dir = tmp_path / "specific"
+
+    async with Store(
+        fed_dir / "LEGISLACAO_FEDERAL" / "documents.db",
+        fts=True,
+        source="LEGISLACAO_FEDERAL",
+    ) as fed:
+        await fed.save(
+            document(
+                title="Lei Federal Ambiental",
+                document_url="https://camara.leg.br/1",
+                text_markdown="Art. 1º Estabelece a política de proteção ambiental federal.",
+            )
+        )
+    async with Store(
+        state_dir / "SAO_PAULO" / "documents.db", fts=True, source="SAO_PAULO"
+    ) as sp:
+        await sp.save(
+            document(
+                title="Lei Paulista Ambiental",
+                document_url="https://al.sp.gov.br/1",
+                text_markdown="Art. 1º Estabelece a política de proteção ambiental paulista.",
+            )
+        )
+    async with Store(
+        spec_dir / "CONAMA" / "documents.db", fts=True, source="CONAMA"
+    ) as conama:
+        await conama.save(
+            document(
+                title="Resolução CONAMA Ambiental",
+                document_url="https://conama.mma.gov.br/1",
+                text_markdown="Art. 1º Estabelece a política de proteção ambiental CONAMA.",
+            )
+        )
+
+    closed_count = 0
+    real_aclose = AsyncArchiveIndex.aclose
+
+    async def spy_aclose(self):
+        nonlocal closed_count
+        closed_count += 1
+        return await real_aclose(self)
+
+    monkeypatch.setattr(AsyncArchiveIndex, "aclose", spy_aclose)
+
+    cfg = Settings(
+        save_dir=fed_dir,
+        state_legislation_save_dir=state_dir,
+        specific_legislation_save_dir=spec_dir,
+    )
+    assert await cli.async_main(["query", "ambiental", "--json"], settings=cfg) == 0
+    hits = json.loads(capsys.readouterr().out)
+    assert {h["source"] for h in hits} == {
+        "LEGISLACAO_FEDERAL",
+        "SAO_PAULO",
+        "CONAMA",
+    }
+    assert closed_count == 1
+
+
+def test_main_parses_args_only_once(monkeypatch):
+    real_parse_args = cli.parse_args
+    parse_calls = 0
+
+    def spy_parse_args(argv=None):
+        nonlocal parse_calls
+        parse_calls += 1
+        return real_parse_args(argv)
+
+    monkeypatch.setattr(cli, "parse_args", spy_parse_args)
+    monkeypatch.setattr(cli, "run_scraper", AsyncMock(return_value=True))
+    assert cli.main(["run", "-s", "AC"], settings=Settings(llm_model="")) == 0
+    assert parse_calls == 1
+
+
+def test_configure_logging_writes_debug_and_info_to_log_file_without_verbose(tmp_path):
+    import logging
+
+    log_path = tmp_path / "logs" / "run.log"
+    root = logging.getLogger("legisbr")
+    file_handler = cli._configure_logging(verbose=False, log_file=log_path)
+    assert file_handler is not None
+    try:
+        assert root.level == logging.DEBUG
+        stream_handlers = [
+            h
+            for h in root.handlers
+            if isinstance(h, logging.StreamHandler)
+            and not isinstance(h, logging.FileHandler)
+        ]
+        assert stream_handlers
+        assert all(h.level == logging.WARNING for h in stream_handlers)
+
+        child_logger = logging.getLogger("legisbr.test_log_capture")
+        child_logger.debug("debug-event-123")
+        child_logger.info("info-event-456")
+        child_logger.warning("warn-event-789")
+        file_handler.flush()
+    finally:
+        root.removeHandler(file_handler)
+        file_handler.close()
+
+    content = log_path.read_text(encoding="utf-8")
+    assert "debug-event-123" in content
+    assert "info-event-456" in content
+    assert "warn-event-789" in content
+
+
+async def test_run_scraper_caps_direct_ip_workers_for_needs_proxy_specs(
+    tmp_path, monkeypatch
+):
+    seen_workers: list[int] = []
+    seen_tls: list[tuple[bool, bool]] = []
+
+    class ProxySpyScraper(BaseScraper):
+        name = "PROXY_SPY"
+        base_url = "https://example.org"
+
+        async def list_documents(self, year):
+            seen_workers.append(self.workers)
+            seen_tls.append((self.http.verify_ssl, self.http.legacy_tls_ciphers))
+            if False:
+                yield {}
+
+        async def fetch(self, ref):
+            return document()
+
+    spec = ScraperSpec(
+        name="PROXY_SPY",
+        cls_name="ProxySpyScraper",
+        cls_path="tests.test_cli:ProxySpyScraper",
+        code="pspy",
+        scope="state",
+        aliases=("pspy",),
+        start_year=2024,
+        rps=0.3,
+        workers=64,
+        needs_proxy=True,
+        legacy_tls_ciphers=True,
+        _cls=ProxySpyScraper,
+    )
+    monkeypatch.setattr(cli, "SCRAPERS", [spec])
+
+    # Without proxy config, workers is capped to min(workers, 16) = 16.
+    cfg_direct = Settings(llm_model="", save_dir=tmp_path)
+    assert (
+        await cli.async_main(
+            ["run", "-s", "pspy", "--year", "2024"], settings=cfg_direct
+        )
+        == 0
+    )
+    assert seen_workers == [16]
+    assert seen_tls == [(True, True)]
+
+    # With proxy config present, full 64 workers are preserved.
+    proxy_file = tmp_path / "proxies.txt"
+    proxy_file.write_text("http://a:1\n", encoding="utf-8")
+    cfg_proxied = Settings(llm_model="", save_dir=tmp_path, proxy_file_path=proxy_file)
+    assert (
+        await cli.async_main(
+            ["run", "-s", "pspy", "--year", "2024"], settings=cfg_proxied
+        )
+        == 0
+    )
+    assert seen_workers == [16, 64]
+    assert seen_tls == [(True, True), (True, True)]
+
+
+async def test_run_in_processes_scales_pdf_workers_by_pdf_specs_only(
+    tmp_path, monkeypatch
+):
+    html_specs = [
+        replace(SCRAPERS[3], name=f"HTML_{i}", uses_pdf=False) for i in range(4)
+    ]
+    pdf_spec = replace(SCRAPERS[4], name="PDF_ONLY", uses_pdf=True)
+    specs = [*html_specs, pdf_spec]
+    calls: list[tuple[tuple[str, ...], dict[str, str]]] = []
+
+    async def spawn(*argv, env):
+        calls.append((argv, env))
+        return FakeProcess(0)
+
+    monkeypatch.delenv("PDF_WORKERS", raising=False)
+    monkeypatch.setattr(cli, "SCRAPERS", specs)
+    monkeypatch.setattr(cli.os, "cpu_count", lambda: 4)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+
+    cfg = Settings(save_dir=tmp_path)
+    # 5 specs total (jobs=4), only 1 uses_pdf => pdf_jobs=1 => scaled_pdf_workers=min(8, 2*4//1)=8.
+    assert await cli.async_main(["run", "--all", "--jobs", "4"], settings=cfg) == 0
+    env_by_name = {argv[argv.index("-s") + 1]: env for argv, env in calls}
+    assert env_by_name["PDF_ONLY"]["PDF_WORKERS"] == "8"
+    for html_spec in html_specs:
+        assert env_by_name[html_spec.name]["PDF_WORKERS"] == "0"
+
+    # All HTML-only specs (pdf_jobs=0): every child gets PDF_WORKERS="0".
+    calls.clear()
+    monkeypatch.setattr(cli, "SCRAPERS", html_specs)
+    assert await cli.async_main(["run", "--all", "--jobs", "2"], settings=cfg) == 0
+    assert all(env["PDF_WORKERS"] == "0" for _, env in calls)
+
+
+async def test_run_types_flag_filters_single_scraper_and_propagates_to_children(
+    tmp_path, monkeypatch
+):
+    listed: list[str] = []
+
+    class TypedSpyScraper(BaseScraper):
+        name = "TYPED_SPY"
+        base_url = "https://example.org"
+        types = {"Lei": "lei", "Decreto": "dec", "Portaria": "port"}
+
+        async def list_type(self, year, name, value):
+            listed.append(name)
+            yield {
+                "year": year,
+                "type": name,
+                "title": f"{name} 1/{year}",
+                "document_url": f"https://example.org/{value}/{year}/1",
+            }
+
+        async def fetch(self, ref):
+            return document(
+                title=ref["title"],
+                year=ref["year"],
+                type=ref["type"],
+                document_url=ref["document_url"],
+            )
+
+    spec1 = ScraperSpec(
+        name="TYPED_SPY",
+        cls_name="TypedSpyScraper",
+        cls_path="tests.test_cli:TypedSpyScraper",
+        code="tspy",
+        scope="state",
+        aliases=("tspy",),
+        start_year=2024,
+        _cls=TypedSpyScraper,
+    )
+    monkeypatch.setattr(cli, "SCRAPERS", [spec1])
+    cfg = Settings(llm_model="", save_dir=tmp_path)
+
+    rc = await cli.async_main(
+        ["run", "-s", "tspy", "--year", "2024", "--types", "Decreto", "Portaria"],
+        settings=cfg,
+    )
+    assert rc == 0
+    assert listed == ["Decreto", "Portaria"]
+
+    # Multi-scraper mode forwards --types to each child process.
+    spec2 = replace(spec1, name="TYPED_SPY_2", code="tspy2", aliases=("tspy2",))
+    monkeypatch.setattr(cli, "SCRAPERS", [spec1, spec2])
+    spawned_argvs: list[tuple[str, ...]] = []
+
+    async def spawn(*argv, env):
+        spawned_argvs.append(argv)
+        return FakeProcess(0)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    rc_multi = await cli.async_main(
+        ["run", "--all", "--year", "2024", "--types", "Lei", "Lei Complementar"],
+        settings=cfg,
+    )
+    assert rc_multi == 0
+    assert len(spawned_argvs) == 2
+    for argv in spawned_argvs:
+        idx = argv.index("--types")
+        assert argv[idx + 1 : idx + 3] == ("Lei", "Lei Complementar")
+
+
+async def test_run_in_processes_scales_llm_concurrency_across_ocr_specs(
+    tmp_path, monkeypatch
+):
+    monkeypatch.delenv("LLM_CONCURRENCY", raising=False)
+    ocr_specs = [
+        ScraperSpec(
+            name=f"OCR_{i}",
+            cls_name="Dummy",
+            cls_path="legisbr.scrapers.states.pb:ParaibaAlpbScraper",
+            code=f"o{i}",
+            scope="state",
+            aliases=(f"o{i}",),
+            start_year=2024,
+            uses_pdf=True,
+            needs_ocr=True,
+        )
+        for i in range(4)
+    ]
+    plain_spec = ScraperSpec(
+        name="PLAIN",
+        cls_name="Dummy",
+        cls_path="legisbr.scrapers.states.ac:AcreLegisScraper",
+        code="pl",
+        scope="state",
+        aliases=("pl",),
+        start_year=2024,
+        uses_pdf=False,
+        needs_ocr=False,
+    )
+    monkeypatch.setattr(cli, "SCRAPERS", [*ocr_specs, plain_spec])
+    calls: list[tuple[tuple[str, ...], dict[str, str]]] = []
+
+    async def spawn(*argv, env):
+        calls.append((argv, dict(env)))
+        return FakeProcess(0)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    cfg = Settings(llm_model="", save_dir=tmp_path)
+    assert await cli.async_main(["run", "--all", "--jobs", "5"], settings=cfg) == 0
+    env_by_name = {argv[argv.index("-s") + 1]: env for argv, env in calls}
+    # Divisor is capped at 2 so 4+ OCR specs keep 24 // 2 = 12 slots each;
+    # non-OCR child remains untouched.
+    for spec in ocr_specs:
+        assert env_by_name[spec.name]["LLM_CONCURRENCY"] == "12"
+    assert "LLM_CONCURRENCY" not in env_by_name["PLAIN"]

@@ -5,25 +5,101 @@ import json
 import logging
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import aiohttp
 
 logger = logging.getLogger(__name__)
 
-
-def _parse_proxy_list(content: str) -> list[str]:
-    """Parse proxy list from text content (JSON with 'proxies' key or newline-separated)."""
-    try:
-        data = json.loads(content)
-        if isinstance(data, dict) and "proxies" in data:
-            return [p.strip() for p in data["proxies"] if p.strip()]
-    except (ValueError, TypeError):
-        pass
-    return [p.strip() for p in content.splitlines() if p.strip()]
+_ALLOWED_PROXY_SCHEMES = frozenset(
+    {"http", "https", "socks4", "socks4a", "socks5", "socks5h"}
+)
+_ENDPOINT_TIMEOUT = aiohttp.ClientTimeout(total=15)
 
 
 def _with_scheme(proxy: str) -> str:
     return proxy if "://" in proxy else f"http://{proxy}"
+
+
+def _normalize_proxy(raw: str) -> str | None:
+    """Validate and normalize a single proxy entry, returning None if malformed."""
+    text = raw.strip()
+    if not text or text.startswith("#") or any(ch.isspace() for ch in text):
+        return None
+    has_scheme = "://" in text
+    candidate = _with_scheme(text)
+    try:
+        parsed = urlsplit(candidate)
+        port = parsed.port
+    except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    if scheme not in _ALLOWED_PROXY_SCHEMES or not parsed.hostname:
+        return None
+    if port is not None and not (1 <= port <= 65535):
+        return None
+    if not has_scheme and port is None:
+        return None
+    return f"{scheme}://{candidate.split('://', 1)[1]}"
+
+
+def _parse_proxy_list(content: str) -> list[str]:
+    """Parse, validate, and deduplicate proxies from JSON or newline-separated text."""
+    stripped = content.strip()
+    if not stripped:
+        return []
+    raw_items: list[str] | None = None
+    if stripped[0] in ("{", "["):
+        try:
+            data = json.loads(stripped)
+        except ValueError:
+            data = None
+        if isinstance(data, list):
+            raw_items = [item for item in data if isinstance(item, str)]
+        elif isinstance(data, dict):
+            proxies_val = data.get("proxies")
+            if isinstance(proxies_val, list):
+                raw_items = [item for item in proxies_val if isinstance(item, str)]
+            else:
+                return []
+        elif data is not None:
+            return []
+    if raw_items is None:
+        raw_items = content.splitlines()
+
+    seen: set[str] = set()
+    normalized: list[str] = []
+    for item in raw_items:
+        proxy = _normalize_proxy(item)
+        if proxy and proxy not in seen:
+            seen.add(proxy)
+            normalized.append(proxy)
+    return normalized
+
+
+def _redact_endpoint(endpoint: str) -> str:
+    """Return only the endpoint hostname (never credentials, paths, or query tokens)."""
+    try:
+        return urlsplit(endpoint).hostname or "endpoint"
+    except ValueError:
+        return "endpoint"
+
+
+def _safe_endpoint_error(exc: Exception, endpoint: str, label: str) -> str:
+    msg = str(exc) or type(exc).__name__
+    msg = msg.replace(endpoint, label)
+    try:
+        parts = urlsplit(endpoint)
+        for secret in (
+            parts.password,
+            parts.query,
+            parts.path if parts.path not in ("", "/") else None,
+        ):
+            if secret and secret in msg:
+                msg = msg.replace(secret, "***")
+    except ValueError:
+        pass
+    return msg
 
 
 class ProxyService:
@@ -42,6 +118,7 @@ class ProxyService:
         self.proxies: list[str] = []
         self._loaded = False
         self._last_loaded = 0.0
+        self._next_reload = 0.0
         self._load_lock = asyncio.Lock()
         self._session: aiohttp.ClientSession | None = None
         # Failed proxies rest until this time.monotonic(); free proxies flap.
@@ -54,65 +131,92 @@ class ProxyService:
         When both 'file_path' and 'endpoint' are configured, proxies from both
         sources are combined and deduplicated.
         """
-        current_time = time.time()
-        ttl = self.config.get("ttl", 60)
-        if self._loaded and current_time - self._last_loaded < ttl:
+        now = time.monotonic()
+        if self._loaded and now < self._next_reload:
             return
         async with self._load_lock:
-            current_time = time.time()
-            if self._loaded and current_time - self._last_loaded < ttl:
+            now = time.monotonic()
+            ttl = self.config.get("ttl", 60)
+            if self._loaded and now < self._next_reload:
                 return
             logger.debug("Reloading proxies...")
             file_path = self.config.get("file_path")
             endpoint = self.config.get("endpoint")
             all_proxies: list[str] = []
             sources: list[str] = []
+            succeeded_sources = 0
             if file_path:
                 try:
                     content = await asyncio.to_thread(
                         Path(file_path).read_text, encoding="utf-8"
                     )
-                    file_proxies = [
-                        p.strip() for p in content.splitlines() if p.strip()
-                    ]
+                    file_proxies = _parse_proxy_list(content)
                     all_proxies.extend(file_proxies)
                     sources.append(f"file ({len(file_proxies)})")
+                    succeeded_sources += 1
                 except Exception as e:
                     logger.error(f"Failed to load proxies from {file_path}: {e}")
             if endpoint:
+                endpoint_label = _redact_endpoint(endpoint)
                 try:
                     if self._session is None or self._session.closed:
                         self._session = aiohttp.ClientSession()
-                    async with self._session.get(endpoint) as response:
+                    async with self._session.get(
+                        endpoint, timeout=_ENDPOINT_TIMEOUT
+                    ) as response:
                         if response.status == 200:
                             content = await response.text()
                             endpoint_proxies = _parse_proxy_list(content)
                             all_proxies.extend(endpoint_proxies)
                             sources.append(f"endpoint ({len(endpoint_proxies)})")
+                            succeeded_sources += 1
                         else:
                             logger.error(
-                                f"Failed to load proxies from endpoint {endpoint}: HTTP {response.status}"
+                                "Failed to load proxies from endpoint %s: HTTP %s",
+                                endpoint_label,
+                                response.status,
                             )
                 except Exception as e:
-                    logger.error(f"Failed to load proxies from {endpoint}: {e}")
-            if not file_path and (not endpoint):
+                    logger.error(
+                        "Failed to load proxies from endpoint %s: %s",
+                        endpoint_label,
+                        _safe_endpoint_error(e, endpoint, endpoint_label),
+                    )
+
+            now_after = time.monotonic()
+            if not file_path and not endpoint:
                 logger.warning("No 'file_path' or 'endpoint' provided in proxy_config.")
-            seen: set[str] = set()
-            unique_proxies: list[str] = []
-            for p in all_proxies:
-                if p not in seen:
-                    seen.add(p)
-                    unique_proxies.append(p)
-            self.proxies = unique_proxies
-            if self.proxies:
-                source_str = " + ".join(sources)
-                logger.info(
-                    f"Loaded {len(self.proxies)} unique proxies from {source_str}."
-                )
+                self._loaded = True
+                self._last_loaded = now_after
+                self._next_reload = now_after + ttl
+                return
+
+            if succeeded_sources > 0:
+                unique_proxies = list(dict.fromkeys(all_proxies))
+                self.proxies = unique_proxies
+                active_set = set(unique_proxies)
+                self._resting = {
+                    p: until
+                    for p, until in self._resting.items()
+                    if p in active_set and until > now_after
+                }
+                if self.proxies:
+                    source_str = " + ".join(sources)
+                    logger.info(
+                        f"Loaded {len(self.proxies)} unique proxies from {source_str}."
+                    )
+                else:
+                    logger.warning("No proxies loaded.")
+                self._loaded = True
+                self._last_loaded = now_after
+                self._next_reload = now_after + ttl
             else:
-                logger.warning("No proxies loaded.")
-            self._loaded = True
-            self._last_loaded = current_time
+                # Transient reload failure: keep previous pool and retry sooner.
+                self._resting = {
+                    p: until for p, until in self._resting.items() if until > now_after
+                }
+                self._loaded = True
+                self._next_reload = now_after + min(ttl, 10)
 
     async def get_proxy(self) -> str | None:
         """Next live proxy in turn (e.g. 'http://ip:port'), or None when none is left.
@@ -132,6 +236,7 @@ class ProxyService:
 
     def suspend(self, proxy: str, seconds: float, reason: str) -> None:
         """Take a failed or blocked proxy out of rotation for a while."""
+        proxy = _with_scheme(proxy.strip())
         now = time.monotonic()
         self._resting[proxy] = now + seconds
         listed = [_with_scheme(p) for p in self.proxies]

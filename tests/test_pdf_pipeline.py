@@ -289,3 +289,88 @@ def test_c1_control_characters_become_their_windows_1252_meaning():
     assert clean_markdown("XII \x96 elaborar \x93Regimento\x94\x81") == (
         "XII – elaborar “Regimento”"
     )
+
+
+def _make_zip(files: dict[str, bytes | str]) -> bytes:
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        for name, content in files.items():
+            archive.writestr(name, content)
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        (b"\xef\xbb\xbf  \r\n%PDF-1.7 ...", ".pdf"),
+        (b"  %PDF-1.4 ...", ".pdf"),
+        (b"\xef\xbb\xbf<!DOCTYPE html><html><body>x</body></html>", ".html"),
+        (b" \t\r\n\xef\xbb\xbf<html><body>x</body></html>", ".html"),
+        (
+            b'<?xml version="1.0" encoding="utf-8"?>\n<!DOCTYPE html><html><body>x</body></html>',
+            ".html",
+        ),
+        (b'<?xml version="1.0"?><norma><artigo>1</artigo></norma>', None),
+        (
+            _make_zip(
+                {
+                    "mimetype": "application/vnd.oasis.opendocument.text",
+                    "content.xml": "<office:document-content/>",
+                }
+            ),
+            ".odt",
+        ),
+        (_make_zip({"xl/workbook.xml": "<workbook/>"}), ".xlsx"),
+        (_make_zip({"readme.txt": "hello"}), ".zip"),
+    ],
+    ids=[
+        "pdf-bom-ws",
+        "pdf-ws",
+        "html-bom-doctype",
+        "html-ws-bom",
+        "xhtml-xml-decl",
+        "plain-xml",
+        "odt",
+        "xlsx",
+        "generic-zip",
+    ],
+)
+def test_sniff_extension_bom_offset_pdf_xhtml_and_zip_variants(content, expected):
+    from legisbr.core.convert import is_pdf, sniff_extension
+
+    assert sniff_extension(content) == expected
+    if expected == ".pdf":
+        assert is_pdf(content) is True
+
+
+async def test_bytes_to_markdown_strips_leading_bom_whitespace_before_pdf_and_rejects_non_docx_zips():
+    from legisbr.core.convert import bytes_to_markdown
+
+    raw_pdf = _make_digital_pdf(
+        "Art. 1º Norma estadual servida com BOM antes do cabeçalho PDF. " * 4
+    )
+    prefixed = b"\xef\xbb\xbf \r\n" + raw_pdf
+    md = await bytes_to_markdown(
+        prefixed, "application/pdf", "https://x.org/a.pdf", None
+    )
+    assert "Art. 1º" in md
+
+    for label, payload in [
+        (
+            "odt",
+            _make_zip(
+                {
+                    "mimetype": "application/vnd.oasis.opendocument.text",
+                    "content.xml": "<office:document-content/>",
+                }
+            ),
+        ),
+        ("xlsx", _make_zip({"xl/workbook.xml": "<workbook/>"})),
+        ("zip", _make_zip({"file.txt": "abc"})),
+    ]:
+        with pytest.raises(ValueError, match="Unsupported"):
+            await bytes_to_markdown(
+                payload, "application/octet-stream", f"https://x.org/a.{label}", None
+            )

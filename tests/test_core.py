@@ -152,6 +152,17 @@ class TestBaseScraperHelpers:
 
         assert detect_extension("application/octet-stream") == ".bin"
 
+    def test_detect_extension_msword_vs_docx(self):
+        from legisbr.core.convert import detect_extension
+
+        assert detect_extension("application/msword") == ".doc"
+        assert (
+            detect_extension(
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            )
+            == ".docx"
+        )
+
     def test_valid_markdown_empty(self):
         from legisbr.core.convert import valid_markdown
 
@@ -211,11 +222,41 @@ class TestBaseScraperHelpers:
 
     def test_clean_markdown_normalizes_nbsp_and_strips_soft_hyphen(self):
         from legisbr.core.convert import clean_markdown
+        from legisbr.core.pdf import _clean_markdown as pdf_clean_markdown
 
-        result = clean_markdown("Adminis\u00adtrativo\u00a0Art.\u00a01º")
-        assert result == "Administrativo Art. 1º"
-        assert "\u00a0" not in result
-        assert "\u00ad" not in result
+        raw = "Adminis\u00adtrativo\u00a0Art.\u00a01º"
+        for fn in (clean_markdown, pdf_clean_markdown):
+            result = fn(raw)
+            assert result == "Administrativo Art. 1º"
+            assert "\u00a0" not in result
+            assert "\u00ad" not in result
+
+    def test_clean_markdown_preserves_hyperlinked_base64_images_and_is_linear(self):
+        import time
+
+        from legisbr.core.convert import clean_markdown
+        from legisbr.core.pdf import _clean_markdown as pdf_clean_markdown
+
+        img_md = "![brasao](data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==)"
+        linked = f"Antes [{img_md}](https://example.org/zoom) e [Art. 1º](https://example.org/1)"
+        for fn in (clean_markdown, pdf_clean_markdown):
+            cleaned = fn(linked)
+            assert cleaned == f"Antes {img_md} e Art. 1º"
+
+        # Many unclosed '[' must not trigger quadratic regex backtracking.
+        adversarial = "[" * 20_000 + "](https://example.org)"
+        t0 = time.perf_counter()
+        out = clean_markdown(adversarial)
+        assert time.perf_counter() - t0 < 0.5
+        assert out.startswith("[")
+
+    def test_shared_markdown_helper_is_stdlib_only(self):
+        import legisbr.core._markdown as md_mod
+
+        assert md_mod.clean_md_tag("```md\n# Title\n```") == "# Title"
+        assert md_mod.clean_markdown_core("a\u00a0b\u00adc") == "a b" + "c"
+        ok, reason = md_mod.valid_markdown_core("short", min_length=50)
+        assert not ok and "too short" in reason
 
 
 class TestHtmlConversionFixes:

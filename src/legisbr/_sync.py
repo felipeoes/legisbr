@@ -49,59 +49,61 @@ class _LoopThread:
     def is_closed(self) -> bool:
         return self._closed
 
-    def _ensure_started(self) -> asyncio.AbstractEventLoop:
-        loop = self._loop
-        if loop is not None and not self._closed:
-            return loop
-        with self._lock:
-            if self._closed:
-                raise RuntimeError("Client is closed")
-            if self._loop is not None:
-                return self._loop
+    def is_on_loop_thread(self) -> bool:
+        thread = self._thread
+        return thread is not None and threading.current_thread() is thread
 
-            ready = threading.Event()
-            holder: list[asyncio.AbstractEventLoop] = []
-
-            def _run() -> None:
-                ev_loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(ev_loop)
-                holder.append(ev_loop)
-                ready.set()
-                try:
-                    ev_loop.run_forever()
-                finally:
-                    try:
-                        _cancel_all_tasks(ev_loop)
-                        ev_loop.run_until_complete(ev_loop.shutdown_asyncgens())
-                        ev_loop.run_until_complete(ev_loop.shutdown_default_executor())
-                    finally:
-                        asyncio.set_event_loop(None)
-                        ev_loop.close()
-
-            thread = threading.Thread(target=_run, name=self._name, daemon=True)
-            thread.start()
-            ready.wait()
-            self._loop = holder[0]
-            self._thread = thread
+    def _ensure_started_locked(self) -> asyncio.AbstractEventLoop:
+        if self._closed:
+            raise RuntimeError("Client is closed")
+        if self._loop is not None:
             return self._loop
+
+        ready = threading.Event()
+        holder: list[asyncio.AbstractEventLoop] = []
+
+        def _run() -> None:
+            ev_loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(ev_loop)
+            holder.append(ev_loop)
+            ready.set()
+            try:
+                ev_loop.run_forever()
+            finally:
+                try:
+                    _cancel_all_tasks(ev_loop)
+                    ev_loop.run_until_complete(ev_loop.shutdown_asyncgens())
+                    ev_loop.run_until_complete(ev_loop.shutdown_default_executor())
+                finally:
+                    asyncio.set_event_loop(None)
+                    ev_loop.close()
+
+        thread = threading.Thread(target=_run, name=self._name, daemon=True)
+        thread.start()
+        ready.wait()
+        self._loop = holder[0]
+        self._thread = thread
+        return self._loop
 
     def start_future(
         self, coro: Coroutine[Any, Any, _T]
     ) -> concurrent.futures.Future[_T]:
         """Schedule *coro* on the private loop and return its concurrent Future."""
         try:
-            loop = self._ensure_started()
-        except BaseException:
-            coro.close()
-            raise
-        try:
-            return asyncio.run_coroutine_threadsafe(coro, loop)
+            with self._lock:
+                loop = self._ensure_started_locked()
+                return asyncio.run_coroutine_threadsafe(coro, loop)
         except BaseException:
             coro.close()
             raise
 
     def submit(self, coro: Coroutine[Any, Any, _T]) -> _T:
         """Run *coro* on the private loop and return its result synchronously."""
+        if self.is_on_loop_thread():
+            coro.close()
+            raise RuntimeError(
+                "Cannot block synchronously on Client's internal event loop thread"
+            )
         future = self.start_future(coro)
         try:
             return future.result()
@@ -109,7 +111,7 @@ class _LoopThread:
             future.cancel()
             try:
                 future.result(timeout=1.0)
-            except BaseException:
+            except (concurrent.futures.CancelledError, TimeoutError, Exception):
                 pass
             raise
 
@@ -122,7 +124,6 @@ class _LoopThread:
             loop = self._loop
             thread = self._thread
             self._loop = None
-            self._thread = None
 
         if loop is not None:
             try:
@@ -131,6 +132,10 @@ class _LoopThread:
                 pass
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=timeout)
+            if not thread.is_alive():
+                with self._lock:
+                    if self._thread is thread:
+                        self._thread = None
 
 
 class _StreamDone:
@@ -160,11 +165,28 @@ class _StreamState(Generic[_T]):
         self.cond = threading.Condition()
         self.buf: deque[Any] = deque()
         self.closed = False
+        self._terminated = False
         self.producer_waiting = False
         self.loop: asyncio.AbstractEventLoop | None = None
         self.space_event: asyncio.Event | None = None
         self.future: concurrent.futures.Future[None] | None = None
+        self._loop_thread: _LoopThread | None = None
         self._on_close = on_close
+
+    def _on_future_done(self, fut: concurrent.futures.Future[None]) -> None:
+        with self.cond:
+            if self._terminated or self.closed:
+                return
+            self._terminated = True
+            if fut.cancelled():
+                self.buf.append(_STREAM_DONE)
+            else:
+                exc = fut.exception()
+                if exc is not None:
+                    self.buf.append(_StreamError(exc))
+                else:
+                    self.buf.append(_STREAM_DONE)
+            self.cond.notify_all()
 
     def start(
         self,
@@ -173,14 +195,14 @@ class _StreamState(Generic[_T]):
         *,
         before_enter: Callable[[], Coroutine[Any, Any, None]] | None = None,
     ) -> None:
+        self._loop_thread = loop_thread
+
         async def _produce() -> None:
             ev_loop = asyncio.get_running_loop()
             space_event = asyncio.Event()
             space_event.set()
             with self.cond:
                 if self.closed:
-                    self.buf.append(_STREAM_DONE)
-                    self.cond.notify_all()
                     return
                 self.loop = ev_loop
                 self.space_event = space_event
@@ -202,33 +224,53 @@ class _StreamState(Generic[_T]):
                                 self.producer_waiting = True
                             await space_event.wait()
                 with self.cond:
-                    self.buf.append(_STREAM_DONE)
-                    self.cond.notify_all()
+                    if not self.closed:
+                        self._terminated = True
+                        self.buf.append(_STREAM_DONE)
+                        self.cond.notify_all()
             except asyncio.CancelledError:
                 with self.cond:
-                    self.buf.append(_STREAM_DONE)
-                    self.cond.notify_all()
+                    if not self.closed:
+                        self._terminated = True
+                        self.buf.append(_STREAM_DONE)
+                        self.cond.notify_all()
                 raise
             except BaseException as exc:
                 with self.cond:
-                    self.buf.append(_StreamError(exc))
-                    self.cond.notify_all()
+                    if not self.closed:
+                        self._terminated = True
+                        self.buf.append(_StreamError(exc))
+                        self.cond.notify_all()
 
-        self.future = loop_thread.start_future(_produce())
+        fut = loop_thread.start_future(_produce())
+        self.future = fut
+        fut.add_done_callback(self._on_future_done)
 
-    def close(self) -> None:
+    def close(self, error: BaseException | None = None) -> None:
         with self.cond:
             if self.closed:
                 return
             self.closed = True
             self.producer_waiting = False
+            self.buf.clear()
+            if error is not None:
+                self.buf.append(_StreamError(error))
             self.cond.notify_all()
             ev_loop = self.loop
             space_event = self.space_event
 
+        on_loop_thread = (
+            self._loop_thread is not None and self._loop_thread.is_on_loop_thread()
+        )
+        if ev_loop is None and self._loop_thread is not None:
+            ev_loop = self._loop_thread._loop
+
         if ev_loop is not None and space_event is not None:
             try:
-                ev_loop.call_soon_threadsafe(space_event.set)
+                if on_loop_thread:
+                    space_event.set()
+                else:
+                    ev_loop.call_soon_threadsafe(space_event.set)
             except RuntimeError:
                 pass
 
@@ -236,15 +278,22 @@ class _StreamState(Generic[_T]):
         if future is not None:
             if not future.done():
                 future.cancel()
-            try:
-                future.result(timeout=5.0)
-            except BaseException:
-                pass
+            if not on_loop_thread:
+                try:
+                    future.result(timeout=5.0)
+                except (concurrent.futures.CancelledError, TimeoutError, Exception):
+                    pass
 
         on_close = self._on_close
         if on_close is not None:
             self._on_close = None
-            on_close()
+            if on_loop_thread and ev_loop is not None:
+                try:
+                    ev_loop.call_soon(on_close)
+                except RuntimeError:
+                    pass
+            else:
+                on_close()
 
 
 class _BridgeStream(Iterator[_T]):
@@ -282,6 +331,10 @@ class _BridgeStream(Iterator[_T]):
                         self._exhausted = True
                         raise StopIteration
                     state.cond.wait()
+                if state.closed and not isinstance(state.buf[0], _StreamError):
+                    state.buf.clear()
+                    self._exhausted = True
+                    raise StopIteration
                 item = state.buf.popleft()
                 if state.producer_waiting:
                     state.producer_waiting = False
@@ -313,10 +366,16 @@ class _BridgeStream(Iterator[_T]):
     def __exit__(self, *exc: Any) -> None:
         self.close()
 
+    def _close_with_error(self, error: BaseException) -> None:
+        self._finalizer.detach()
+        self._state.close(error=error)
+
     def close(self) -> None:
         """Deterministically cancel the background producer and release resources."""
         self._exhausted = True
         self._finalizer()
+        with self._state.cond:
+            self._state.buf.clear()
 
 
 class DocumentStream(_BridgeStream["Document"]):

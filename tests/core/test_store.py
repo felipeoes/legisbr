@@ -374,3 +374,123 @@ async def test_json_and_jsonl_export_fall_back_to_store_source_when_empty(tmp_pa
                 else [json.loads(line) for line in text.splitlines()]
             )
             assert rows[0]["source"] == "ACRE"
+
+
+async def test_import_json_handles_non_dict_invalid_scalars_raw_fields_ref_title_and_empty_source(
+    tmp_path,
+):
+    data_dir = tmp_path / "2024"
+    data_dir.mkdir()
+    valid_row = {
+        **document(title="Lei Valida 1", file_path="existing.pdf").model_dump(),
+        "raw": "aGVsbG8=",
+        "raw_ext": ".bin",
+        "ref_title": 12345,
+        "ref_url": ["not-a-string-url"],
+        "source": "",
+    }
+    bad_scalar_row = {
+        "year": True,
+        "type": ["Lei"],
+        "situation": {"status": "bad"},
+        "title": ["Lista como titulo"],
+        "document_url": ["https://example.org/bad"],
+        "text_markdown": "",
+    }
+    rows = [123, None, ["nested"], bad_scalar_row, valid_row]
+    (data_dir / "data.json").write_text(json.dumps(rows), encoding="utf-8")
+
+    async with Store(tmp_path / "documents.db", source="ACRE") as store:
+        imported, rejected = await store.import_json(tmp_path)
+        assert (imported, rejected) == (1, 4)
+        assert await store.keys() == {("https://example.org/1", "Lei Valida 1")}
+
+        doc = await store.get_document(1)
+        assert doc is not None
+        assert doc["source"] == "ACRE"
+        assert doc["file_path"] == "existing.pdf"
+        assert _raw_files(tmp_path) == []
+
+        errors = store.connection.execute(
+            "SELECT year, type, situation, title, url, message FROM errors"
+        ).fetchall()
+        assert len(errors) == 4
+        # The validation error row must coerce bool year -> NULL and list/dict -> str.
+        bad_err = next(e for e in errors if e["title"] == "['Lista como titulo']")
+        assert bad_err["year"] is None
+        assert bad_err["type"] == "['Lei']"
+        assert bad_err["situation"] == "{'status': 'bad'}"
+        assert bad_err["url"] == "['https://example.org/bad']"
+
+
+async def test_export_json_handles_empty_extra_column(tmp_path):
+    async with Store(tmp_path / "documents.db", source="ACRE") as store:
+        await store.save(document(title="Lei 1"))
+        with store.connection:
+            store.connection.execute("UPDATE documents SET extra = ''")
+        for fmt in ("json", "jsonl"):
+            out_dir = tmp_path / f"empty_extra_{fmt}"
+            assert await store.export(out_dir, fmt=fmt, single_file=True) == 1
+            text = (out_dir / f"data.{fmt}").read_text(encoding="utf-8")
+            rows = (
+                json.loads(text)
+                if fmt == "json"
+                else [json.loads(line) for line in text.splitlines()]
+            )
+            assert len(rows) == 1 and rows[0]["title"] == "Lei 1"
+
+
+def test_store_dead_export_wrappers_removed():
+    assert not hasattr(Store, "_export_json_target")
+    assert not hasattr(Store, "_export_parquet")
+
+
+async def test_export_archive_readonly_open_store_suffix_conflict_and_data_dir(
+    tmp_path, monkeypatch
+):
+    from legisbr.core import archive as archive_mod
+    from legisbr.core.store import export_archive
+    from legisbr.registry import Source
+
+    custom_dir = tmp_path / "custom_data"
+    sp_db = custom_dir / "SAO_PAULO" / "documents.db"
+    real_open_readonly = archive_mod._open_readonly
+    opened_paths: list[str] = []
+
+    def spy_open_readonly(path):
+        opened_paths.append(str(path))
+        return real_open_readonly(path)
+
+    monkeypatch.setattr(archive_mod, "_open_readonly", spy_open_readonly)
+
+    async with Store(sp_db, source="SAO_PAULO") as store:
+        await store.save(document(title="Lei SP 1"))
+
+        # Even when Store is open on disk, export_archive must open a separate read-only connection.
+        out_jsonl = export_archive(store, tmp_path / "from_open_store.jsonl")
+        assert out_jsonl == tmp_path / "from_open_store.jsonl"
+        assert str(sp_db) in opened_paths
+        lines = out_jsonl.read_text(encoding="utf-8").splitlines()
+        assert len(lines) == 1 and json.loads(lines[0])["source"] == "SAO_PAULO"
+
+    # In-memory open Store still exports cleanly by borrowing its connection.
+    async with Store(":memory:", save_raw=False, source="MEM") as mem_store:
+        await mem_store.save(document(title="Lei Mem"))
+        mem_out = export_archive(mem_store, tmp_path / "mem.jsonl")
+        assert json.loads(mem_out.read_text(encoding="utf-8"))["title"] == "Lei Mem"
+
+    # Explicit fmt conflicting with out suffix must raise ValueError without creating bogus dirs.
+    bad_path = tmp_path / "wrong.parquet"
+    with pytest.raises(ValueError, match="suffix"):
+        export_archive(sp_db, bad_path, fmt="jsonl")
+    assert not bad_path.exists()
+
+    with pytest.raises(ValueError, match="suffix"):
+        export_archive(sp_db, tmp_path / "wrong.jsonl", fmt="parquet")
+
+    # Source + custom data_dir resolves archive under custom_dir.
+    by_source = export_archive(
+        Source.SP, tmp_path / "by_source.jsonl", data_dir=custom_dir
+    )
+    assert by_source == tmp_path / "by_source.jsonl"
+    assert json.loads(by_source.read_text(encoding="utf-8"))["title"] == "Lei SP 1"

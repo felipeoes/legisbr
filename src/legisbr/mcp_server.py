@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import logging
 import re
 import secrets
+import time
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
@@ -19,6 +21,8 @@ from legisbr.core.query import NormRef
 from legisbr.registry import ScraperSpec, Source, get_spec
 from legisbr.registry import sources as registry_sources
 
+logger = logging.getLogger(__name__)
+
 _LIVE_FETCH_DISABLED_MSG = (
     "Live fetching is disabled; start the server with --allow-live-fetch"
 )
@@ -28,6 +32,9 @@ _MAX_SEARCH_LIMIT = 50
 _MAX_LIVE_SEARCH_LIMIT = 20
 _MAX_CHARS = 200_000
 _MAX_CACHED_REFS = 512
+_REF_TTL_SECONDS = 30 * 60
+_ALLOWED_PORTS: frozenset[int] = frozenset({80, 443})
+_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 
 _URL_KEY_TOKENS: tuple[str, ...] = ("url", "link", "href", "uri", "src", "endpoint")
 _URI_SCHEME_RE = re.compile(
@@ -76,13 +83,20 @@ _SOURCE_ALLOWED_DOMAINS: dict[Source, tuple[str, ...]] = {
 }
 
 
+_ALL_ALLOWED_DOMAINS: tuple[str, ...] = tuple(
+    dict.fromkeys(
+        domain for domains in _SOURCE_ALLOWED_DOMAINS.values() for domain in domains
+    )
+)
+
+
 def _allowed_domains_for_source(spec: ScraperSpec) -> tuple[str, ...]:
     """Return allowed official portal domain suffixes for *spec*."""
     domains = _SOURCE_ALLOWED_DOMAINS.get(spec.code)
     if domains:
         return domains
     base_url = getattr(spec.load_cls(), "base_url", "")
-    host = (urlparse(base_url).hostname or "").rstrip(".").lower()
+    host = (urlparse(base_url).hostname or "").removesuffix(".").lower()
     if not host:
         raise ValueError(
             f"No allowed official domain configured for source {spec.code!r}"
@@ -90,13 +104,14 @@ def _allowed_domains_for_source(spec: ScraperSpec) -> tuple[str, ...]:
     return (host,)
 
 
-def _validate_live_url(
+def _validate_http_url(
     raw_url: str,
     *,
-    spec: ScraperSpec,
     allowed_domains: tuple[str, ...],
+    base_url: str = "",
+    label: str = "official portals",
 ) -> None:
-    """Reject non-HTTP(S), private/local/metadata IPs, and off-domain URLs."""
+    """Reject non-HTTP(S), non-standard ports, private/local IPs, and off-domain URLs."""
     if not raw_url or raw_url != raw_url.strip():
         raise ValueError("Invalid URL in ref")
     if "\\" in raw_url or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_url):
@@ -108,19 +123,23 @@ def _validate_live_url(
     if not parsed.scheme:
         if parsed.netloc:
             raise ValueError("URL in ref is missing scheme")
-        base_url = getattr(spec.load_cls(), "base_url", "")
         if not base_url:
             raise ValueError("Relative URL in ref cannot be resolved for this source")
-        resolved = urljoin(base_url, raw_url)
-        parsed = urlparse(resolved)
+        parsed = urlparse(urljoin(base_url, raw_url))
 
     scheme = parsed.scheme.lower()
     if scheme not in {"http", "https"}:
         raise ValueError(f"Disallowed URL scheme in ref: {scheme!r}")
     if parsed.username is not None or parsed.password is not None:
         raise ValueError("URL userinfo credentials are not allowed in ref")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Invalid port in ref URL") from exc
+    if port is not None and port not in _ALLOWED_PORTS:
+        raise ValueError(f"Disallowed port in ref URL: {port}")
 
-    host = (parsed.hostname or "").rstrip(".").lower()
+    host = (parsed.hostname or "").removesuffix(".").lower()
     if not host:
         raise ValueError("URL in ref is missing hostname")
     if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
@@ -151,9 +170,35 @@ def _validate_live_url(
         host == domain or host.endswith(f".{domain}") for domain in allowed_domains
     ):
         raise ValueError(
-            f"URL host {host!r} is not an allowed official portal domain for "
-            f"{spec.name} ({spec.code})"
+            f"URL host {host!r} is not an allowed official portal domain for {label}"
         )
+
+
+def _validate_live_url(
+    raw_url: str,
+    *,
+    spec: ScraperSpec,
+    allowed_domains: tuple[str, ...],
+) -> None:
+    """Reject non-HTTP(S), private/local/metadata IPs, and off-domain URLs for *spec*."""
+    base_url = ""
+    if raw_url and "://" not in raw_url and not raw_url.startswith("//"):
+        base_url = getattr(spec.load_cls(), "base_url", "")
+    _validate_http_url(
+        raw_url,
+        allowed_domains=allowed_domains,
+        base_url=base_url,
+        label=f"{spec.name} ({spec.code})",
+    )
+
+
+def _validate_portal_url(raw_url: str) -> None:
+    """Validate every outbound HTTP URL/redirect against official portal domains."""
+    _validate_http_url(
+        raw_url,
+        allowed_domains=_ALL_ALLOWED_DOMAINS,
+        label="official legislation portals",
+    )
 
 
 def _validate_ref_urls(
@@ -162,32 +207,36 @@ def _validate_ref_urls(
     spec: ScraperSpec,
     allowed_domains: tuple[str, ...],
     is_url_key: bool = False,
-) -> None:
-    """Recursively validate every URL field inside a live-fetch *ref* payload."""
+) -> bool:
+    """Recursively validate every URL field inside *value*; returns True if any URL was checked."""
     if isinstance(value, dict):
+        found = False
         for key, item in value.items():
             key_lower = str(key).lower()
             child_is_url = any(tok in key_lower for tok in _URL_KEY_TOKENS)
-            _validate_ref_urls(
+            if _validate_ref_urls(
                 item,
                 spec=spec,
                 allowed_domains=allowed_domains,
                 is_url_key=child_is_url,
-            )
-        return
+            ):
+                found = True
+        return found
     if isinstance(value, list | tuple):
+        found = False
         for item in value:
-            _validate_ref_urls(
+            if _validate_ref_urls(
                 item,
                 spec=spec,
                 allowed_domains=allowed_domains,
                 is_url_key=is_url_key,
-            )
-        return
+            ):
+                found = True
+        return found
     if isinstance(value, str):
         stripped = value.strip()
         if not stripped:
-            return
+            return False
         if (
             is_url_key
             or "://" in stripped
@@ -195,6 +244,8 @@ def _validate_ref_urls(
             or _URI_SCHEME_RE.match(stripped)
         ):
             _validate_live_url(value, spec=spec, allowed_domains=allowed_domains)
+            return True
+    return False
 
 
 def _load_mcp_server_class() -> tuple[type[Any], int]:
@@ -216,7 +267,10 @@ def _load_mcp_server_class() -> tuple[type[Any], int]:
 def _default_client_factory() -> Any:
     from legisbr.client import AsyncClient
 
-    return AsyncClient()
+    return AsyncClient(
+        url_validator=_validate_portal_url,
+        block_private_ips=True,
+    )
 
 
 def _clamp_max_chars(max_chars: int) -> int:
@@ -240,26 +294,12 @@ def _truncate_markdown(doc: dict[str, Any], *, max_chars: int | None) -> dict[st
     return result
 
 
-def _resolve_archive_source(source: str, available: dict[str, str]) -> str:
-    """Resolve canonical archive folder name from code, alias, or exact name."""
-    lowered = source.strip().lower()
-    if lowered in available:
-        return available[lowered]
-    try:
-        spec = get_spec(source)
-    except ValueError:
-        return source
-    for alias in spec.names:
-        if alias in available:
-            return available[alias]
-    return source
-
-
 def create_mcp_server(
     data_dir: str | Path,
     *,
     allow_live_fetch: bool = False,
     client_factory: Callable[[], Any] | None = None,
+    server_kwargs: Mapping[str, Any] | None = None,
 ) -> Any:
     """Build a configured MCP server exposing local archive and optional live tools."""
     server_cls, _ = _load_mcp_server_class()
@@ -268,7 +308,12 @@ def create_mcp_server(
 
     shared_client: Any | None = None
     client_lock = asyncio.Lock()
-    ref_cache: OrderedDict[str, tuple[str, dict[str, Any]]] = OrderedDict()
+    ref_cache: OrderedDict[str, tuple[str, dict[str, Any], float]] = OrderedDict()
+
+    def _prune_expired_refs(now: float) -> None:
+        expired = [tok for tok, (_, _, exp) in ref_cache.items() if exp <= now]
+        for tok in expired:
+            ref_cache.pop(tok, None)
 
     async def _get_live_client() -> Any:
         nonlocal shared_client
@@ -308,12 +353,14 @@ def create_mcp_server(
         "jurisdictions and archive coverage, search_legislation for BM25 full-text "
         "search with snippets, and get_legislation to fetch a specific norm."
     )
-    server = server_cls("legisbr", instructions=instructions, lifespan=_lifespan)
+    server = server_cls(
+        "legisbr",
+        instructions=instructions,
+        lifespan=_lifespan,
+        **(dict(server_kwargs) if server_kwargs else {}),
+    )
     # Expose explicit async cleanup hook for callers/tests invoking tools outside run().
     server.aclose = _close_resources
-
-    def _available_archive_map() -> dict[str, str]:
-        return {name.lower(): name for name in index._discover()}
 
     @server.tool()
     async def list_sources() -> list[dict[str, Any]]:
@@ -360,16 +407,13 @@ def create_mcp_server(
         limit: int = 10,
     ) -> list[dict[str, Any]]:
         """BM25 full-text search across local legislation archives (metadata + snippets only)."""
-        capped_limit = max(1, min(int(limit), _MAX_SEARCH_LIMIT))
-        resolved_sources: list[str] | None = None
-        if sources is not None:
-            available = _available_archive_map()
-            resolved_sources = [
-                _resolve_archive_source(src, available) for src in sources
-            ]
+        requested_limit = int(limit)
+        if requested_limit <= 0:
+            return []
+        capped_limit = min(requested_limit, _MAX_SEARCH_LIMIT)
         hits = await index.query(
             query,
-            sources=resolved_sources,
+            sources=sources,
             year=year,
             doc_type=doc_type,
             limit=capped_limit,
@@ -384,9 +428,7 @@ def create_mcp_server(
     ) -> dict[str, Any] | None:
         """Retrieve a full archived norm by source and integer id, truncating safely at max_chars."""
         capped_chars = _clamp_max_chars(max_chars)
-        available = _available_archive_map()
-        resolved = _resolve_archive_source(source, available)
-        doc = await index.get(resolved, int(doc_id))
+        doc = await index.get(source, int(doc_id))
         if doc is None:
             return None
         return _truncate_markdown(doc, max_chars=capped_chars)
@@ -404,7 +446,10 @@ def create_mcp_server(
         if not allow_live_fetch:
             raise PermissionError(_LIVE_FETCH_DISABLED_MSG)
         spec = get_spec(source)
-        capped_limit = max(1, min(int(limit), _MAX_LIVE_SEARCH_LIMIT))
+        requested_limit = int(limit)
+        if requested_limit <= 0:
+            return []
+        capped_limit = min(requested_limit, _MAX_LIVE_SEARCH_LIMIT)
         refs: list[dict[str, Any]] = []
         client = await _get_live_client()
         results = await client.search(
@@ -416,6 +461,9 @@ def create_mcp_server(
             limit=capped_limit,
             strict_native=True,
         )
+        now = time.monotonic()
+        _prune_expired_refs(now)
+        expires_at = now + _REF_TTL_SECONDS
         for ref in results:
             if isinstance(ref, NormRef):
                 stored = ref.raw_payload()
@@ -424,7 +472,7 @@ def create_mcp_server(
                 stored = dict(ref)
                 public = dict(ref)
             token = secrets.token_urlsafe(16)
-            ref_cache[token] = (spec.code, stored)
+            ref_cache[token] = (spec.code, stored, expires_at)
             while len(ref_cache) > _MAX_CACHED_REFS:
                 ref_cache.popitem(last=False)
             refs.append({**public, "_ref_id": token})
@@ -454,43 +502,50 @@ def create_mcp_server(
             ref_id = ref_payload.pop("ref_id", None)
 
         allowed_domains = _allowed_domains_for_source(spec)
-        if ref_id is not None and not ref_payload:
-            cached = ref_cache.get(str(ref_id))
-            if cached is None or cached[0] != spec.code:
+        if ref_payload:
+            _validate_ref_urls(ref_payload, spec=spec, allowed_domains=allowed_domains)
+
+        if ref_id is not None:
+            now = time.monotonic()
+            token = str(ref_id)
+            cached = ref_cache.get(token)
+            if cached is None or cached[0] != spec.code or cached[2] <= now:
+                if cached is not None and cached[2] <= now:
+                    ref_cache.pop(token, None)
                 raise ValueError(
                     f"Unknown or expired ref handle for source {spec.name} ({spec.code})"
                 )
-            ref_cache.move_to_end(str(ref_id))
-            ref_payload = dict(cached[1])
-        else:
-            _validate_ref_urls(ref_payload, spec=spec, allowed_domains=allowed_domains)
-            if ref_id is not None:
-                cached = ref_cache.get(str(ref_id))
-                if cached is not None and cached[0] == spec.code:
-                    cached_raw = cached[1]
-                    cached_url = str(
-                        cached_raw.get("document_url") or cached_raw.get("url") or ""
-                    )
-                    provided_url = str(
-                        ref_payload.get("document_url") or ref_payload.get("url") or ""
-                    )
-                    if not provided_url or provided_url == cached_url:
-                        ref_cache.move_to_end(str(ref_id))
-                        merged = dict(cached_raw)
-                        for key, value in ref_payload.items():
-                            if key != "extra":
-                                merged[key] = value
-                        ref_payload = merged
+            ref_cache.move_to_end(token)
+            cached_raw = cached[1]
+            if not ref_payload:
+                ref_payload = dict(cached_raw)
+            else:
+                cached_url = str(
+                    cached_raw.get("document_url") or cached_raw.get("url") or ""
+                )
+                provided_url = str(
+                    ref_payload.get("document_url") or ref_payload.get("url") or ""
+                )
+                if not provided_url or provided_url == cached_url:
+                    merged = dict(cached_raw)
+                    for key, value in ref_payload.items():
+                        if key != "extra":
+                            merged[key] = value
+                    ref_payload = merged
 
         if "document_url" not in ref_payload and "url" in ref_payload:
             ref_payload["document_url"] = ref_payload["url"]
 
-        _validate_ref_urls(ref_payload, spec=spec, allowed_domains=allowed_domains)
+        has_url = _validate_ref_urls(
+            ref_payload, spec=spec, allowed_domains=allowed_domains
+        )
+        if not has_url:
+            raise ValueError("Ref is missing a valid document_url")
 
         client = await _get_live_client()
         doc = await client.fetch_ref(source, ref_payload)
         if hasattr(doc, "model_dump"):
-            payload = doc.model_dump(exclude={"raw", "raw_ext"})
+            payload = doc.model_dump()
         else:
             payload = {
                 k: v for k, v in dict(doc).items() if k not in {"raw", "raw_ext"}
@@ -512,14 +567,29 @@ def run_mcp_server(
     if transport not in {"stdio", "streamable-http"}:
         raise ValueError("transport must be 'stdio' or 'streamable-http'")
     _, major = _load_mcp_server_class()
-    server = create_mcp_server(data_dir, allow_live_fetch=allow_live_fetch)
+    if transport == "streamable-http" and host.strip().lower() not in _LOOPBACK_HOSTS:
+        live_note = " with --allow-live-fetch enabled" if allow_live_fetch else ""
+        logger.warning(
+            "Starting unauthenticated MCP streamable-http server on non-loopback host "
+            "%s:%d%s; DNS rebinding protection is disabled by MCP on non-loopback binds",
+            host,
+            port,
+            live_note,
+        )
+    server_kwargs = (
+        {"host": host, "port": port}
+        if transport == "streamable-http" and major < 2
+        else None
+    )
+    server = create_mcp_server(
+        data_dir,
+        allow_live_fetch=allow_live_fetch,
+        server_kwargs=server_kwargs,
+    )
     if transport == "stdio":
         server.run(transport="stdio")
         return
     if major >= 2:
         server.run(transport="streamable-http", host=host, port=port)
         return
-    if hasattr(server, "settings"):
-        server.settings.host = host
-        server.settings.port = port
     server.run(transport="streamable-http")

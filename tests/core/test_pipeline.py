@@ -289,3 +289,313 @@ async def test_run_records_performance_stats():
     assert 0 <= stats["listing_seconds"] <= stats["seconds"]
     assert stats["fetch_p50"] <= stats["fetch_p95"] <= stats["fetch_max"]
     assert stats["http"] == {"requests": 0, "retries": 0, "bytes": 0}
+
+
+async def test_stream_early_break_with_full_queue_does_not_deadlock():
+    from legisbr.core.ocr import usage_scope
+
+    class FloodScraper(BaseScraper):
+        name = "FLOOD"
+        base_url = "https://example.org"
+
+        async def list_documents(self, year):
+            for i in range(50):
+                yield {"year": year, "document_url": f"doc/{i}", "title": f"Lei {i}"}
+
+        async def fetch(self, ref):
+            return document(title=ref["title"], year=ref["year"])
+
+    scraper = FloodScraper(http=HttpClient(), years=range(2024, 2025), workers=2)
+    assert usage_scope.get() == "global"
+
+    async def _run():
+        async with scraper.stream() as docs:
+            # Let background tasks completely fill `output` (maxsize=4) and block on put().
+            await asyncio.sleep(0.05)
+            first = await anext(docs)
+            assert first.title.startswith("Lei ")
+            # Break immediately while output is still full / workers blocked on output.put().
+
+    await asyncio.wait_for(_run(), timeout=2.0)
+    assert usage_scope.get() == "global"
+
+
+async def test_stream_always_resets_usage_scope_and_finishes_run_on_bg_exception():
+    from legisbr.core.ocr import usage_scope
+    from legisbr.core.sink import NullSink
+
+    finished: list[int] = []
+
+    class TrackingSink(NullSink):
+        async def finish_run(self, run_id, docs, errors, usage, stats=None):
+            finished.append(run_id)
+
+    class BoomScraper(BaseScraper):
+        name = "BOOM"
+        base_url = "https://example.org"
+
+        async def setup(self):
+            raise RuntimeError("boom in background")
+
+        async def list_documents(self, year):
+            if False:
+                yield {}
+
+    import pytest
+
+    scraper = BoomScraper(
+        store=TrackingSink(), http=HttpClient(), years=range(2024, 2025), workers=1
+    )
+    assert usage_scope.get() == "global"
+    with pytest.raises(RuntimeError, match="boom in background"):
+        async with scraper.stream() as docs:
+            async for _ in docs:
+                pass
+    assert finished == [0]
+    assert usage_scope.get() == "global"
+
+    # Even if the consumer raises a different exception after bg_task failed,
+    # finish_run and usage_scope.reset must still execute.
+    finished.clear()
+    with pytest.raises(KeyError):
+        async with scraper.stream() as docs:
+            await asyncio.sleep(0.02)
+            raise KeyError("consumer error")
+    assert finished == [0]
+    assert usage_scope.get() == "global"
+
+
+async def test_stream_limit_bounds_effective_workers():
+    active = 0
+    peak = 0
+
+    class ManyWorkersScraper(BaseScraper):
+        name = "MANY"
+        base_url = "https://example.org"
+
+        async def list_documents(self, year):
+            for i in range(20):
+                yield {"year": year, "document_url": f"doc/{i}", "title": f"Lei {i}"}
+
+        async def fetch(self, ref):
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            await asyncio.sleep(0.02)
+            active -= 1
+            return document(title=ref["title"], year=ref["year"])
+
+    scraper = ManyWorkersScraper(http=HttpClient(), years=range(2024, 2025), workers=20)
+    async with scraper.stream(limit=1) as docs:
+        got = [d async for d in docs]
+    assert len(got) == 1
+    assert peak == 1
+
+
+async def test_fetch_pdf_and_fetch_html_strip_underscore_keys():
+    from legisbr.core.http import Response
+
+    http = HttpClient()
+    http.request = AsyncMock(
+        return_value=Response(
+            "https://example.org/a.html",
+            200,
+            {"content-type": "text/html; charset=utf-8"},
+            b"<html><body><h1>Lei 1</h1><p>"
+            + b"Art. 1o Texto oficial valido da norma. " * 4
+            + b"</p></body></html>",
+        )
+    )
+    scraper = Scraper(http=http, years=range(2024, 2025))
+    ref = {
+        "year": 2024,
+        "title": "Lei 1",
+        "type": "Lei",
+        "situation": "Vigente",
+        "document_url": "https://example.org/detail/1",
+        "_pdf_link": "https://example.org/a.html",
+        "_html_link": "https://example.org/h.html",
+        "custom_field": "kept",
+    }
+    doc_pdf = await scraper.fetch_pdf(ref)
+    assert not hasattr(doc_pdf, "_pdf_link")
+    assert not hasattr(doc_pdf, "_html_link")
+    assert doc_pdf.model_extra == {"custom_field": "kept"}
+
+    doc_html = await scraper.fetch_html(
+        ref,
+        "<h1>Lei 1</h1><p>" + "Art. 1º Texto oficial válido da norma. " * 4 + "</p>",
+        "https://example.org/h.html",
+        b"<html></html>",
+    )
+    assert not hasattr(doc_html, "_pdf_link")
+    assert not hasattr(doc_html, "_html_link")
+    assert doc_html.model_extra == {"custom_field": "kept"}
+
+
+async def test_search_refs_non_native_type_scans_all_types_and_cancels_paginate_on_limit():
+    from legisbr.core.query import Query, SearchCapabilities
+
+    page_2_cancelled = asyncio.Event()
+    page_2_started = asyncio.Event()
+
+    class BucketTypedScraper(BaseScraper):
+        name = "BUCKETS"
+        base_url = "https://example.org"
+        types = {"Legislativo": "leg", "Executivo": "exec"}
+        capabilities = SearchCapabilities(native_year=True, native_type=False)
+
+        async def list_type(self, year, name, value):
+            from contextlib import aclosing
+
+            async def fetch_page(page: int):
+                if page == 1:
+                    await asyncio.wait_for(page_2_started.wait(), timeout=2.0)
+                    return [
+                        {
+                            "year": year,
+                            "type": "Lei" if value == "leg" else "Decreto",
+                            "title": f"{value} {page}",
+                            "document_url": f"https://example.org/{value}/{page}",
+                        }
+                    ]
+                page_2_started.set()
+                try:
+                    await asyncio.sleep(10)
+                except asyncio.CancelledError:
+                    page_2_cancelled.set()
+                    raise
+                return []
+
+            async with aclosing(self.paginate(fetch_page, 4)) as refs:
+                async for ref in refs:
+                    yield ref
+
+    scraper = BucketTypedScraper(http=HttpClient(), years=range(2024, 2025), workers=2)
+    before_tasks = set(asyncio.all_tasks())
+    found = [
+        ref async for ref in scraper.search_refs(Query(years=2024, type="Lei", limit=1))
+    ]
+    assert len(found) == 1
+    assert found[0]["type"] == "Lei"
+    assert page_2_cancelled.is_set()
+    assert not (set(asyncio.all_tasks()) - before_tasks)
+
+
+async def test_search_refs_routes_paginate_errors_to_on_error_without_touching_store():
+    from legisbr.core.query import Query
+
+    class PaginatedScraper(BaseScraper):
+        name = "PAG"
+        base_url = "https://example.org"
+
+        async def list_documents(self, year):
+            async def fetch_page(page: int):
+                if page == 1:
+                    raise HttpError("https://example.org/p1", 503, "down")
+                return [
+                    {
+                        "year": year,
+                        "type": "Lei",
+                        "title": f"Lei {page}",
+                        "document_url": f"https://example.org/p{page}",
+                    }
+                ]
+
+            async for ref in self.paginate(fetch_page, 2):
+                yield ref
+
+    seen_errors: list[tuple[dict, Exception]] = []
+    async with Store(":memory:") as store:
+        scraper = PaginatedScraper(
+            store=store, http=HttpClient(), years=range(2024, 2025), workers=2
+        )
+        refs = [
+            ref
+            async for ref in scraper.search_refs(
+                Query(years=2024),
+                on_error=lambda r, e: seen_errors.append((r, e)),
+            )
+        ]
+        assert [r["title"] for r in refs] == ["Lei 2"]
+        assert len(seen_errors) == 1
+        assert isinstance(seen_errors[0][1], HttpError)
+        assert (
+            store.connection.execute("SELECT count(*) FROM errors").fetchone()[0] == 0
+        )
+
+
+async def test_error_handles_empty_exception_message_and_no_double_logging_with_null_sink(
+    caplog,
+):
+    import logging
+
+    scraper = Scraper(http=HttpClient(), years=range(2024, 2025))
+    with caplog.at_level(logging.ERROR):
+        await scraper.error(
+            {"title": "Lei 1", "document_url": "https://x.test/1"}, TimeoutError()
+        )
+    error_records = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(error_records) == 1
+    assert "TimeoutError" in error_records[0].getMessage()
+
+
+async def test_scrape_validates_missing_title_and_document_url_per_row():
+    class MalformedRowScraper(Scraper):
+        async def list_documents(self, year):
+            yield {"year": year, "document_url": "doc/no-title"}
+            yield {"year": year, "title": "   ", "document_url": "doc/blank-title"}
+            yield {"year": year, "title": "No URL"}
+            yield {"year": year, "title": "Valid", "document_url": "doc/valid"}
+
+        async def fetch(self, ref):
+            return document(title=ref["title"], year=ref["year"])
+
+    async with Store(":memory:") as store:
+        scraper = MalformedRowScraper(
+            store=store, http=HttpClient(), years=range(2024, 2025)
+        )
+        result = await scraper.run()
+        assert result.docs == 1
+        assert result.errors == 3
+
+
+async def test_download_checks_pdf_url_path_with_query_and_lowercase_content_type(
+    monkeypatch,
+):
+    import pytest
+
+    from legisbr.core.http import Response
+
+    http = HttpClient()
+    http.request = AsyncMock(
+        return_value=Response(
+            "https://example.org/norma.pdf?download=1",
+            200,
+            {"content-type": "text/html; charset=iso-8859-1"},
+            b"<html>not a pdf</html>",
+        )
+    )
+    scraper = Scraper(http=http, years=range(2024, 2025))
+    with pytest.raises(ValueError, match="Expected PDF"):
+        await scraper.download("https://example.org/norma.pdf?download=1")
+
+    captured: dict[str, str] = {}
+
+    async def fake_bytes_to_markdown(data, content_type, url, http, ocr=None, **kw):
+        captured["content_type"] = content_type
+        return "# Lei\n\n" + "Art. 1º Texto da norma estadual. " * 4
+
+    monkeypatch.setattr(
+        "legisbr.core.scraper.bytes_to_markdown", fake_bytes_to_markdown
+    )
+    http.request = AsyncMock(
+        return_value=Response(
+            "https://example.org/norma.html",
+            200,
+            {"content-type": "text/html; charset=iso-8859-1"},
+            b"<html>ok</html>",
+        )
+    )
+    await scraper.download("https://example.org/norma.html")
+    assert captured["content_type"] == "text/html; charset=iso-8859-1"

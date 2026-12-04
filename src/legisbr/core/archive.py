@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import sqlite3
 import threading
@@ -11,7 +12,7 @@ import weakref
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Self, TypeVar
 
@@ -24,8 +25,11 @@ from legisbr.core.store import (
 )
 from legisbr.registry import SourceInput, get_spec
 
+logger = logging.getLogger(__name__)
+
 _T = TypeVar("_T")
 _MAX_FANOUT_WORKERS = 8
+_RRF_K = 60.0
 
 _IMMUTABLE_FALLBACK_CODES: frozenset[int] = frozenset(
     {
@@ -62,8 +66,10 @@ def _source_name_for(path: Path) -> str:
     return path.stem
 
 
-def _expand_source_aliases(sources: Sequence[SourceInput]) -> set[str]:
+def _expand_source_aliases(sources: SourceInput | Sequence[SourceInput]) -> set[str]:
     """Expand source names, codes, and aliases via the registry for archive filtering."""
+    if isinstance(sources, str):
+        sources = (sources,)
     wanted: set[str] = set()
     for raw in sources:
         token = raw.strip().lower()
@@ -78,6 +84,19 @@ def _expand_source_aliases(sources: Sequence[SourceInput]) -> set[str]:
         wanted.add(spec.code.lower())
         wanted.update(spec.names)
     return wanted
+
+
+def _merge_rrf_hits(parts: Sequence[list[SearchHit]], limit: int) -> list[SearchHit]:
+    """Merge per-archive BM25-ordered results via Reciprocal Rank Fusion."""
+    scored: list[tuple[float, float, str, int, SearchHit]] = []
+    for part in parts:
+        for pos, hit in enumerate(part, start=1):
+            rrf_rank = -1.0 / (_RRF_K + pos)
+            scored.append(
+                (rrf_rank, hit.rank, hit.source, hit.id, replace(hit, rank=rrf_rank))
+            )
+    scored.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+    return [item[4] for item in scored[:limit]]
 
 
 def _open_readonly(path: Path) -> tuple[sqlite3.Connection, bool]:
@@ -97,8 +116,19 @@ def _open_readonly(path: Path) -> tuple[sqlite3.Connection, bool]:
     except sqlite3.OperationalError as exc:
         if connection is not None:
             connection.close()
-        if not resolved.exists() or not _should_fallback_immutable(exc):
+        if not resolved.is_file() or not _should_fallback_immutable(exc):
             raise
+    try:
+        wal_size = os.stat(f"{resolved}-wal").st_size
+    except OSError:
+        wal_size = 0
+    if wal_size > 0:
+        logger.warning(
+            "Opening %s in immutable=1 mode while non-empty WAL exists (%d bytes); "
+            "uncheckpointed WAL data may not be visible",
+            resolved,
+            wal_size,
+        )
     uri_immutable = f"{base_uri}?immutable=1"
     connection = sqlite3.connect(
         uri_immutable, uri=True, timeout=5.0, check_same_thread=False
@@ -121,24 +151,30 @@ def _read_meta(connection: sqlite3.Connection) -> dict[str, str]:
     }
 
 
-def _db_signature(resolved: Path) -> tuple[int, int, int, int] | None:
-    """Return ``(mtime_ns, size, wal_mtime_ns, wal_size)`` or ``None`` if missing."""
+def _db_signature(resolved: Path) -> tuple[int, int, int, int, int] | None:
+    """Return ``(ino, mtime_ns, size, wal_mtime_ns, wal_size)`` or ``None`` if missing."""
     try:
         st = os.stat(resolved)
     except OSError:
         return None
     try:
         wal_st = os.stat(f"{resolved}-wal")
-        return (st.st_mtime_ns, st.st_size, wal_st.st_mtime_ns, wal_st.st_size)
+        return (
+            st.st_ino,
+            st.st_mtime_ns,
+            st.st_size,
+            wal_st.st_mtime_ns,
+            wal_st.st_size,
+        )
     except OSError:
-        return (st.st_mtime_ns, st.st_size, 0, 0)
+        return (st.st_ino, st.st_mtime_ns, st.st_size, 0, 0)
 
 
 @dataclass
 class _CachedArchive:
     """Cached read-only SQLite handle guarded by a per-archive lock."""
 
-    signature: tuple[int, int, int, int]
+    signature: tuple[int, int, int, int, int]
     conn: sqlite3.Connection
     immutable: bool
     has_fts: bool
@@ -146,6 +182,16 @@ class _CachedArchive:
     fts5_checked: bool = False
     lock: threading.Lock = field(default_factory=threading.Lock)
     closed: bool = False
+
+
+@dataclass
+class _IndexState:
+    """Mutable resources owned by an ``ArchiveIndex`` for GC-safe cleanup."""
+
+    cache: dict[Path, _CachedArchive] = field(default_factory=dict)
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    closed: bool = False
+    pool: ThreadPoolExecutor | None = None
 
 
 def _close_cached_entry(entry: _CachedArchive) -> None:
@@ -158,15 +204,17 @@ def _close_cached_entry(entry: _CachedArchive) -> None:
                 pass
 
 
-def _close_all_cached(
-    cache: dict[Path, _CachedArchive],
-    lock: threading.Lock,
-) -> None:
-    with lock:
-        entries = list(cache.values())
-        cache.clear()
+def _close_state(state: _IndexState) -> None:
+    with state.lock:
+        state.closed = True
+        entries = list(state.cache.values())
+        state.cache.clear()
+        pool = state.pool
+        state.pool = None
     for entry in entries:
         _close_cached_entry(entry)
+    if pool is not None:
+        pool.shutdown(wait=True)
 
 
 class ArchiveIndex:
@@ -188,21 +236,40 @@ class ArchiveIndex:
                 for raw_path in databases:
                     path = Path(raw_path)
                     self._explicit[_source_name_for(path)] = path
-        cache: dict[Path, _CachedArchive] = {}
-        cache_lock = threading.Lock()
-        self._conn_cache: dict[Path, _CachedArchive] = cache
-        self._cache_lock: threading.Lock = cache_lock
-        self._finalizer = weakref.finalize(self, _close_all_cached, cache, cache_lock)
+        state = _IndexState()
+        self._state: _IndexState = state
+        self._conn_cache: dict[Path, _CachedArchive] = state.cache
+        self._cache_lock: threading.Lock = state.lock
+        self._finalizer = weakref.finalize(self, _close_state, state)
+
+    @property
+    def _closed(self) -> bool:
+        return self._state.closed
 
     def close(self) -> None:
-        """Close and release all cached read-only SQLite connections."""
-        _close_all_cached(self._conn_cache, self._cache_lock)
+        """Close and release all cached read-only SQLite connections and thread pool."""
+        _close_state(self._state)
+        self._finalizer.detach()
 
     def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *exc: Any) -> None:
         self.close()
+
+    def _ensure_open(self) -> None:
+        with self._cache_lock:
+            if self._state.closed:
+                raise RuntimeError("ArchiveIndex is closed")
+
+    def _invalidate_cached(self, db_path: Path, entry: _CachedArchive) -> None:
+        resolved = db_path.resolve()
+        removed: _CachedArchive | None = None
+        with self._cache_lock:
+            if self._conn_cache.get(resolved) is entry:
+                removed = self._conn_cache.pop(resolved)
+        if removed is not None:
+            _close_cached_entry(removed)
 
     @contextmanager
     def _checkout(self, db_path: Path) -> Iterator[_CachedArchive]:
@@ -212,6 +279,8 @@ class ArchiveIndex:
             sig = _db_signature(resolved)
             stale: _CachedArchive | None = None
             with self._cache_lock:
+                if self._state.closed:
+                    raise RuntimeError("ArchiveIndex is closed")
                 entry = self._conn_cache.get(resolved)
                 if entry is not None and (sig is None or entry.signature != sig):
                     stale = self._conn_cache.pop(resolved)
@@ -236,8 +305,12 @@ class ArchiveIndex:
                     raise
                 fresh_sig = _db_signature(resolved)
                 if fresh_sig is None:
+                    with self._cache_lock:
+                        if self._state.closed:
+                            conn.close()
+                            raise RuntimeError("ArchiveIndex is closed")
                     ephemeral = _CachedArchive(
-                        signature=(0, 0, 0, 0),
+                        signature=(0, 0, 0, 0, 0),
                         conn=conn,
                         immutable=immutable,
                         has_fts=has_fts,
@@ -258,6 +331,9 @@ class ArchiveIndex:
                 )
                 replaced: _CachedArchive | None = None
                 with self._cache_lock:
+                    if self._state.closed:
+                        _close_cached_entry(new_entry)
+                        raise RuntimeError("ArchiveIndex is closed")
                     existing = self._conn_cache.get(resolved)
                     if existing is not None and existing.signature == fresh_sig:
                         replaced = new_entry
@@ -271,21 +347,29 @@ class ArchiveIndex:
 
             with entry.lock:
                 if entry.closed:
+                    self._ensure_open()
                     continue
                 yield entry
                 return
 
-    @staticmethod
     def _map_targets(
+        self,
         fn: Callable[[tuple[str, Path]], _T],
         targets: list[tuple[str, Path]],
     ) -> list[_T]:
+        self._ensure_open()
         if len(targets) <= 1:
             return [fn(target) for target in targets]
-        with ThreadPoolExecutor(
-            max_workers=min(_MAX_FANOUT_WORKERS, len(targets))
-        ) as pool:
-            return list(pool.map(fn, targets))
+        with self._cache_lock:
+            if self._state.closed:
+                raise RuntimeError("ArchiveIndex is closed")
+            if self._state.pool is None:
+                self._state.pool = ThreadPoolExecutor(
+                    max_workers=_MAX_FANOUT_WORKERS,
+                    thread_name_prefix="legisbr-archive",
+                )
+            futures = [self._state.pool.submit(fn, target) for target in targets]
+        return [future.result() for future in futures]
 
     def _discover(self) -> dict[str, Path]:
         discovered: dict[str, Path] = {}
@@ -293,6 +377,9 @@ class ArchiveIndex:
             if self.data_dir.is_file():
                 discovered[_source_name_for(self.data_dir)] = self.data_dir
             else:
+                direct_db = self.data_dir / "documents.db"
+                if direct_db.is_file():
+                    discovered[_source_name_for(direct_db)] = direct_db
                 for db_path in sorted(self.data_dir.glob("*/documents.db")):
                     if db_path.is_file():
                         discovered[_source_name_for(db_path)] = db_path
@@ -346,6 +433,7 @@ class ArchiveIndex:
 
     def sources(self) -> list[dict[str, Any]]:
         """List discovered archives with document counts and FTS5 status."""
+        self._ensure_open()
         targets = list(self._discover().items())
         return self._map_targets(self._inspect_source, targets)
 
@@ -353,12 +441,13 @@ class ArchiveIndex:
         self,
         text: str,
         *,
-        sources: Sequence[SourceInput] | None = None,
+        sources: SourceInput | Sequence[SourceInput] | None = None,
         year: int | None = None,
         doc_type: str | None = None,
         limit: int = 20,
     ) -> list[SearchHit]:
-        """Search across archives and merge BM25-ranked hits."""
+        """Search across archives and merge BM25/RRF-ranked hits."""
+        self._ensure_open()
         if limit <= 0 or not text.strip():
             return []
         wanted = _expand_source_aliases(sources) if sources is not None else None
@@ -372,30 +461,46 @@ class ArchiveIndex:
 
         def _query_one(target: tuple[str, Path]) -> list[SearchHit]:
             name, db_path = target
-            with self._checkout(db_path) as entry:
-                if not entry.fts5_checked:
-                    _check_fts5_available(entry.conn)
-                    entry.fts5_checked = True
-                if not entry.has_fts:
-                    return []
-                return _search_connection(
-                    entry.conn,
-                    text,
-                    default_source=name,
-                    year=year,
-                    type=doc_type,
-                    limit=limit,
-                    check_fts=False,
-                )
+            for attempt in range(2):
+                stale_entry: _CachedArchive | None = None
+                with self._checkout(db_path) as entry:
+                    if not entry.fts5_checked:
+                        _check_fts5_available(entry.conn)
+                        entry.fts5_checked = True
+                    if not entry.has_fts:
+                        return []
+                    try:
+                        return _search_connection(
+                            entry.conn,
+                            text,
+                            default_source=name,
+                            year=year,
+                            type=doc_type,
+                            limit=limit,
+                            check_fts=False,
+                        )
+                    except sqlite3.OperationalError as exc:
+                        msg = str(exc).lower()
+                        if (
+                            attempt == 0
+                            and "no such table" in msg
+                            and "documents_fts" in msg
+                        ):
+                            stale_entry = entry
+                        else:
+                            raise
+                if stale_entry is not None:
+                    self._invalidate_cached(db_path, stale_entry)
+            return []
 
-        hits: list[SearchHit] = []
-        for part in self._map_targets(_query_one, targets):
-            hits.extend(part)
-        hits.sort(key=lambda hit: (hit.rank, hit.source, hit.id))
-        return hits[:limit]
+        parts = self._map_targets(_query_one, targets)
+        if len(targets) == 1:
+            return parts[0][:limit]
+        return _merge_rrf_hits(parts, limit)
 
     def get(self, source: SourceInput, doc_id: int) -> dict[str, Any] | None:
         """Fetch a single full document by archive source (``Source``, name, code, or alias) and id."""
+        self._ensure_open()
         resolved = self._resolve_source(source)
         if resolved is None:
             return None
@@ -426,8 +531,9 @@ class ArchiveIndex:
                     {"year": int(r["year"]), "documents": int(r["documents"])}
                     for r in conn.execute(
                         "SELECT year, count(*) AS documents FROM documents "
-                        "GROUP BY year ORDER BY year"
+                        "WHERE year IS NOT NULL GROUP BY year ORDER BY year"
                     )
+                    if r["year"] is not None
                 ]
             else:
                 total = 0
@@ -446,7 +552,8 @@ class ArchiveIndex:
             if _has_table(conn, "runs"):
                 run_row = conn.execute(
                     "SELECT id, scraper, started_at, finished_at, docs, errors, "
-                    "llm_usage, stats FROM runs ORDER BY id DESC LIMIT 1"
+                    "llm_usage, stats FROM runs "
+                    "WHERE finished_at IS NOT NULL ORDER BY id DESC LIMIT 1"
                 ).fetchone()
                 if run_row is not None:
                     last_run = {
@@ -476,6 +583,7 @@ class ArchiveIndex:
 
     def stats(self) -> list[dict[str, Any]]:
         """Return archive summary statistics without loading document bodies."""
+        self._ensure_open()
         targets = list(self._discover().items())
         return self._map_targets(self._inspect_stats, targets)
 
@@ -505,9 +613,6 @@ class AsyncArchiveIndex:
     async def __aexit__(self, *exc: Any) -> None:
         await self.aclose()
 
-    def _discover(self) -> dict[str, Path]:
-        return self._index._discover()
-
     async def sources(self) -> list[dict[str, Any]]:
         """List discovered archives with document counts and FTS5 status."""
         return await asyncio.to_thread(self._index.sources)
@@ -516,12 +621,12 @@ class AsyncArchiveIndex:
         self,
         text: str,
         *,
-        sources: Sequence[SourceInput] | None = None,
+        sources: SourceInput | Sequence[SourceInput] | None = None,
         year: int | None = None,
         doc_type: str | None = None,
         limit: int = 20,
     ) -> list[SearchHit]:
-        """Search across archives and merge BM25-ranked hits."""
+        """Search across archives and merge BM25/RRF-ranked hits."""
         return await asyncio.to_thread(
             self._index.query,
             text,
@@ -544,12 +649,12 @@ def query(
     text: str,
     *,
     data_dir: str | Path = "outputs/legislation",
-    sources: Sequence[SourceInput] | None = None,
+    sources: SourceInput | Sequence[SourceInput] | None = None,
     year: int | None = None,
     doc_type: str | None = None,
     limit: int = 20,
 ) -> list[SearchHit]:
-    """Synchronously query local SQLite FTS5 legislation archives with BM25 ranking."""
+    """Synchronously query local SQLite FTS5 legislation archives with BM25/RRF ranking."""
     with ArchiveIndex(data_dir) as index:
         return index.query(
             text,

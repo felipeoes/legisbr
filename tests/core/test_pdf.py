@@ -228,13 +228,62 @@ class TestSliceAndRender:
 
     def test_render_pdf_batch_returns_valid_png_at_150_dpi(self):
         pdf = make_scanned_pdf(full_bleed=False)
-        pngs = render_pdf_batch(pdf, 0, 1, dpi=150)
+        pngs = render_pdf_batch(
+            pdf, 0, 1, dpi=150, image_format="png", max_longest_edge=None
+        )
         assert len(pngs) == 1
         assert pngs[0].startswith(b"\x89PNG\r\n\x1a\n")
         # Letter page (612x792 pt) at 150 DPI => ~1275x1650 px (not 72 DPI ~612x792).
         width, height = struct.unpack(">II", pngs[0][16:24])
         assert width >= 1200
         assert height >= 1600
+
+    def test_render_pdf_batch_defaults_to_120_dpi_jpeg_capped_at_1568px_without_upscaling(
+        self,
+    ):
+        import io as _io
+
+        import pypdf
+        from PIL import Image
+
+        # Standard Letter page (612x792 pt) at default 120 DPI => ~1020x1320 JPEG.
+        pdf = make_scanned_pdf(full_bleed=False)
+        jpegs = render_pdf_batch(pdf, 0, 1)
+        assert len(jpegs) == 1
+        assert jpegs[0].startswith(b"\xff\xd8\xff")
+        with Image.open(_io.BytesIO(jpegs[0])) as img:
+            assert img.format == "JPEG"
+            assert 980 <= img.width <= 1060
+            assert 1280 <= img.height <= 1360
+
+        # Tall page (612x1200 pt) at 120 DPI (naive 2000 px) caps longest edge to 1568 px.
+        w_tall = pypdf.PdfWriter()
+        w_tall.add_blank_page(width=612, height=1200)
+        b_tall = _io.BytesIO()
+        w_tall.write(b_tall)
+        tall_jpegs = render_pdf_batch(b_tall.getvalue(), 0, 1)
+        with Image.open(_io.BytesIO(tall_jpegs[0])) as img:
+            assert max(img.size) == 1568
+
+        # Tiny page (200x300 pt) at 120 DPI (~333x500 px) must NEVER be upscaled to 1568 px.
+        w_small = pypdf.PdfWriter()
+        w_small.add_blank_page(width=200, height=300)
+        b_small = _io.BytesIO()
+        w_small.write(b_small)
+        small_jpegs = render_pdf_batch(b_small.getvalue(), 0, 1)
+        with Image.open(_io.BytesIO(small_jpegs[0])) as img:
+            assert max(img.size) <= 520
+
+    def test_render_pdf_batch_explicit_page_indices(self):
+        pdf = make_numbered_multipage_pdf(5)
+        jpegs = render_pdf_batch(pdf, page_indices=[0, 3, 4])
+        assert len(jpegs) == 3
+        assert all(j.startswith(b"\xff\xd8\xff") for j in jpegs)
+        assert render_pdf_batch(pdf, page_indices=[]) == []
+        with pytest.raises(ValueError, match="out of range"):
+            render_pdf_batch(pdf, page_indices=[0, 99])
+        with pytest.raises(ValueError, match="out of range"):
+            render_pdf_batch(pdf, page_indices=[-1])
 
 
 class TestTablesWatermarksAndSelectiveOCR:
@@ -739,3 +788,784 @@ class TestPdfToMarkdownAndExecutors:
         assert runner._process_unavailable is True
         assert runner._pool is None
         assert "falling back to thread mode" in caplog.text
+
+
+def _raise_worker_file_not_found() -> None:
+    raise FileNotFoundError("worker missing file")
+
+
+class TestReviewRegressions:
+    def test_pdfium_lock_is_held_across_all_entry_points(self, monkeypatch):
+        import threading
+
+        assert hasattr(pdf_mod, "_PDFIUM_LOCK")
+        pdf = make_ruled_table_pdf([["Col A", "Col B"], ["1", "2"]])
+
+        lock_held_from_other_thread: list[bool] = []
+        real_open = pdf_mod._open_pdf
+
+        def spy_open(data: bytes):
+            acquired_other = []
+
+            def probe() -> None:
+                got = pdf_mod._PDFIUM_LOCK.acquire(blocking=False)
+                if got:
+                    pdf_mod._PDFIUM_LOCK.release()
+                acquired_other.append(got)
+
+            t = threading.Thread(target=probe)
+            t.start()
+            t.join()
+            lock_held_from_other_thread.append(not acquired_other[0])
+            return real_open(data)
+
+        monkeypatch.setattr(pdf_mod, "_open_pdf", spy_open)
+        assert pdf_page_count(pdf) == 1
+        is_pdf_scanned(pdf)
+        pdf_mod._extract_pdf_core(pdf)
+        pdf_mod._extract_tables_for_pages(pdf, [0])
+        render_pdf_batch(pdf, 0, 1, dpi=72)
+        assert lock_held_from_other_thread == [True, True, True, True, True]
+
+    def test_cropped_pdf_visual_lines_not_clamped_to_cropbox_size(self):
+        import io as _io
+
+        import pypdf
+        from pdf_fixtures import _escape_pdf_text, _make_helvetica_font
+        from pypdf.generic import (
+            ArrayObject,
+            DecodedStreamObject,
+            DictionaryObject,
+            FloatObject,
+            NameObject,
+        )
+
+        # MediaBox is 595x842, CropBox is 300x400 ([200, 100, 500, 500]), so pw=300, ph=400.
+        # Place text at user coords (350, 200) -> visual coords (350, 642), BOTH > (pw, ph)!
+        writer = pypdf.PdfWriter()
+        page = writer.add_blank_page(width=595, height=842)
+        page[NameObject("/CropBox")] = ArrayObject(
+            [FloatObject(200), FloatObject(100), FloatObject(500), FloatObject(500)]
+        )
+        font_ref = writer._add_object(_make_helvetica_font())
+        page[NameObject("/Resources")] = DictionaryObject(
+            {NameObject("/Font"): DictionaryObject({NameObject("/F1"): font_ref})}
+        )
+        stream = DecodedStreamObject()
+        stream.set_data(
+            b"BT /F1 12 Tf 350 200 Td ("
+            + _escape_pdf_text("Art. 1º Texto em pagina recortada.")
+            + b") Tj ET"
+        )
+        page[NameObject("/Contents")] = writer._add_object(stream)
+        buf = _io.BytesIO()
+        writer.write(buf)
+
+        doc = pdf_mod._open_pdf(buf.getvalue())
+        try:
+            lines = pdf_mod._extract_visual_lines(doc[0])
+        finally:
+            doc.close()
+        assert len(lines) == 1
+        assert lines[0].x0 > 340.0
+        assert lines[0].top > 600.0
+
+    def test_populate_page_objects_composes_form_xobject_matrix_and_rotation(self):
+        import io as _io
+
+        import pypdf
+        from pdf_fixtures import (
+            _escape_pdf_text,
+            _make_helvetica_font,
+            _make_rgb_image_xobject,
+        )
+        from pypdf.generic import (
+            ArrayObject,
+            DecodedStreamObject,
+            DictionaryObject,
+            FloatObject,
+            NameObject,
+            NumberObject,
+        )
+
+        # 1. Form XObject scaled 2x and translated (100, 200) containing a 100x100 image
+        #    -> effective 200x200 image at user (100..300, 200..400), ratio = 40000 / (595*842) ~= 0.08
+        #    plus 6 page-level visible text lines drawn right on top of it (user 150, 220..360).
+        writer = pypdf.PdfWriter()
+        page = writer.add_blank_page(width=595, height=842)
+        img_ref = _make_rgb_image_xobject(writer, 80, 80, color=(40, 120, 200))
+        font_ref = writer._add_object(_make_helvetica_font())
+        form = DecodedStreamObject()
+        form.update(
+            {
+                NameObject("/Type"): NameObject("/XObject"),
+                NameObject("/Subtype"): NameObject("/Form"),
+                NameObject("/BBox"): ArrayObject(
+                    [FloatObject(0), FloatObject(0), FloatObject(100), FloatObject(100)]
+                ),
+                NameObject("/Resources"): DictionaryObject(
+                    {
+                        NameObject("/XObject"): DictionaryObject(
+                            {NameObject("/Im1"): img_ref}
+                        )
+                    }
+                ),
+            }
+        )
+        form.set_data(b"q 100 0 0 100 0 0 cm /Im1 Do Q")
+        form_ref = writer._add_object(form)
+        page[NameObject("/Resources")] = DictionaryObject(
+            {
+                NameObject("/Font"): DictionaryObject({NameObject("/F1"): font_ref}),
+                NameObject("/XObject"): DictionaryObject(
+                    {NameObject("/Fm1"): form_ref}
+                ),
+            }
+        )
+        ops = [b"q 2 0 0 2 100 200 cm /Fm1 Do Q"]
+        for k in range(6):
+            ops.append(
+                b"BT /F1 10 Tf "
+                + f"150 {220 + k * 25} Td (".encode("ascii")
+                + _escape_pdf_text(f"Linha {k}")
+                + b") Tj ET"
+            )
+        stream = DecodedStreamObject()
+        stream.set_data(b"\n".join(ops))
+        page[NameObject("/Contents")] = writer._add_object(stream)
+        buf = _io.BytesIO()
+        writer.write(buf)
+
+        doc = pdf_mod._open_pdf(buf.getvalue())
+        try:
+            pa = pdf_mod._analyze_page(doc[0], 0)
+        finally:
+            doc.close()
+        assert len(pa.images) == 1
+        im = pa.images[0]
+        assert im.ratio == pytest.approx(40_000 / (595 * 842), rel=0.05)
+        assert im.vis_text_overlaps == 6
+        assert im.top == pytest.approx(842 - 400, abs=2.0)
+
+        # 2. Rotated 90-degree page with an image placed visually between top and bottom text.
+        w2 = pypdf.PdfWriter()
+        p2 = w2.add_blank_page(width=595, height=842)
+        p2[NameObject("/Rotate")] = NumberObject(90)
+        img2 = _make_rgb_image_xobject(w2, 120, 120, color=(20, 150, 90))
+        p2[NameObject("/Resources")] = DictionaryObject(
+            {NameObject("/XObject"): DictionaryObject({NameObject("/Im1"): img2})}
+        )
+        # In rot=90 CW: visual x = uy (0..842), visual top = ux (0..595).
+        # Place image at ux in [200, 400], uy in [100, 500] -> visual top = 200, nbbox y in [0.34, 0.67].
+        s2 = DecodedStreamObject()
+        s2.set_data(b"q 200 0 0 400 200 100 cm /Im1 Do Q")
+        p2[NameObject("/Contents")] = w2._add_object(s2)
+        buf2 = _io.BytesIO()
+        w2.write(buf2)
+
+        doc2 = pdf_mod._open_pdf(buf2.getvalue())
+        try:
+            pa2 = pdf_mod._analyze_page(doc2[0], 0)
+        finally:
+            doc2.close()
+        assert len(pa2.images) == 1
+        im2 = pa2.images[0]
+        assert im2.top == pytest.approx(200.0, abs=2.0)
+        assert all(0.0 <= coord <= 1.0 for coord in im2.nbbox)
+
+    def test_render_pdf_batch_clamps_huge_page_dimensions_and_pixels(self):
+        import io as _io
+
+        import pypdf
+        from PIL import Image
+
+        writer = pypdf.PdfWriter()
+        # Huge 6000x6000 pt architectural drawing -> at 150 DPI naive render would be 12500x12500 (156M px).
+        writer.add_blank_page(width=6000, height=6000)
+        buf = _io.BytesIO()
+        writer.write(buf)
+        raw = buf.getvalue()
+
+        # Default OCR cap clamps longest edge to 1568 px as JPEG.
+        jpegs = render_pdf_batch(raw, 0, 1, dpi=150)
+        assert len(jpegs) == 1
+        assert jpegs[0].startswith(b"\xff\xd8\xff")
+        with Image.open(_io.BytesIO(jpegs[0])) as img:
+            assert max(img.size) <= 1568
+
+        # Explicit uncapped PNG still respects the 4096px / 16M-pixel safety ceiling.
+        pngs = render_pdf_batch(
+            raw, 0, 1, dpi=150, image_format="png", max_longest_edge=None
+        )
+        assert len(pngs) == 1
+        width, height = struct.unpack(">II", pngs[0][16:24])
+        assert width <= 4096
+        assert height <= 4096
+        assert width * height <= 16_000_000
+
+    async def test_encode_page_images_skips_oversized_bitmap_before_decoding(
+        self, monkeypatch, caplog
+    ):
+        import io as _io
+
+        import pypdf
+        from pdf_fixtures import (
+            _escape_pdf_text,
+            _make_helvetica_font,
+            _make_rgb_image_xobject,
+        )
+        from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+        # Solid 5000x4000 (20M px > 16M px cap) FlateDecode image compresses tiny in zlib.
+        writer = pypdf.PdfWriter()
+        page = writer.add_blank_page(width=595, height=842)
+        font_ref = writer._add_object(_make_helvetica_font())
+        bomb_ref = _make_rgb_image_xobject(writer, 5000, 4000, color=(12, 34, 56))
+        page[NameObject("/Resources")] = DictionaryObject(
+            {
+                NameObject("/Font"): DictionaryObject({NameObject("/F1"): font_ref}),
+                NameObject("/XObject"): DictionaryObject(
+                    {NameObject("/ImBomb"): bomb_ref}
+                ),
+            }
+        )
+        ops = [
+            b"BT /F1 11 Tf 50 760 Td ("
+            + _escape_pdf_text("Art. 1º Norma estadual com imagem muito grande. " * 3)
+            + b") Tj ET",
+            b"q 300 0 0 240 120 350 cm /ImBomb Do Q",
+        ]
+        stream = DecodedStreamObject()
+        stream.set_data(b"\n".join(ops))
+        page[NameObject("/Contents")] = writer._add_object(stream)
+        buf = _io.BytesIO()
+        writer.write(buf)
+
+        bitmap_called = False
+
+        def fail_get_bitmap(self, *args, **kwargs):
+            nonlocal bitmap_called
+            bitmap_called = True
+            raise AssertionError("get_bitmap() must not be called for oversized image")
+
+        monkeypatch.setattr(pdfium.PdfImage, "get_bitmap", fail_get_bitmap)
+        with caplog.at_level("WARNING", logger="legisbr.core.pdf"):
+            md = await pdf_to_markdown(
+                buf.getvalue(), executor="thread", embed_images=True
+            )
+        assert bitmap_called is False
+        assert "Art. 1º" in md
+        assert "data:image/" not in md
+        assert "oversized" in caplog.text.lower()
+
+    def test_snap_and_merge_1d_anchors_to_cluster_start_and_table_caps_work(self):
+        # Staircase 2.5pt steps must NOT chain across 10pt into a single cluster!
+        staircase = [(i * 2.5, 0.0, 100.0) for i in range(5)]
+        snapped = pdf_mod._snap_and_merge_1d(staircase, snap_tol=3.0)
+        assert len(snapped) >= 2
+
+        # >1500 edges bails out immediately.
+        many_h = [(float(i * 10), 0.0, 500.0) for i in range(1600)]
+        few_v = [(float(i * 50), 0.0, 16000.0) for i in range(5)]
+        assert pdf_mod._find_table_cell_groups(many_h, few_v) == []
+
+        # >25_000 intersections (160 x 160 = 25_600) bails out immediately.
+        h160 = [(float(i * 5), 0.0, 800.0) for i in range(160)]
+        v160 = [(float(j * 5), 0.0, 800.0) for j in range(160)]
+        assert pdf_mod._find_table_cell_groups(h160, v160) == []
+
+        # Clean 100x100 grid (10,000 intersections) completes quickly in O(H*V).
+        h100 = [(float(i * 5), 0.0, 500.0) for i in range(100)]
+        v100 = [(float(j * 5), 0.0, 500.0) for j in range(100)]
+        t0 = time.perf_counter()
+        groups = pdf_mod._find_table_cell_groups(h100, v100)
+        assert time.perf_counter() - t0 < 1.0
+        assert len(groups) == 1
+        assert len(groups[0]) == 99 * 99
+
+    def test_slice_pdf_pages_strict_and_is_pdf_scanned_validation(self):
+        pdf = make_numbered_multipage_pdf(3)
+        with pytest.raises(ValueError, match="out of range"):
+            slice_pdf_pages(pdf, [1, 99], strict=True)
+        with pytest.raises(ValueError, match="out of range"):
+            slice_pdf_pages(pdf, [0], strict=True)
+        with pytest.raises(ValueError):
+            slice_pdf_pages(pdf, [], strict=True)
+        with pytest.raises(ValueError):
+            slice_pdf_pages(b"not a pdf", [1], strict=True)
+
+        with pytest.raises(ValueError, match="max_pages_to_check"):
+            is_pdf_scanned(pdf, max_pages_to_check=0)
+        with pytest.raises(ValueError, match="max_pages_to_check"):
+            is_pdf_scanned(pdf, max_pages_to_check=-3)
+
+    async def test_three_distinct_body_maps_sharing_frame_are_kept_while_margin_stamps_dropped(
+        self,
+    ):
+        import io as _io
+
+        import pypdf
+        from pdf_fixtures import (
+            _escape_pdf_text,
+            _make_helvetica_font,
+            _make_rgb_image_xobject,
+        )
+        from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+        # 6-page PDF with 4 distinct-hash maps in the exact same body frame (cy ~ 0.45)
+        # AND 4 distinct-hash header banners in the exact same top margin (cy ~ 0.06).
+        writer = pypdf.PdfWriter()
+        body_colors = [(20, 80, 160), (160, 60, 30), (30, 140, 80), (140, 40, 140)]
+        hdr_colors = [(200, 10, 10), (200, 20, 20), (200, 30, 30), (200, 40, 40)]
+        for i in range(6):
+            page = writer.add_blank_page(width=595, height=842)
+            font_ref = writer._add_object(_make_helvetica_font())
+            xobjs: dict = {}
+            ops = [
+                b"BT /F1 11 Tf 50 720 Td ("
+                + _escape_pdf_text(
+                    f"Art. {i + 1}º Anexo cartográfico da página {i + 1} sobre zoneamento ambiental estadual e ordenamento territorial."
+                )
+                + b") Tj ET",
+                b"BT /F1 11 Tf 50 695 Td ("
+                + _escape_pdf_text(
+                    f"§ 1º O mapa oficial da página {i + 1} delimita as áreas de preservação permanente e uso sustentável."
+                )
+                + b") Tj ET",
+                b"BT /F1 11 Tf 50 120 Td ("
+                + _escape_pdf_text(
+                    f"Parágrafo único. Disposição complementar da página {i + 1} desta lei estadual de ordenamento."
+                )
+                + b") Tj ET",
+            ]
+            if i < 4:
+                xobjs[NameObject("/ImMap")] = _make_rgb_image_xobject(
+                    writer, 240, 180, color=body_colors[i]
+                )
+                # Body frame: y in [340, 560] -> visual top 282..502 -> cy ~ 0.46 (NOT margin)
+                ops.append(b"q 360 0 0 220 110 340 cm /ImMap Do Q")
+                xobjs[NameObject("/ImHdr")] = _make_rgb_image_xobject(
+                    writer, 300, 80, color=hdr_colors[i]
+                )
+                # Header margin: y in [750, 842] -> visual top 0..92 -> cy ~ 0.055 (margin, ratio ~0.11)
+                ops.append(b"q 595 0 0 92 0 750 cm /ImHdr Do Q")
+            resources = {
+                NameObject("/Font"): DictionaryObject({NameObject("/F1"): font_ref})
+            }
+            if xobjs:
+                resources[NameObject("/XObject")] = DictionaryObject(xobjs)
+            page[NameObject("/Resources")] = DictionaryObject(resources)
+            stream = DecodedStreamObject()
+            stream.set_data(b"\n".join(ops))
+            page[NameObject("/Contents")] = writer._add_object(stream)
+        buf = _io.BytesIO()
+        writer.write(buf)
+
+        md = await pdf_to_markdown(buf.getvalue(), executor="thread", embed_images=True)
+        imgs = pdf_mod._MD_BASE64_IMAGE_RE.findall(md)
+        # All 4 distinct body maps kept; all 4 margin header banners dropped.
+        assert len(imgs) == 4
+
+    def test_image_info_has_no_unread_fields(self):
+        from dataclasses import fields
+
+        names = {f.name for f in fields(pdf_mod._ImageInfo)}
+        assert names.isdisjoint({"page_index", "x0", "x1", "bottom", "bpp"})
+
+    async def test_pdf_runner_does_not_poison_pool_on_first_call_worker_oserror(self):
+        runner = PdfRunner(executor="auto", max_workers=1)
+        try:
+            with pytest.raises(FileNotFoundError, match="worker missing file"):
+                await runner.run(_raise_worker_file_not_found)
+            assert runner._process_unavailable is False
+            assert runner._pool is not None
+            pdf = make_digital_pdf("Art. 1º " + "Texto legal estadual. " * 10)
+            res = await runner.run(pdf_mod._extract_pdf_core, pdf, 0.1, False, False)
+            assert res.markdown is not None and "Art. 1º" in res.markdown
+        finally:
+            runner.shutdown(wait=True)
+
+    async def test_pdf_runner_concurrent_first_call_fallback_handles_runtime_error(
+        self, monkeypatch
+    ):
+        runner = PdfRunner(executor="auto", max_workers=2)
+
+        class _RacyPool:
+            def __init__(self, *args, **kwargs):
+                self._shutdown = False
+
+            def shutdown(self, *args, **kwargs):
+                self._shutdown = True
+
+        loop = asyncio.get_running_loop()
+        real_run_in_executor = loop.run_in_executor
+        calls = 0
+
+        def fake_run_in_executor(executor, func, *args):
+            nonlocal calls
+            if isinstance(executor, _RacyPool):
+                calls += 1
+                fut = loop.create_future()
+                if calls == 1:
+                    loop.call_soon(
+                        fut.set_exception, PermissionError("SemLock blocked")
+                    )
+                else:
+                    loop.call_soon(
+                        fut.set_exception,
+                        RuntimeError("cannot schedule new futures after shutdown"),
+                    )
+                return fut
+            return real_run_in_executor(executor, func, *args)
+
+        monkeypatch.setattr(pdf_mod, "ProcessPoolExecutor", _RacyPool)
+        monkeypatch.setattr(loop, "run_in_executor", fake_run_in_executor)
+
+        r1, r2 = await asyncio.gather(
+            runner.run(lambda x: x + 1, 10),
+            runner.run(lambda x: x + 1, 20),
+        )
+        assert calls == 2
+        assert (r1, r2) == (11, 21)
+        assert runner._process_unavailable is True
+
+    async def test_active_pdf_runner_contextvar_used_by_run_pdf_task(self):
+        custom = PdfRunner(executor="thread", max_workers=1)
+        seen: list[str] = []
+        orig_run = custom.run
+
+        async def tracked_run(fn, *args, **kwargs):
+            seen.append(fn.__name__)
+            return await orig_run(fn, *args, **kwargs)
+
+        custom.run = tracked_run  # type: ignore[method-assign]
+        token = pdf_mod.active_pdf_runner.set(custom)
+        try:
+            # Call the unpatched real function via module attribute isn't possible if conftest patched it;
+            # call PdfRunner / inspect run_pdf_task directly after checking token behavior.
+            def sample() -> int:
+                return 42
+
+            # Directly test _resolve_runner helper if present, and real run_pdf_task behavior.
+            assert pdf_mod.active_pdf_runner.get() is custom
+            resolved = pdf_mod._resolve_runner("auto", None)
+            assert resolved is custom
+            # Explicit override with a different mode bypasses active_pdf_runner.
+            other = pdf_mod._resolve_runner("process", 2)
+            assert other is not custom
+        finally:
+            pdf_mod.active_pdf_runner.reset(token)
+
+
+class TestScannedSpeedRevocationAndDirectPageOcr:
+    @staticmethod
+    def _make_scanned_page_with_text(
+        writer,
+        *,
+        text_lines: list[str],
+        render_mode: int,
+        image_ref,
+        img_box: tuple[float, float, float, float] = (0, 0, 595, 842),
+    ) -> None:
+        from pdf_fixtures import _escape_pdf_text, _make_helvetica_font
+        from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+        page = writer.add_blank_page(width=595, height=842)
+        font_ref = writer._add_object(_make_helvetica_font())
+        page[NameObject("/Resources")] = DictionaryObject(
+            {
+                NameObject("/Font"): DictionaryObject({NameObject("/F1"): font_ref}),
+                NameObject("/XObject"): DictionaryObject(
+                    {NameObject("/Im0"): image_ref}
+                ),
+            }
+        )
+        x0, y0, w, h = img_box
+        ops: list[bytes] = [f"q {w} 0 0 {h} {x0} {y0} cm /Im0 Do Q".encode("ascii")]
+        for idx, line in enumerate(text_lines):
+            y = 760 - idx * 20
+            ops.append(
+                b"BT /F1 10 Tf "
+                + f"{render_mode} Tr 50 {y} Td (".encode("ascii")
+                + _escape_pdf_text(line)
+                + b") Tj ET"
+            )
+        stream = DecodedStreamObject()
+        stream.set_data(b"\n".join(ops))
+        page[NameObject("/Contents")] = writer._add_object(stream)
+
+    def test_populate_page_objects_defers_image_metadata_when_overlapped_or_small(
+        self, monkeypatch
+    ):
+        import io as _io
+
+        import pypdf
+        from pdf_fixtures import _make_rgb_image_xobject
+
+        meta_calls = 0
+        real_get_meta = pdf_mod.pdfium_c.FPDFImageObj_GetImageMetadata
+
+        def spy_get_meta(*args, **kwargs):
+            nonlocal meta_calls
+            meta_calls += 1
+            return real_get_meta(*args, **kwargs)
+
+        monkeypatch.setattr(
+            pdf_mod.pdfium_c, "FPDFImageObj_GetImageMetadata", spy_get_meta
+        )
+
+        # 1. Full-page scanned image overlapped by >=5 invisible OCR text objects -> 0 meta calls!
+        w_ocrd = pypdf.PdfWriter()
+        img_ref = _make_rgb_image_xobject(w_ocrd, 200, 280)
+        self._make_scanned_page_with_text(
+            w_ocrd,
+            text_lines=[
+                f"Art. {i + 1}º Texto reconhecido na camada OCR." for i in range(8)
+            ],
+            render_mode=3,
+            image_ref=img_ref,
+        )
+        b_ocrd = _io.BytesIO()
+        w_ocrd.write(b_ocrd)
+        doc = pdf_mod._open_pdf(b_ocrd.getvalue())
+        try:
+            pa = pdf_mod._analyze_page(doc[0], 0, collect_image_hashes=False)
+        finally:
+            doc.close()
+        assert pa.img_coverage >= 0.95
+        assert pa.bpp1_unocrd_coverage == 0.0
+        assert meta_calls == 0
+
+        # 2. Small logo image (ratio < 0.05) with 0 text -> 0 meta calls!
+        w_small = pypdf.PdfWriter()
+        logo_ref = _make_rgb_image_xobject(w_small, 40, 40)
+        self._make_scanned_page_with_text(
+            w_small,
+            text_lines=[],
+            render_mode=0,
+            image_ref=logo_ref,
+            img_box=(20, 780, 60, 60),  # 3600 / (595*842) ~= 0.007 < 0.05
+        )
+        b_small = _io.BytesIO()
+        w_small.write(b_small)
+        doc2 = pdf_mod._open_pdf(b_small.getvalue())
+        try:
+            pdf_mod._analyze_page(doc2[0], 0, collect_image_hashes=False)
+        finally:
+            doc2.close()
+        assert meta_calls == 0
+
+        # 3. 1-bit CCITT masthead scan (ratio >= 0.05, inside_any < 5) -> MUST call meta!
+        ccitt_pdf = make_1bit_ccitt_masthead_pdf()
+        doc3 = pdf_mod._open_pdf(ccitt_pdf)
+        try:
+            pa3 = pdf_mod._analyze_page(doc3[0], 0, collect_image_hashes=False)
+        finally:
+            doc3.close()
+        assert meta_calls >= 2
+        assert pa3.bpp1_unocrd_coverage >= 0.25
+
+    async def test_large_scanned_pdf_with_short_cover_skips_object_walk_on_dense_pages(
+        self, monkeypatch
+    ):
+        import io as _io
+
+        import pypdf
+        from pdf_fixtures import _make_rgb_image_xobject
+
+        writer = pypdf.PdfWriter()
+        img_ref = _make_rgb_image_xobject(writer, 160, 220)
+        # Page 0: short cover/TOC page (<400 chars) with invisible OCR text layer.
+        self._make_scanned_page_with_text(
+            writer,
+            text_lines=[
+                "ESTADO DA PARAÍBA - LEI ORÇAMENTÁRIA ANUAL DE 2024",
+                "SUMÁRIO GERAL DAS DISPOSIÇÕES NORMATIVAS E ANEXOS",
+            ],
+            render_mode=3,
+            image_ref=img_ref,
+        )
+        # Pages 1..14: dense clean OCR'd pages (>=500 chars each).
+        dense_lines = [
+            f"Art. {k + 1}º Fica aprovado o orçamento estadual para fins administrativos regulares."
+            for k in range(8)
+        ]
+        for _ in range(14):
+            self._make_scanned_page_with_text(
+                writer, text_lines=dense_lines, render_mode=3, image_ref=img_ref
+            )
+        buf = _io.BytesIO()
+        writer.write(buf)
+        pdf = buf.getvalue()
+
+        inspected: list[int] = []
+        real_populate = pdf_mod._populate_page_objects
+
+        def spy_populate(page, pa, *args, **kwargs):
+            inspected.append(pa.page_index)
+            return real_populate(page, pa, *args, **kwargs)
+
+        monkeypatch.setattr(pdf_mod, "_populate_page_objects", spy_populate)
+        ocr = AsyncMock()
+        md = await pdf_to_markdown(pdf, ocr=ocr, executor="thread")
+        assert ocr.pdf.await_count == 0
+        assert "Art. 1º" in md
+        # Only the 10 sampled pages should have had object walks (NOT all 15!).
+        assert len(inspected) == 10
+
+    async def test_multipage_scanned_pdf_revocation_stamp_on_page0_routes_to_ocr(self):
+        import io as _io
+
+        import pypdf
+        from pdf_fixtures import _make_rgb_image_xobject
+
+        writer = pypdf.PdfWriter()
+        img_ref = _make_rgb_image_xobject(writer, 200, 280)
+        # Page 0: 100% scanned image + 57-char visible PDFescape revocation stamp (invis_text_ratio == 0.0).
+        stamp = "REVOGADA PELA LEI COMPLEMENTAR N 1234 DE 10 DE MAIO 2023!"
+        assert 53 <= len(stamp) <= 60
+        self._make_scanned_page_with_text(
+            writer, text_lines=[stamp], render_mode=0, image_ref=img_ref
+        )
+        # Pages 1..2: scanned pages with readable invisible OCR text layers (invis_text_ratio == 1.0).
+        for pno in (2, 3):
+            self._make_scanned_page_with_text(
+                writer,
+                text_lines=[
+                    f"Art. {pno}º Disposição normativa da página {pno} sobre finanças públicas estaduais."
+                    for _ in range(7)
+                ],
+                render_mode=3,
+                image_ref=img_ref,
+            )
+        buf = _io.BytesIO()
+        writer.write(buf)
+        pdf = buf.getvalue()
+
+        calls: list[list[int] | None] = []
+
+        class _PageAwareOCR:
+            async def pdf(self, data: bytes, pages: list[int] | None = None) -> str:
+                calls.append(list(pages) if pages is not None else None)
+                return "Art. 1º Texto completo da página zero recuperado via OCR."
+
+        md = await pdf_to_markdown(pdf, ocr=_PageAwareOCR(), executor="thread")  # type: ignore[arg-type]
+        assert calls == [[0]]
+        assert "recuperado via OCR" in md
+        assert "Art. 2º" in md and "Art. 3º" in md
+        assert md.find("Art. 1º") < md.find("Art. 2º")
+
+    async def test_large_digital_pdf_graphic_cover_and_short_invis_ocr_page_not_sent_to_ocr(
+        self,
+    ):
+        import io as _io
+
+        import pypdf
+        from pdf_fixtures import _add_text_page, _make_rgb_image_xobject
+
+        # 1. 12-page digital PDF with graphic front cover (100% image + 60-char visible title).
+        w_book = pypdf.PdfWriter()
+        cover_ref = _make_rgb_image_xobject(w_book, 200, 280)
+        self._make_scanned_page_with_text(
+            w_book,
+            text_lines=["CONSTITUIÇÃO DO ESTADO DO TOCANTINS - EDIÇÃO ATUALIZADA 2024"],
+            render_mode=0,
+            image_ref=cover_ref,
+        )
+        for idx in range(1, 12):
+            _add_text_page(
+                w_book,
+                f"Art. {idx}º Norma constitucional digital da página {idx} do livro oficial. "
+                * 8,
+            )
+        b_book = _io.BytesIO()
+        w_book.write(b_book)
+        ocr = AsyncMock()
+        md_book = await pdf_to_markdown(b_book.getvalue(), ocr=ocr, executor="thread")
+        assert ocr.pdf.await_count == 0
+        assert "Art. 1º" in md_book
+
+        # 2. 3-page scanned PDF where page 2 has a short (~95 char) INVISIBLE OCR signature block.
+        w_sig = pypdf.PdfWriter()
+        img_ref = _make_rgb_image_xobject(w_sig, 200, 280)
+        for pno in (1, 2):
+            self._make_scanned_page_with_text(
+                w_sig,
+                text_lines=[
+                    f"Art. {pno}º Disposição normativa estadual da página {pno} com texto OCR."
+                    for _ in range(7)
+                ],
+                render_mode=3,
+                image_ref=img_ref,
+            )
+        self._make_scanned_page_with_text(
+            w_sig,
+            text_lines=[
+                "Palácio do Governo, em 10 de maio de 2024.",
+                "FULANO DE TAL - Governador do Estado.",
+            ],
+            render_mode=3,
+            image_ref=img_ref,
+        )
+        b_sig = _io.BytesIO()
+        w_sig.write(b_sig)
+        ocr2 = AsyncMock()
+        md_sig = await pdf_to_markdown(b_sig.getvalue(), ocr=ocr2, executor="thread")
+        assert ocr2.pdf.await_count == 0
+        assert "Governador do Estado" in md_sig
+
+    async def test_selective_per_page_ocr_passes_pages_directly_without_slicing(
+        self, monkeypatch
+    ):
+        from pydantic_ai.messages import ModelResponse, TextPart
+        from pydantic_ai.models.function import FunctionModel
+
+        from legisbr.core.ocr import OCR
+
+        pdf = make_partial_ocr_pdf(image_only_pages=2)
+
+        def fail_slice(*args, **kwargs):
+            raise AssertionError(
+                "slice_pdf_pages must not be called when ocr.pdf supports pages="
+            )
+
+        monkeypatch.setattr(pdf_mod, "slice_pdf_pages", fail_slice)
+
+        # 1. Custom page-aware stub receives original bytes + 0-based page list.
+        seen: list[tuple[bytes, list[int] | None]] = []
+
+        class _StubOCR:
+            async def pdf(self, data: bytes, pages: list[int] | None = None) -> str:
+                seen.append((data, list(pages) if pages is not None else None))
+                return "Art. 2º Páginas 2 e 3 transcritas sem slicing."
+
+        md = await pdf_to_markdown(pdf, ocr=_StubOCR(), executor="thread")  # type: ignore[arg-type]
+        assert seen == [(pdf, [1, 2])]
+        assert "Art. 1º" in md and "Art. 2º" in md
+        assert md.find("Art. 1º") < md.find("Art. 2º")
+
+        # 2. Real OCR instance also bypasses slice_pdf_pages and renders only bad pages!
+        ocr = OCR("test", batch_size=5, concurrency=2)
+        seen_image_counts: list[int] = []
+
+        async def respond(messages, info):
+            count = sum(
+                1
+                for msg in messages
+                for part in getattr(msg, "parts", ())
+                for item in (
+                    part.content
+                    if isinstance(getattr(part, "content", None), list)
+                    else ()
+                )
+                if getattr(item, "media_type", "") == "image/jpeg"
+            )
+            seen_image_counts.append(count)
+            return ModelResponse(
+                parts=[TextPart("Art. 2º Texto real OCR das páginas 2 e 3.")]
+            )
+
+        with ocr.agent.override(model=FunctionModel(respond)):
+            md_real = await pdf_to_markdown(pdf, ocr=ocr, executor="thread")
+        assert seen_image_counts == [2]
+        assert "Art. 1º" in md_real and "Texto real OCR" in md_real

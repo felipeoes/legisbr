@@ -6,7 +6,7 @@ import asyncio
 import html as html_lib
 import io
 import re
-import string
+import struct
 import zipfile
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -16,6 +16,11 @@ from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 from html_to_markdown import ConversionOptions, PreprocessingOptions
 from html_to_markdown import convert as html_to_md
 
+from legisbr.core._markdown import (
+    clean_markdown_core,
+    clean_md_tag,
+    valid_markdown_core,
+)
 from legisbr.core.http import HttpClient, Response
 from legisbr.core.images import ImageCache, _detect_image_mime, inline_images_in_html
 from legisbr.core.pdf import PdfExecutor, pdf_to_markdown
@@ -30,6 +35,7 @@ __all__ = [
     "clean_md_tag",
     "clean_norm_soup",
     "detect_extension",
+    "doc_bytes_to_markdown",
     "html_to_markdown",
     "infer_type_by_prefix",
     "infer_type_from_title",
@@ -45,26 +51,6 @@ __all__ = [
 ]
 
 
-def clean_md_tag(md_content: str) -> str:
-    if md_content.startswith("```markdown"):
-        md_content = md_content.removeprefix("```markdown").strip()
-    elif md_content.startswith("```md"):
-        md_content = md_content.removeprefix("```md").strip()
-    if md_content.endswith("```"):
-        md_content = md_content.removesuffix("```").strip()
-    return md_content
-
-
-_SERVER_ERROR_PATTERNS: list[str] = [
-    "the requested url was not found on this server",
-    "was not found on this server",
-    "file or directory not found",
-    "failed to open stream",
-    "http request failed",
-    "service unavailable",
-    "doesn't work properly without javascript enabled",
-    "object reference not set to an instance of an object",
-]
 _DISCLAIMER_RE = re.compile(
     "(Est[ea]\\s+(texto|conte[uú]do)|Ess[ea]\\s+texto)\\s+n[aã]o\\s+substitui",
     re.IGNORECASE,
@@ -77,7 +63,7 @@ _MAIN_STRING_TYPES = Tag.MAIN_CONTENT_STRING_TYPES
 
 def is_pdf(body: bytes, content_type: str = "") -> bool:
     """Check if content is a PDF based on content type or magic bytes."""
-    return "pdf" in content_type.lower() or body[:4] == b"%PDF"
+    return "pdf" in content_type.lower() or b"%PDF-" in body[:1024]
 
 
 def _is_image_bytes(raw: bytes) -> bool:
@@ -98,10 +84,12 @@ def detect_extension(content_type: str, filename: str | None = None) -> str:
         return ".pdf"
     if "html" in ct:
         return ".html"
+    if "officedocument.wordprocessing" in ct:
+        return ".docx"
+    if "msword" in ct:
+        return ".doc"
     if "xml" in ct:
         return ".xml"
-    if "msword" in ct or "officedocument.wordprocessing" in ct:
-        return ".docx"
     if "rtf" in ct:
         return ".rtf"
     if "plain" in ct:
@@ -111,17 +99,36 @@ def detect_extension(content_type: str, filename: str | None = None) -> str:
 
 def sniff_extension(content: bytes) -> str | None:
     """Extension from the bytes themselves; servers often mislabel files."""
-    if content.startswith(b"%PDF"):
+    if b"%PDF-" in content[:1024]:
         return ".pdf"
     if content.startswith(b"PK\x03\x04"):
         try:
             with zipfile.ZipFile(io.BytesIO(content)) as archive:
-                return ".docx" if "word/document.xml" in archive.namelist() else None
+                names = set(archive.namelist())
+                if "word/document.xml" in names:
+                    return ".docx"
+                if "xl/workbook.xml" in names:
+                    return ".xlsx"
+                if (
+                    "mimetype" in names
+                    and b"opendocument.text" in archive.read("mimetype")[:128]
+                ) or ("content.xml" in names and "META-INF/manifest.xml" in names):
+                    return ".odt"
+                return ".zip"
         except zipfile.BadZipFile:
             return None
     if content.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):  # OLE2: Word 97 .doc
         return ".doc"
-    if content[:1024].lstrip().lower().startswith((b"<!doctype html", b"<html")):
+    head = (
+        content[:1024]
+        .lstrip(b" \t\r\n")
+        .removeprefix(b"\xef\xbb\xbf")
+        .lstrip(b" \t\r\n")
+        .lower()
+    )
+    if head.startswith((b"<!doctype html", b"<html")):
+        return ".html"
+    if head.startswith(b"<?xml") and (b"<html" in head or b"<!doctype html" in head):
         return ".html"
     return None
 
@@ -131,7 +138,6 @@ def wrap_html(content: str) -> str:
     return f"<html><body>{content}</body></html>"
 
 
-_C1_RE = re.compile("[\x80-\x9f]")
 _LINE_THROUGH_RE = re.compile(
     r"text-decoration(?:-[a-z]+)?\s*:\s*[^;]*\bline-through\b", re.IGNORECASE
 )
@@ -188,7 +194,6 @@ _OPERATIVE_CLAUSE_START_RE = re.compile(
 )
 _PRE_BLOCK_RE = re.compile(r"(<pre\b[^>]*>)(.*?)(</pre>)", re.IGNORECASE | re.DOTALL)
 _PRE_NEWLINE_SENTINEL = "\ue000LEGISBR_PRE_NL\ue000"
-_MD_LINK_RE = re.compile(r"(?<!\!)\[([^\]]*)\]\([^)]*\)")
 _QUAD_TILDE_RE = re.compile(r"(?<!~)~~~~(?!~)")
 _STRIKE_TOKEN_RE = re.compile(r"<(/?)(?:s|del|strike)\b[^>]*>", re.IGNORECASE)
 _HTML_TAG_RE = re.compile(r"<[^>]*>")
@@ -205,18 +210,9 @@ _HTML_TO_MD_OPTIONS = ConversionOptions(
 )
 
 
-def _from_cp1252(match: re.Match[str]) -> str:
-    return bytes([ord(match.group())]).decode("cp1252", errors="ignore")
-
-
 def clean_markdown(text: str, replace: list[tuple[str, str]] | None = None) -> str:
     """Clean markdown text by removing links and applying custom replacements."""
-    text = clean_md_tag(text)
-    # Sources that decode cp1252 as Latin-1 leave C1 controls for dashes and quotes.
-    text = _C1_RE.sub(_from_cp1252, text)
-    text = text.replace("\u00a0", " ").replace("\u00ad", "")
-    if "](" in text:
-        text = _MD_LINK_RE.sub("\\1", text)
+    text = clean_markdown_core(text)
     # Collapse adjacent strikethrough boundaries (e.g. ``<span><s>a</s></span><s>b</s>``
     # or stripped ``[~~a~~](url)~~b~~``) so CommonMark ``~~~~`` fences never appear.
     if "~~~~" in text:
@@ -450,27 +446,13 @@ def _apply_strikethrough(tag: Tag) -> None:
                 _apply_strikethrough(child)
         return
 
-    if tag.name in _STRUCTURAL_STRIKE_TAGS:
-        if not tag.find(_STRUCTURAL_STRIKE_TAGS):
-            _wrap_children_in_strike(tag)
-            return
-        inline_run: list[Any] = []
-        for child in list(tag.contents):
-            is_structural_child = isinstance(child, Tag) and (
-                child.name in _STRUCTURAL_STRIKE_TAGS
-                or child.find(_STRUCTURAL_STRIKE_TAGS) is not None
-            )
-            if is_structural_child:
-                _wrap_inline_run_in_strike(inline_run)
-                inline_run.clear()
-                _apply_strikethrough(child)
-            else:
-                inline_run.append(child)
-        _wrap_inline_run_in_strike(inline_run)
+    has_structural = tag.find(_STRUCTURAL_STRIKE_TAGS) is not None
+    if tag.name in _STRUCTURAL_STRIKE_TAGS and not has_structural:
+        _wrap_children_in_strike(tag)
         return
 
-    if tag.find(_STRUCTURAL_STRIKE_TAGS):
-        inline_run = []
+    if has_structural:
+        inline_run: list[Any] = []
         for child in list(tag.contents):
             is_structural_child = isinstance(child, Tag) and (
                 child.name in _STRUCTURAL_STRIKE_TAGS
@@ -632,26 +614,7 @@ def infer_type_from_title(title: str, types: dict | list) -> str | None:
 
 def valid_markdown(text_markdown: str | None, min_length: int = 50) -> tuple[bool, str]:
     """Validate markdown text using common patterns found across all scrapers."""
-    if not text_markdown:
-        return (False, "text_markdown is None or empty")
-    stripped = text_markdown.strip()
-    if not stripped:
-        return (False, "text_markdown is empty after strip")
-    cleaned = stripped.translate(
-        str.maketrans("", "", string.punctuation + string.whitespace)
-    )
-    if not cleaned:
-        return (False, "text_markdown contains only punctuation/whitespace")
-    lower = stripped.lower()
-    for pattern in _SERVER_ERROR_PATTERNS:
-        if pattern in lower:
-            return (False, f"text_markdown contains server error: {pattern}")
-    if len(stripped) < min_length:
-        return (
-            False,
-            f"text_markdown too short ({len(stripped)} < {min_length} chars)",
-        )
-    return (True, "")
+    return valid_markdown_core(text_markdown, min_length=min_length)
 
 
 def _needs_strikethrough_normalization(html: str) -> bool:
@@ -749,8 +712,13 @@ async def bytes_to_markdown(
     pdf_workers: int | None = None,
 ) -> str:
     if is_pdf(data, content_type):
-        if not data.startswith(b"%PDF"):
+        pdf_offset = data[:1024].find(b"%PDF-")
+        if pdf_offset < 0:
             raise ValueError(f"Expected PDF content from {url}")
+        if pdf_offset > 0:
+            prefix = data[:pdf_offset]
+            if not prefix.replace(b"\xef\xbb\xbf", b"").strip():
+                data = data[pdf_offset:]
         return await pdf_to_markdown(
             data, ocr, executor=pdf_executor, max_workers=pdf_workers
         )
@@ -770,13 +738,379 @@ async def bytes_to_markdown(
         result = await asyncio.to_thread(mammoth.convert_to_html, io.BytesIO(data))
         return await html_to_markdown(result.value, url, fetch_image, cache=image_cache)
     if sniffed == ".doc":
-        # OLE2 binary Word 97 (.doc) has no pure-Python converter; fail explicitly.
+        # OLE2 binary Word 97 (.doc) is opt-in via doc_bytes_to_markdown(); fail explicitly here.
         raise ValueError(f"Legacy Word/Office (OLE2) file is not supported: {url}")
+    if sniffed in {".odt", ".xlsx", ".zip"}:
+        raise ValueError(f"Unsupported Office/ZIP format ({sniffed}): {url}")
     response = Response(url, 200, {"Content-Type": content_type}, data)
     if sniffed is None and response.content_type == "text/plain":
         text = response.text.replace("\r\n", "\n").replace("\r", "\n")
         return clean_markdown(text)
     return await html_to_markdown(response.text, url, fetch_image, cache=image_cache)
+
+
+_OLE2_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+_OLE2_MAXREGSECT = 0xFFFFFFFA
+_OLE2_ENDOFCHAIN = 0xFFFFFFFE
+_OLE2_FREESECT = 0xFFFFFFFF
+_OLE2_NOSTREAM = 0xFFFFFFFF
+_DOC_CONTROL_RE = re.compile(r"[\x00-\x06\x08\x0e-\x1f]")
+_DOC_ROW_END_RE = re.compile(r"\x07{2,}(?!\n)")
+_DOC_MULTI_BLANK_RE = re.compile(r"\n{3,}")
+
+
+def _strip_word_fields(text: str) -> str:
+    """Remove Word97 field code instructions (\\x13...\\x14...\\x15), keeping visible results."""
+    if "\x13" not in text and "\x14" not in text and "\x15" not in text:
+        return text
+    out: list[str] = []
+    stack: list[bool] = []
+    for ch in text:
+        if ch == "\x13":
+            stack.append(False)
+        elif ch == "\x14":
+            if stack:
+                stack[-1] = True
+        elif ch == "\x15":
+            if stack:
+                stack.pop()
+        elif not stack or all(stack):
+            out.append(ch)
+    return "".join(out)
+
+
+def _doc_reconstruct_tables(text: str) -> str:
+    """Convert \\x07-delimited Word97 table runs into GFM Markdown tables."""
+    if "\x07" not in text:
+        return text
+    expanded = _DOC_ROW_END_RE.sub(lambda m: m.group(0) + "\n", text)
+    out_lines: list[str] = []
+    table_rows: list[list[str]] = []
+    pending_row = ""
+
+    def flush_table() -> None:
+        if not table_rows:
+            return
+        ncols = max(len(r) for r in table_rows)
+        if ncols >= 2:
+            if out_lines and out_lines[-1] != "":
+                out_lines.append("")
+            for idx, row in enumerate(table_rows):
+                cells = [" ".join(c.split()).replace("|", "\\|") for c in row] + [
+                    ""
+                ] * (ncols - len(row))
+                out_lines.append("| " + " | ".join(cells) + " |")
+                if idx == 0:
+                    out_lines.append("| " + " | ".join(["---"] * ncols) + " |")
+            out_lines.append("")
+        else:
+            for row in table_rows:
+                cell = " ".join(row[0].split()) if row else ""
+                if cell:
+                    out_lines.append(cell)
+        table_rows.clear()
+
+    for line in expanded.split("\n"):
+        if pending_row:
+            pending_row = f"{pending_row} {line}"
+            if pending_row.endswith("\x07\x07"):
+                table_rows.append(pending_row[:-2].split("\x07"))
+                pending_row = ""
+            continue
+        if "\x07" not in line:
+            flush_table()
+            out_lines.append(line)
+        elif line.endswith("\x07\x07"):
+            table_rows.append(line[:-2].split("\x07"))
+        else:
+            pending_row = line
+
+    if pending_row:
+        if table_rows:
+            table_rows.append(pending_row.rstrip("\x07").split("\x07"))
+        else:
+            out_lines.append(" ".join(pending_row.replace("\x07", " ").split()))
+    flush_table()
+    return "\n".join(out_lines)
+
+
+def _ole2_extract_word97_streams(data: bytes) -> tuple[bytes, bytes]:
+    """Read root-level ``WordDocument`` and ``1Table``/``0Table`` from an OLE2 CFBF binary."""
+    if len(data) < 512 or data[:8] != _OLE2_MAGIC:
+        raise ValueError("Invalid OLE2 Compound File header")
+    major_version, byte_order, sector_shift, mini_shift = struct.unpack_from(
+        "<HHHH", data, 0x1A
+    )
+    if (
+        byte_order != 0xFFFE
+        or sector_shift not in (9, 12)
+        or mini_shift == 0
+        or mini_shift > sector_shift
+    ):
+        raise ValueError("Unsupported or corrupt OLE2 header parameters")
+    sector_size = 1 << sector_shift
+    mini_size = 1 << mini_shift
+    if len(data) < sector_size:
+        raise ValueError("Truncated OLE2 header")
+    ints_per_sector = sector_size // 4
+
+    num_fat_sectors, first_dir_sector = struct.unpack_from("<II", data, 0x2C)
+    mini_cutoff, first_minifat, num_minifat, first_difat, num_difat = (
+        struct.unpack_from("<IIIII", data, 0x38)
+    )
+
+    def read_sector(sid: int) -> bytes:
+        if sid > _OLE2_MAXREGSECT:
+            raise ValueError(f"Invalid OLE2 sector id: {sid:#x}")
+        off = (sid + 1) * sector_size
+        end = off + sector_size
+        if end > len(data):
+            raise ValueError("Truncated OLE2 sector")
+        return data[off:end]
+
+    fat_sids = [
+        sid
+        for sid in struct.unpack_from("<109I", data, 0x4C)
+        if sid != _OLE2_FREESECT and sid != _OLE2_ENDOFCHAIN
+    ]
+    max_sectors = max(1, len(data) // sector_size)
+    difat_limit = num_difat if num_difat > 0 else max_sectors
+    difat_sid = first_difat
+    seen_difat: set[int] = set()
+    while difat_sid <= _OLE2_MAXREGSECT and len(seen_difat) < difat_limit:
+        if difat_sid in seen_difat:
+            raise ValueError("Cyclic OLE2 DIFAT chain")
+        seen_difat.add(difat_sid)
+        entries = struct.unpack(f"<{ints_per_sector}I", read_sector(difat_sid))
+        for sid in entries[:-1]:
+            if sid != _OLE2_FREESECT and sid != _OLE2_ENDOFCHAIN:
+                fat_sids.append(sid)
+        difat_sid = entries[-1]
+    if num_fat_sectors > 0:
+        fat_sids = fat_sids[:num_fat_sectors]
+    if not fat_sids:
+        raise ValueError("OLE2 file has no FAT sectors")
+
+    fat: list[int] = []
+    for fat_sid in fat_sids:
+        fat.extend(struct.unpack(f"<{ints_per_sector}I", read_sector(fat_sid)))
+
+    def read_fat_chain(start_sid: int, size: int | None = None) -> bytes:
+        if size == 0:
+            return b""
+        chunks: list[bytes] = []
+        seen: set[int] = set()
+        sid = start_sid
+        total = 0
+        while sid != _OLE2_ENDOFCHAIN:
+            if sid > _OLE2_MAXREGSECT or sid >= len(fat):
+                raise ValueError(f"Invalid OLE2 FAT chain sector: {sid:#x}")
+            if sid in seen:
+                raise ValueError("Cyclic OLE2 FAT chain")
+            seen.add(sid)
+            chunk = read_sector(sid)
+            chunks.append(chunk)
+            total += len(chunk)
+            if size is not None and total >= size:
+                break
+            sid = fat[sid]
+        raw = b"".join(chunks)
+        if size is not None:
+            if len(raw) < size:
+                raise ValueError("Truncated OLE2 stream")
+            return raw[:size]
+        return raw
+
+    dir_bytes = read_fat_chain(first_dir_sector)
+    num_entries = len(dir_bytes) // 128
+    if num_entries == 0:
+        raise ValueError("Empty OLE2 directory")
+
+    def parse_dir_entry(index: int) -> tuple[str, int, int, int, int, int, int]:
+        base = index * 128
+        name_len = struct.unpack_from("<H", dir_bytes, base + 0x40)[0]
+        raw_name = dir_bytes[base : base + min(name_len, 64)]
+        name = raw_name.decode("utf-16le", errors="replace").rstrip("\x00")
+        obj_type = dir_bytes[base + 0x42]
+        left_sid, right_sid, child_sid = struct.unpack_from(
+            "<III", dir_bytes, base + 0x44
+        )
+        start_sector = struct.unpack_from("<I", dir_bytes, base + 0x74)[0]
+        if major_version >= 4:
+            size = struct.unpack_from("<Q", dir_bytes, base + 0x78)[0]
+        else:
+            size = struct.unpack_from("<I", dir_bytes, base + 0x78)[0]
+        return name, obj_type, left_sid, right_sid, child_sid, start_sector, size
+
+    root_entry = parse_dir_entry(0)
+    if root_entry[1] != 5:
+        raise ValueError("Missing OLE2 Root Entry")
+    root_child_sid, root_start, root_size = root_entry[4], root_entry[5], root_entry[6]
+
+    # Traverse ONLY direct children of Root Entry's red-black tree (never descend into
+    # nested storages like ObjectPool, which embed coat-of-arms WordDocument decoys).
+    direct_entries: dict[str, tuple[int, int]] = {}
+    if root_child_sid != _OLE2_NOSTREAM:
+        stack = [root_child_sid]
+        visited_dirs: set[int] = set()
+        while stack:
+            did = stack.pop()
+            if did == _OLE2_NOSTREAM or did in visited_dirs:
+                continue
+            if did >= num_entries:
+                raise ValueError("Corrupt OLE2 directory index")
+            visited_dirs.add(did)
+            name, obj_type, left_sid, right_sid, _, start_sector, size = (
+                parse_dir_entry(did)
+            )
+            if left_sid != _OLE2_NOSTREAM:
+                stack.append(left_sid)
+            if right_sid != _OLE2_NOSTREAM:
+                stack.append(right_sid)
+            if obj_type == 2 and name:
+                direct_entries[name] = (start_sector, size)
+
+    direct_by_lower = {k.lower(): v for k, v in direct_entries.items()}
+    word_entry = direct_entries.get("WordDocument") or direct_by_lower.get(
+        "worddocument"
+    )
+    if word_entry is None:
+        raise ValueError("OLE2 file is missing root WordDocument stream")
+
+    minifat: list[int] | None = None
+    mini_stream: bytes | None = None
+
+    def read_stream(start_sector: int, size: int) -> bytes:
+        nonlocal minifat, mini_stream
+        if size == 0:
+            return b""
+        if size < mini_cutoff:
+            if minifat is None or mini_stream is None:
+                if (
+                    root_start > _OLE2_MAXREGSECT
+                    or first_minifat > _OLE2_MAXREGSECT
+                    or num_minifat == 0
+                ):
+                    raise ValueError("Missing OLE2 MiniFAT or MiniStream")
+                minifat_bytes = read_fat_chain(first_minifat, num_minifat * sector_size)
+                minifat = list(
+                    struct.unpack(f"<{len(minifat_bytes) // 4}I", minifat_bytes)
+                )
+                mini_stream = read_fat_chain(root_start, root_size)
+            chunks: list[bytes] = []
+            seen_mini: set[int] = set()
+            msid = start_sector
+            total = 0
+            while msid != _OLE2_ENDOFCHAIN:
+                if msid > _OLE2_MAXREGSECT or msid >= len(minifat):
+                    raise ValueError(f"Invalid OLE2 MiniFAT sector: {msid:#x}")
+                if msid in seen_mini:
+                    raise ValueError("Cyclic OLE2 MiniFAT chain")
+                seen_mini.add(msid)
+                off = msid * mini_size
+                if off >= len(mini_stream):
+                    raise ValueError("Truncated OLE2 MiniStream")
+                chunks.append(mini_stream[off : off + mini_size])
+                total += mini_size
+                if total >= size:
+                    break
+                msid = minifat[msid]
+            raw = b"".join(chunks)
+            if len(raw) < size:
+                raise ValueError("Truncated OLE2 mini stream")
+            return raw[:size]
+        return read_fat_chain(start_sector, size)
+
+    word_doc = read_stream(*word_entry)
+    if len(word_doc) < 0x01AA:
+        raise ValueError("Truncated Word97 FIB header")
+    w_ident = struct.unpack_from("<H", word_doc, 0x0000)[0]
+    if w_ident != 0xA5EC:
+        raise ValueError(
+            f"Unsupported or non-Word97 .doc format (wIdent=0x{w_ident:04x})"
+        )
+    flags = struct.unpack_from("<H", word_doc, 0x000A)[0]
+    if flags & 0x0100:
+        raise ValueError("Encrypted Word97 .doc file is not supported")
+
+    table_name = "1Table" if (flags & 0x0200) else "0Table"
+    table_entry = direct_entries.get(table_name) or direct_by_lower.get(
+        table_name.lower()
+    )
+    if table_entry is None:
+        raise ValueError(f"Missing root {table_name} stream in Word97 .doc")
+    table_stream = read_stream(*table_entry)
+    return word_doc, table_stream
+
+
+def doc_bytes_to_markdown(data: bytes) -> str:
+    """Extract clean Markdown text and GFM tables from a Word 97–2003 OLE2 ``.doc`` binary."""
+    word_doc, table_stream = _ole2_extract_word97_streams(data)
+    ccp_text = struct.unpack_from("<I", word_doc, 0x004C)[0]
+    fc_clx, lcb_clx = struct.unpack_from("<II", word_doc, 0x01A2)
+    if lcb_clx == 0 or fc_clx + lcb_clx > len(table_stream):
+        raise ValueError("Invalid or truncated Word97 CLX piece table")
+
+    clx = table_stream[fc_clx : fc_clx + lcb_clx]
+    pos = 0
+    while pos < len(clx) and clx[pos] == 0x01:
+        if pos + 3 > len(clx):
+            raise ValueError("Truncated Word97 CLX Prc record")
+        cb_grpprl = struct.unpack_from("<H", clx, pos + 1)[0]
+        pos += 3 + cb_grpprl
+    if pos + 5 > len(clx) or clx[pos] != 0x02:
+        raise ValueError("Missing Word97 CLX Pcdt piece table")
+    pcdt_lcb = struct.unpack_from("<I", clx, pos + 1)[0]
+    pcdt_start = pos + 5
+    if pcdt_lcb < 4 or (pcdt_lcb - 4) % 12 != 0 or pcdt_start + pcdt_lcb > len(clx):
+        raise ValueError("Invalid Word97 CLX PlcPcd length")
+
+    if ccp_text == 0:
+        return ""
+
+    n_pieces = (pcdt_lcb - 4) // 12
+    cps = struct.unpack_from(f"<{n_pieces + 1}I", clx, pcdt_start)
+    pcd_base = pcdt_start + 4 * (n_pieces + 1)
+    parts: list[str] = []
+    for i in range(n_pieces):
+        cp_start = cps[i]
+        cp_end = cps[i + 1]
+        if cp_end < cp_start:
+            raise ValueError("Invalid Word97 piece character positions")
+        if cp_start >= ccp_text:
+            break
+        if cp_end > ccp_text:
+            cp_end = ccp_text
+        char_count = cp_end - cp_start
+        if char_count == 0:
+            continue
+        fc = struct.unpack_from("<I", clx, pcd_base + i * 8 + 2)[0]
+        raw_fc = fc & 0x3FFFFFFF
+        if fc & 0x40000000:
+            byte_offset = raw_fc // 2
+            byte_end = byte_offset + char_count
+            if byte_end > len(word_doc):
+                raise ValueError("Truncated Word97 compressed text piece")
+            parts.append(
+                word_doc[byte_offset:byte_end].decode("cp1252", errors="replace")
+            )
+        else:
+            byte_offset = raw_fc
+            byte_end = byte_offset + char_count * 2
+            if byte_end > len(word_doc):
+                raise ValueError("Truncated Word97 UTF-16LE text piece")
+            parts.append(
+                word_doc[byte_offset:byte_end].decode("utf-16le", errors="replace")
+            )
+
+    text = _strip_word_fields("".join(parts))
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = text.replace("\x0b", "\n").replace("\x0c", "\n\n").replace("\x1e", "-")
+    text = _DOC_CONTROL_RE.sub("", text)
+    text = _doc_reconstruct_tables(text)
+    text = "\n".join(line.rstrip() for line in text.split("\n"))
+    text = _DOC_MULTI_BLANK_RE.sub("\n\n", text)
+    return clean_markdown(text)
 
 
 def normalize_type(

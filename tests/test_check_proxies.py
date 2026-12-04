@@ -22,3 +22,77 @@ def test_candidates_keep_one_proxy_per_exit_ip_fastest_first():
         "http://b:2",
         "http://c:3",
     ]
+
+
+async def test_check_proxies_atomic_write_and_hoisted_headers(tmp_path, monkeypatch):
+    import sys
+    from unittest.mock import AsyncMock, MagicMock
+
+    source = tmp_path / "proxies.txt"
+    source.write_text("http://a:1\nhttp://b:2\n", encoding="utf-8")
+    out = tmp_path / "proxies.out.txt"
+
+    # Verify _get reuses hoisted headers instead of instantiating HttpClient per call.
+    init_calls = 0
+
+    class SpyHttpClient:
+        def __init__(self) -> None:
+            nonlocal init_calls
+            init_calls += 1
+            self.headers = {"User-Agent": "spy-ua"}
+
+    monkeypatch.setattr(check_proxies, "HttpClient", SpyHttpClient)
+    if hasattr(check_proxies, "_HEADERS"):
+        monkeypatch.setattr(check_proxies, "_HEADERS", None)
+
+    resp = MagicMock()
+    resp.raise_for_status = MagicMock()
+    resp.read = AsyncMock(return_value=b"1.2.3.4")
+    resp_ctx = MagicMock()
+    resp_ctx.__aenter__ = AsyncMock(return_value=resp)
+    resp_ctx.__aexit__ = AsyncMock(return_value=False)
+
+    sess = MagicMock()
+    sess.get = MagicMock(return_value=resp_ctx)
+    sess_ctx = MagicMock()
+    sess_ctx.__aenter__ = AsyncMock(return_value=sess)
+    sess_ctx.__aexit__ = AsyncMock(return_value=False)
+
+    monkeypatch.setattr(
+        check_proxies.aiohttp, "ClientSession", MagicMock(return_value=sess_ctx)
+    )
+    monkeypatch.setattr(check_proxies.aiohttp, "TCPConnector", MagicMock())
+
+    await check_proxies._get(None, check_proxies.ECHO_URL, 5)
+    await check_proxies._get(None, check_proxies.ECHO_URL, 5)
+    assert init_calls == 1
+
+    # Verify main() writes atomically via .tmp + os.replace.
+    replace_calls: list[tuple[Path, Path]] = []
+    real_replace = check_proxies.os.replace if hasattr(check_proxies, "os") else None
+    import os as _os
+
+    def spy_replace(src, dst):
+        replace_calls.append((Path(src), Path(dst)))
+        (real_replace or _os.replace)(src, dst)
+
+    monkeypatch.setattr(_os, "replace", spy_replace)
+    monkeypatch.setattr(
+        check_proxies,
+        "_get",
+        AsyncMock(
+            side_effect=[
+                (b"9.9.9.9", 0.1),  # own_ip
+                (b"1.1.1.1", 0.2),  # a:1
+                (b"2.2.2.2", 0.3),  # b:2
+                (b"Paran ok", 0.2),  # reaches a:1
+                (b"Paran ok", 0.3),  # reaches b:2
+            ]
+        ),
+    )
+    monkeypatch.setattr(sys, "argv", ["check_proxies.py", str(source), str(out)])
+    await check_proxies.main()
+
+    assert out.read_text(encoding="utf-8") == "http://a:1\nhttp://b:2\n"
+    assert not out.with_name(out.name + ".tmp").exists()
+    assert replace_calls == [(out.with_name(out.name + ".tmp"), out)]

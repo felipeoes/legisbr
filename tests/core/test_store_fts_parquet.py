@@ -760,16 +760,35 @@ async def test_archive_index_parallel_multi_archive_bm25_parity_and_thread_safet
         parallel_stats = parallel_idx.stats()
         assert len(parallel_idx._conn_cache) == 12
 
-        # Exact BM25 ranking parity against single-archive sequential queries.
-        sequential_hits: list[SearchHit] = []
+        # Exact RRF ranking parity against single-archive sequential queries.
+        per_archive_parts: list[list[SearchHit]] = []
         for i in range(12):
             name = f"ESTADO_{i:02d}"
             with ArchiveIndex(databases={name: data_dir / name / "documents.db"}) as si:
-                sequential_hits.extend(si.query("ambiental", limit=15))
-        sequential_hits.sort(key=lambda h: (h.rank, h.source, h.id))
-        expected = sequential_hits[:15]
+                per_archive_parts.append(si.query("ambiental", limit=15))
+        from dataclasses import replace as dc_replace
+
+        scored: list[tuple[float, float, str, int, SearchHit]] = []
+        for part in per_archive_parts:
+            for pos, hit in enumerate(part, start=1):
+                rrf_rank = -1.0 / (60.0 + pos)
+                scored.append(
+                    (
+                        rrf_rank,
+                        hit.rank,
+                        hit.source,
+                        hit.id,
+                        dc_replace(hit, rank=rrf_rank),
+                    )
+                )
+        scored.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+        expected = [item[4] for item in scored[:15]]
 
         assert parallel_hits == expected
+        assert all(
+            parallel_hits[i].rank <= parallel_hits[i + 1].rank
+            for i in range(len(parallel_hits) - 1)
+        )
         assert [s["source"] for s in parallel_sources] == [
             f"ESTADO_{i:02d}" for i in range(12)
         ]
@@ -777,6 +796,10 @@ async def test_archive_index_parallel_multi_archive_bm25_parity_and_thread_safet
             f"ESTADO_{i:02d}" for i in range(12)
         ]
         assert all(s["documents"] == 3 for s in parallel_sources)
+
+        # Reusable ThreadPoolExecutor is created once and reused across calls.
+        pool_after_first = parallel_idx._state.pool
+        assert pool_after_first is not None
 
         # Concurrent multi-threaded callers sharing the same ArchiveIndex must stay safe & exact.
         with ThreadPoolExecutor(max_workers=6) as callers:
@@ -786,6 +809,384 @@ async def test_archive_index_parallel_multi_archive_bm25_parity_and_thread_safet
             ]
             for fut in futures:
                 assert fut.result() == expected
+        assert parallel_idx._state.pool is pool_after_first
 
-    # Exiting context manager closed all 12 cached connections.
+    # Exiting context manager closed all 12 cached connections and shut down the pool.
     assert parallel_idx._conn_cache == {}
+    assert parallel_idx._state.pool is None
+
+
+async def test_rebuild_fts_is_atomic_on_mid_rebuild_failure(tmp_path, monkeypatch):
+    from legisbr.core import store as store_mod
+
+    db_path = tmp_path / "documents.db"
+    async with Store(db_path, fts=True, source="AC") as store:
+        await store.save(
+            make_doc(
+                title="Lei Piscicultura",
+                document_url="https://example.org/1",
+                text_markdown="Art. 1º Regulamenta a piscicultura cooperativa local.",
+            )
+        )
+        await store.save(
+            make_doc(
+                title="Lei Reflorestamento",
+                document_url="https://example.org/2",
+                text_markdown="Art. 1º Institui programa de reflorestamento nativo.",
+            )
+        )
+        assert len(await store.search("piscicultura")) == 1
+        assert len(await store.search("reflorestamento")) == 1
+
+        real_strip = store_mod.strip_data_uri_images
+
+        # Case 1: Fail on first document before any INSERT into new documents_fts.
+        def fail_first(text: str) -> str:
+            raise RuntimeError("boom on first doc")
+
+        monkeypatch.setattr(store_mod, "strip_data_uri_images", fail_first)
+        with pytest.raises(RuntimeError, match="boom on first doc"):
+            await store.rebuild_fts()
+        monkeypatch.setattr(store_mod, "strip_data_uri_images", real_strip)
+
+        # Previous FTS5 table and both rows must remain intact!
+        assert len(await store.search("piscicultura")) == 1
+        assert len(await store.search("reflorestamento")) == 1
+
+        # Case 2: Fail on second batch after first batch INSERT has executed.
+        calls = 0
+
+        def fail_second(text: str) -> str:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise RuntimeError("boom on second batch")
+            return real_strip(text)
+
+        monkeypatch.setattr(store_mod, "_FTS_BATCH_SIZE", 1)
+        monkeypatch.setattr(store_mod, "strip_data_uri_images", fail_second)
+        with pytest.raises(RuntimeError, match="boom on second batch"):
+            await store.rebuild_fts()
+        monkeypatch.setattr(store_mod, "strip_data_uri_images", real_strip)
+
+        assert len(await store.search("piscicultura")) == 1
+        assert len(await store.search("reflorestamento")) == 1
+
+
+async def test_search_connection_strips_nul_and_skips_quote_retry_on_busy_or_missing_table(
+    tmp_path,
+):
+    from legisbr.core.store import _search_connection
+
+    db_path = tmp_path / "documents.db"
+    async with Store(db_path, fts=True, source="SP") as store:
+        await store.save(
+            make_doc(
+                title="Decreto nº 123/2024",
+                text_markdown=(
+                    "Art. 1º Protege a Constituição e o saneamento básico no estado."
+                ),
+            )
+        )
+
+        # NUL-only returns empty list; embedded NUL is stripped cleanly.
+        assert await store.search("\x00") == []
+        assert await store.search(" \x00 \t ") == []
+        hits = await store.search("constit\x00uicao")
+        assert len(hits) == 1
+
+        # Genuine syntax / unknown column error falls back to quoted terms.
+        assert len(await store.search("Decreto nº 123/2024")) == 1
+        assert await store.search("unknowncol:saneamento") == []
+
+    # Busy / locked / missing table errors MUST NOT retry with quoted FTS terms.
+    for msg, code in (
+        ("database is locked", sqlite3.SQLITE_BUSY),
+        ("database table is locked", sqlite3.SQLITE_LOCKED),
+        ("disk I/O error", sqlite3.SQLITE_IOERR),
+        ("no such table: documents_fts", None),
+    ):
+        attempts = 0
+
+        class FailingConn:
+            def execute(self, sql, params=()):
+                nonlocal attempts
+                attempts += 1
+                exc = sqlite3.OperationalError(msg)
+                if code is not None:
+                    exc.sqlite_errorcode = code  # type: ignore[attr-defined]
+                raise exc
+
+        with pytest.raises(sqlite3.OperationalError, match=msg):
+            _search_connection(
+                FailingConn(),  # type: ignore[arg-type]
+                "Decreto 123/2024",
+                check_fts=False,
+            )
+        assert attempts == 1
+
+
+async def test_parquet_export_byte_cap_splits_row_groups_keeping_string_schema(
+    tmp_path, monkeypatch
+):
+    from legisbr.core import store as store_mod
+
+    db_path = tmp_path / "documents.db"
+    async with Store(db_path, source="MG") as store:
+        bodies = [f"Art. 1º Doc {i} " + ("a" * 500) for i in range(4)] + [
+            # Single document exceeding the cap itself must still flush as a 1-row group.
+            "Art. 1º Oversized " + ("b" * 2000)
+        ]
+        for idx, body in enumerate(bodies):
+            await store.save(
+                make_doc(
+                    title=f"Lei {idx}",
+                    document_url=f"https://example.org/{idx}",
+                    text_markdown=body,
+                )
+            )
+
+        monkeypatch.setattr(store_mod, "_PARQUET_MAX_BATCH_BYTES", 1100)
+        out_file = tmp_path / "capped.parquet"
+        count = await store.export(
+            out_file, fmt="parquet", single_file=True, batch_size=1000
+        )
+        assert count == 5
+
+        pf = pq.ParquetFile(out_file)
+        assert pf.num_row_groups >= 3
+        table = pf.read()
+        assert table.num_rows == 5
+        assert table.schema.field("text_markdown").type == pa.string()
+        assert table.column("text_markdown").to_pylist() == bodies
+
+
+async def test_archive_index_close_race_prevents_leaked_connection(
+    tmp_path, monkeypatch
+):
+    import threading
+    from legisbr.core import archive as archive_mod
+
+    db_path = tmp_path / "ACRE" / "documents.db"
+    async with Store(db_path, fts=True, source="ACRE") as store:
+        await store.save(make_doc(title="Lei Concorrente"))
+
+    entered_open = threading.Event()
+    allow_return = threading.Event()
+    real_open = archive_mod._open_readonly
+    opened_conns: list[sqlite3.Connection] = []
+
+    def slow_open(path):
+        conn, immutable = real_open(path)
+        opened_conns.append(conn)
+        entered_open.set()
+        allow_return.wait(timeout=5.0)
+        return conn, immutable
+
+    monkeypatch.setattr(archive_mod, "_open_readonly", slow_open)
+
+    index = ArchiveIndex(tmp_path)
+    errors: list[BaseException] = []
+
+    def worker():
+        try:
+            index.query("administracao")
+        except BaseException as exc:
+            errors.append(exc)
+
+    t = threading.Thread(target=worker)
+    t.start()
+    assert entered_open.wait(timeout=5.0)
+    index.close()
+    allow_return.set()
+    t.join(timeout=5.0)
+
+    assert len(errors) == 1 and isinstance(errors[0], RuntimeError)
+    assert "closed" in str(errors[0]).lower()
+    assert index._conn_cache == {}
+    assert len(opened_conns) == 1
+    with pytest.raises(sqlite3.ProgrammingError):
+        opened_conns[0].execute("SELECT 1")
+
+    with pytest.raises(RuntimeError, match="closed"):
+        index.query("administracao")
+
+
+async def test_archive_index_inode_swap_wal_warning_and_missing_fts_retry(
+    tmp_path, monkeypatch, caplog
+):
+    import logging
+    from legisbr.core import archive as archive_mod
+
+    db_path = tmp_path / "ACRE" / "documents.db"
+    async with Store(db_path, fts=True, source="ACRE") as store:
+        await store.save(
+            make_doc(
+                title="Lei Original",
+                document_url="https://ac.gov.br/1",
+                text_markdown=(
+                    "Art. 1º Termo alfa exclusivo do arquivo original estadual."
+                ),
+            )
+        )
+
+    # Create a second DB at a different inode with identical size and identical mtime_ns.
+    alt_db = tmp_path / "ACRE" / "replacement.db"
+    async with Store(alt_db, fts=True, source="ACRE") as alt_store:
+        await alt_store.save(
+            make_doc(
+                title="Lei Trocada!",
+                document_url="https://ac.gov.br/1",
+                text_markdown=(
+                    "Art. 1º Termo beta exclusivo do arquivo trocado! estadual."
+                ),
+            )
+        )
+
+    sig = archive_mod._db_signature(db_path.resolve())
+    assert sig is not None and len(sig) == 5
+    assert sig[0] == os.stat(db_path).st_ino
+
+    with ArchiveIndex(tmp_path) as index:
+        assert len(index.query("alfa")) == 1
+        assert index.query("beta") == []
+
+        orig_st = os.stat(db_path)
+        os.replace(alt_db, db_path)
+        # Force identical mtime_ns (and verify size matches) so only st_ino differs!
+        os.utime(db_path, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+        assert os.stat(db_path).st_mtime_ns == orig_st.st_mtime_ns
+        assert os.stat(db_path).st_size == orig_st.st_size
+        assert os.stat(db_path).st_ino != orig_st.st_ino
+
+        assert len(index.query("beta")) == 1
+        assert index.query("alfa") == []
+
+        # Cached entry encountering `no such table: documents_fts` invalidates and retries once.
+        resolved = db_path.resolve()
+        cached_entry = index._conn_cache[resolved]
+        assert cached_entry.has_fts is True
+        # Drop documents_fts directly via a separate connection, then fake signature equality
+        # so the cached handle is attempted first and hits OperationalError: no such table.
+        raw_conn = sqlite3.connect(db_path)
+        try:
+            raw_conn.execute("DROP TABLE documents_fts")
+            raw_conn.commit()
+        finally:
+            raw_conn.close()
+        new_sig = archive_mod._db_signature(resolved)
+        assert new_sig is not None
+        cached_entry.signature = new_sig
+        assert index.query("beta") == []
+        assert index._conn_cache[resolved].has_fts is False
+
+    # Falling back to immutable=1 while a non-empty -wal exists must emit a WARNING.
+    wal_file = db_path.with_name("documents.db-wal")
+    wal_file.write_bytes(b"non-empty-wal-bytes")
+    real_connect = sqlite3.connect
+
+    def ro_fails_connect(database, *args, **kwargs):
+        if isinstance(database, str) and "mode=ro" in database:
+            raise sqlite3.OperationalError("attempt to write a readonly database")
+        return real_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(archive_mod.sqlite3, "connect", ro_fails_connect)
+    with caplog.at_level(logging.WARNING, logger="legisbr.core.archive"):
+        conn, is_immutable = archive_mod._open_readonly(db_path)
+        conn.close()
+    assert is_immutable is True
+    assert "immutable=1" in caplog.text and "wal" in caplog.text.lower()
+
+
+async def test_archive_index_single_string_source_direct_dir_and_unfinished_run_stats(
+    tmp_path,
+):
+    from legisbr.registry import Source
+
+    data_dir = tmp_path / "archives"
+    sp_dir = data_dir / "SAO_PAULO"
+    async with Store(sp_dir / "documents.db", fts=True, source="SAO_PAULO") as sp:
+        run_done = await sp.start_run("SAO_PAULO")
+        await sp.save(
+            make_doc(
+                year=2024,
+                title="Lei Paulista Ambiental",
+                text_markdown=(
+                    "Art. 1º Estabelece normas gerais de proteção ambiental paulista."
+                ),
+            )
+        )
+        await sp.finish_run(run_done, 1, 0, {}, {"seconds": 2.0})
+        # Start an unfinished run that must be ignored by stats().
+        await sp.start_run("SAO_PAULO")
+
+    with ArchiveIndex(data_dir) as index:
+        # Passing a single string or Source enum must NOT iterate characters.
+        hits_str = index.query("ambiental", sources="SP")
+        hits_enum = index.query("ambiental", sources=Source.SP)
+        assert len(hits_str) == 1 and hits_str[0].source == "SAO_PAULO"
+        assert len(hits_enum) == 1 and hits_enum[0].source == "SAO_PAULO"
+
+        stats = index.stats()
+        assert len(stats) == 1
+        assert stats[0]["last_run"] is not None
+        assert stats[0]["last_run"]["id"] == run_done
+        assert stats[0]["last_run"]["finished_at"] is not None
+
+    # Direct single-archive directory containing documents.db is discovered cleanly.
+    with ArchiveIndex(sp_dir) as direct_index:
+        assert [s["source"] for s in direct_index.sources()] == ["SAO_PAULO"]
+        assert len(direct_index.query("ambiental")) == 1
+
+
+async def test_archive_index_rrf_surfaces_small_specialized_archive_alongside_large(
+    tmp_path,
+):
+    data_dir = tmp_path / "multi_scale"
+
+    # Large Federal archive: 30 docs, 10 match "ambiental" (high IDF, strong negative BM25).
+    async with Store(
+        data_dir / "LEGISLACAO_FEDERAL" / "documents.db",
+        fts=True,
+        source="LEGISLACAO_FEDERAL",
+    ) as fed:
+        for i in range(30):
+            if i < 10:
+                body = f"Art. 1º Norma federal {i} sobre licenciamento ambiental e fiscalização ambiental."
+            else:
+                body = f"Art. 1º Norma federal {i} sobre orçamento tributário e previdência social."
+            await fed.save(
+                make_doc(
+                    title=f"Lei Federal {i}",
+                    document_url=f"https://camara.leg.br/{i}",
+                    text_markdown=body,
+                )
+            )
+
+    # Small specialized CONAMA archive: ALL 5 docs mention "ambiental" -> IDF clamped to ~1e-6!
+    async with Store(
+        data_dir / "CONAMA" / "documents.db", fts=True, source="CONAMA"
+    ) as conama:
+        for i in range(5):
+            await conama.save(
+                make_doc(
+                    title=f"Resolução CONAMA {i}",
+                    document_url=f"https://conama.mma.gov.br/{i}",
+                    text_markdown=(
+                        f"Art. 1º Estabelece diretriz ambiental específica de número {i}."
+                    ),
+                )
+            )
+
+    with ArchiveIndex(data_dir) as index:
+        # Single-archive query preserves raw SQLite BM25 (tiny magnitude near -1e-6 for CONAMA).
+        conama_single = index.query("ambiental", sources="CONAMA", limit=5)
+        assert len(conama_single) == 5
+        assert conama_single[0].rank > -0.01  # raw BM25 (not RRF -1/61 ≈ -0.01639)
+
+        # Multi-archive query uses RRF so CONAMA surfaces alongside LEGISLACAO_FEDERAL!
+        merged = index.query("ambiental", limit=6)
+        assert len(merged) == 6
+        sources_in_top_6 = {h.source for h in merged}
+        assert sources_in_top_6 == {"CONAMA", "LEGISLACAO_FEDERAL"}
+        assert all(merged[i].rank <= merged[i + 1].rank for i in range(len(merged) - 1))

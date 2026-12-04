@@ -13,6 +13,7 @@ if TYPE_CHECKING:
 
 _SPACE_RE = re.compile(r"\s+")
 _NUMBER_TOKEN_RE = re.compile(r"\d+(?:\.\d+)*")
+_SLASH_NUMBER_RE = re.compile(r"(\d+(?:\.\d+)*)\s*/\s*(\d+(?:\.\d+)*)")
 
 _KNOWN_REF_FIELDS: frozenset[str] = frozenset(
     {
@@ -49,6 +50,10 @@ def normalize_year_filter(
         if isinstance(year, bool) or not isinstance(year, int):
             raise TypeError("year must be an int or None")
         return year
+    if years is not None and (
+        isinstance(years, bool) or not isinstance(years, (int, range))
+    ):
+        raise TypeError("years must be an int, range, or None")
     return years
 
 
@@ -64,15 +69,27 @@ class Query:
     limit: int | None = 20
 
     def __post_init__(self) -> None:
-        if self.limit is not None and self.limit < 0:
-            raise ValueError("limit must be non-negative or None")
-        if isinstance(self.number, bool):
-            raise TypeError("number must be a str, int, or None")
-        if isinstance(self.number, int):
-            object.__setattr__(self, "number", str(self.number))
-        elif isinstance(self.number, str):
-            stripped = self.number.strip()
-            object.__setattr__(self, "number", stripped or None)
+        if self.years is not None and (
+            isinstance(self.years, bool) or not isinstance(self.years, (int, range))
+        ):
+            raise TypeError("years must be an int, range, or None")
+        if self.limit is not None:
+            if isinstance(self.limit, bool) or not isinstance(self.limit, int):
+                raise TypeError("limit must be an int or None")
+            if self.limit < 0:
+                raise ValueError("limit must be non-negative or None")
+        if self.number is not None:
+            if isinstance(self.number, bool) or not isinstance(self.number, (str, int)):
+                raise TypeError("number must be a str, int, or None")
+            if isinstance(self.number, int):
+                object.__setattr__(self, "number", str(self.number))
+            else:
+                stripped = self.number.strip()
+                object.__setattr__(self, "number", stripped or None)
+        for attr in ("type", "text", "situation"):
+            val = getattr(self, attr)
+            if isinstance(val, str):
+                object.__setattr__(self, attr, val.strip() or None)
 
     def year_range(self, default: range) -> range:
         """Normalize ``years`` (int, range, or None) into a ``range``."""
@@ -163,9 +180,33 @@ def match_type_entry(
     return None
 
 
+def _split_query_number(query_number: str | int) -> tuple[str, str | None]:
+    text = str(query_number).strip()
+    if "/" in text:
+        head, tail = text.split("/", 1)
+        return normalize_number(head), normalize_number(tail) or None
+    return normalize_number(text), None
+
+
+def _year_matches_tail(raw_year: Any, q_tail: str) -> bool:
+    if raw_year is None or raw_year == "":
+        return False
+    return normalize_number(raw_year) == q_tail
+
+
+def _title_slash_matches(title: str, q_head: str, q_tail: str) -> bool:
+    for match in _SLASH_NUMBER_RE.finditer(title):
+        if (
+            normalize_number(match.group(1)) == q_head
+            and normalize_number(match.group(2)) == q_tail
+        ):
+            return True
+    return False
+
+
 def _matches_number(ref: Mapping[str, Any], query_number: str | int) -> bool:
-    target = normalize_number(query_number)
-    if not target:
+    q_head, q_tail = _split_query_number(query_number)
+    if not q_head:
         return normalize_search_text(str(query_number)) in normalize_search_text(
             str(ref.get("title") or "")
         )
@@ -173,11 +214,21 @@ def _matches_number(ref: Mapping[str, Any], query_number: str | int) -> bool:
         val = ref.get(field_name)
         if val is not None and str(val).strip():
             raw = str(val).strip()
-            head = raw.split("/", 1)[0]
-            if normalize_number(head) == target or target in _extract_numbers(raw):
+            raw_head, _, raw_tail = raw.partition("/")
+            if normalize_number(raw_head) != q_head:
+                return False
+            if q_tail is None:
                 return True
-            return False
-    return target in _extract_numbers(str(ref.get("title") or ""))
+            tail_norm = normalize_number(raw_tail)
+            return tail_norm == q_tail or _year_matches_tail(ref.get("year"), q_tail)
+    title = str(ref.get("title") or "")
+    if q_head not in _extract_numbers(title):
+        return False
+    if q_tail is None:
+        return True
+    return _title_slash_matches(title, q_head, q_tail) or _year_matches_tail(
+        ref.get("year"), q_tail
+    )
 
 
 def matches_query(ref: Mapping[str, Any], query: Query) -> bool:
@@ -251,7 +302,7 @@ class NormRef:
     ) -> NormRef:
         """Build a typed ``NormRef`` from a scraper's raw reference dictionary."""
         raw_copy = dict(raw)
-        title = str(raw_copy.get("title") or "").strip()
+        title = " ".join(str(raw_copy.get("title") or "").split())
         url = str(raw_copy.get("document_url") or raw_copy.get("url") or "").strip()
 
         raw_year = raw_copy.get("year")
@@ -417,6 +468,10 @@ class SearchResults(Sequence[NormRef]):
 
     def fetch(self, *, concurrency: int | None = None) -> list[Document]:
         """Synchronously fetch all matching norms concurrently (preserving order)."""
+        if concurrency is not None and (
+            isinstance(concurrency, bool) or concurrency < 1
+        ):
+            raise ValueError("concurrency must be positive")
         if not self.items:
             return []
         if self._sync_fetch_many is not None:
@@ -428,6 +483,10 @@ class SearchResults(Sequence[NormRef]):
 
     async def afetch(self, *, concurrency: int | None = None) -> list[Document]:
         """Asynchronously fetch all matching norms concurrently (preserving order)."""
+        if concurrency is not None and (
+            isinstance(concurrency, bool) or concurrency < 1
+        ):
+            raise ValueError("concurrency must be positive")
         if not self.items:
             return []
         if self._async_fetch_many is not None:
@@ -448,8 +507,8 @@ def rank_best_ref(refs: Sequence[NormRef], query: Query) -> NormRef:
         raise NormNotFoundError(f"No matching norm found for {query!r}")
     if query.number is None:
         return refs[0]
-    target = normalize_number(query.number)
-    if not target:
+    q_head, q_tail = _split_query_number(query.number)
+    if not q_head:
         return refs[0]
 
     q_type = normalize_search_text(query.type) if query.type else None
@@ -457,21 +516,31 @@ def rank_best_ref(refs: Sequence[NormRef], query: Query) -> NormRef:
     def _score(item: tuple[int, NormRef]) -> tuple[int, int, int]:
         idx, ref = item
         if ref.number is not None and ref.number.strip():
-            head = ref.number.strip().split("/", 1)[0]
-            if normalize_number(head) == target:
-                num_tier = 0
-            elif target in _extract_numbers(ref.number):
-                num_tier = 2
+            raw_head, _, raw_tail = ref.number.strip().partition("/")
+            if normalize_number(raw_head) == q_head:
+                if q_tail is None:
+                    num_tier = 0
+                else:
+                    tail_ok = normalize_number(
+                        raw_tail
+                    ) == q_tail or _year_matches_tail(ref.year, q_tail)
+                    num_tier = 0 if tail_ok else 1
             else:
-                num_tier = 3
+                num_tier = 2
         else:
             primary = _primary_title_number(ref.title)
-            if primary == target:
-                num_tier = 0
-            elif target in _extract_numbers(ref.title):
-                num_tier = 2
+            if primary == q_head:
+                if q_tail is None or (
+                    _title_slash_matches(ref.title, q_head, q_tail)
+                    or _year_matches_tail(ref.year, q_tail)
+                ):
+                    num_tier = 0
+                else:
+                    num_tier = 1
+            elif q_head in _extract_numbers(ref.title):
+                num_tier = 1
             else:
-                num_tier = 3
+                num_tier = 2
 
         type_penalty = 0
         if q_type is not None:

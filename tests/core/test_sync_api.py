@@ -823,3 +823,253 @@ async def test_async_client_fetch_many_preserves_order_and_respects_concurrency(
         assert [d.title for d in docs] == [r.title for r in results]
         assert max_in_flight <= 2
         assert max_in_flight >= 1
+
+
+def test_loop_thread_concurrent_start_future_vs_close_and_reentrancy_guard():
+    from legisbr._sync import _LoopThread
+
+    # 1. Stress concurrent start_future() vs close() — must never hang.
+    for _ in range(25):
+        lt = _LoopThread(name="legisbr-sync-race")
+
+        async def _noop() -> int:
+            return 1
+
+        # Start loop first on alternating iterations to test both cold and warm races.
+        if _ % 2 == 1:
+            assert lt.submit(_noop()) == 1
+
+        barrier = threading.Barrier(2)
+        errors: list[BaseException] = []
+
+        def _closer() -> None:
+            barrier.wait()
+            lt.close(timeout=2.0)
+
+        t = threading.Thread(target=_closer)
+        t.start()
+        barrier.wait()
+        try:
+            fut = lt.start_future(_noop())
+            try:
+                fut.result(timeout=2.0)
+            except (RuntimeError, Exception):
+                pass
+        except RuntimeError as exc:
+            assert "closed" in str(exc).lower()
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+        t.join(timeout=2.0)
+        assert not t.is_alive()
+        assert not errors
+
+    # 2. Calling submit() from inside the loop thread raises RuntimeError immediately (no deadlock!).
+    lt = _LoopThread(name="legisbr-sync-reenter")
+    try:
+
+        async def _reenter() -> None:
+            assert lt.is_on_loop_thread() is True
+
+            async def _inner() -> int:
+                return 42
+
+            with pytest.raises(
+                RuntimeError, match="Cannot block synchronously on Client"
+            ):
+                lt.submit(_inner())
+
+        lt.submit(_reenter())
+        assert lt.is_on_loop_thread() is False
+    finally:
+        lt.close()
+
+
+def test_stream_pre_start_cancellation_does_not_hang():
+    import concurrent.futures
+
+    from legisbr._sync import _BridgeStream, _LoopThread
+
+    lt = _LoopThread(name="legisbr-sync-prestart")
+    try:
+        cancelled_fut: concurrent.futures.Future[None] = concurrent.futures.Future()
+        cancelled_fut.cancel()
+
+        def _fake_start_future(coro):
+            coro.close()
+            return cancelled_fut
+
+        lt.start_future = _fake_start_future  # type: ignore[method-assign]
+
+        async def _never():
+            yield 1
+
+        from contextlib import aclosing
+
+        stream = _BridgeStream(lt, lambda: aclosing(_never()))
+        # Must terminate cleanly with StopIteration instead of hanging forever!
+        assert list(stream) == []
+    finally:
+        lt.close()
+
+
+def test_client_close_active_streams_error_memory_release_and_loop_thread_close(
+    monkeypatch,
+):
+    from legisbr._sync import _BridgeStream
+
+    class InfiniteDocsScraper(BaseScraper):
+        name = "INF"
+        base_url = "https://example.org"
+
+        async def list_documents(self, year):
+            for i in range(100):
+                yield {
+                    "year": year,
+                    "type": "Lei",
+                    "title": f"Lei nº {i}/{year}",
+                    "document_url": f"https://example.org/{year}/{i}",
+                }
+
+        async def fetch(self, ref):
+            await asyncio.sleep(0.005)
+            return document(
+                year=ref["year"],
+                type=ref["type"],
+                title=ref["title"],
+                document_url=ref["document_url"],
+                raw=b"x" * 1024,
+                raw_ext=".html",
+            )
+
+    fake_spec = _make_fake_spec(InfiniteDocsScraper, code="inf", name="INF", workers=2)
+    monkeypatch.setattr("legisbr.client.get_spec", lambda name: fake_spec)
+
+    # 1. Closing Client while a stream is active clears buffered docs and delivers
+    #    RuntimeError("Client is closed") to active consumers (not silent truncation).
+    client = Client(workers=2)
+    stream = client.scrape("inf", year=2024)
+    first = next(stream)
+    assert first.year == 2024
+    time.sleep(0.05)  # allow producer to buffer additional docs
+    client.close()
+    assert not any(hasattr(item, "text_markdown") for item in list(stream._state.buf))
+    with pytest.raises(RuntimeError, match="Client is closed"):
+        next(stream)
+
+    # 2. Clean stream.close() clears buffer immediately and yields StopIteration (no stale docs).
+    with Client(workers=2) as client2:
+        stream2 = client2.scrape("inf", year=2024)
+        _ = next(stream2)
+        time.sleep(0.05)
+        stream2.close()
+        assert len(stream2._state.buf) == 0
+        with pytest.raises(StopIteration):
+            next(stream2)
+
+        # 3. Client.search_refs streams NormRef via _BridgeStream and supports early break.
+        ref_stream = client2.search_refs("inf", year=2024, limit=5)
+        assert isinstance(ref_stream, _BridgeStream)
+        with ref_stream as refs:
+            first_ref = next(refs)
+            assert isinstance(first_ref, NormRef)
+            assert first_ref.fetch().title == first_ref.title
+
+    # 4. Calling client.close() from inside an on_error callback on the loop thread must NOT deadlock!
+    class FailingFetchScraper(BaseScraper):
+        name = "FAIL_FETCH"
+        base_url = "https://example.org"
+
+        async def list_documents(self, year):
+            yield {
+                "year": year,
+                "type": "Lei",
+                "title": "Lei 1/2024",
+                "document_url": "https://example.org/1",
+            }
+
+        async def fetch(self, ref):
+            raise ValueError("boom on fetch")
+
+    fail_spec = _make_fake_spec(FailingFetchScraper, code="failf", name="FAIL_FETCH")
+    monkeypatch.setattr("legisbr.client.get_spec", lambda name: fail_spec)
+
+    holder: list[Client] = []
+    closed_from_callback = threading.Event()
+
+    def on_error_close(_err) -> None:
+        if holder:
+            holder[0].close()
+            closed_from_callback.set()
+
+    c_cb = Client(on_error=on_error_close)
+    holder.append(c_cb)
+    with pytest.raises(RuntimeError, match="Client is closed"):
+        list(c_cb.scrape("failf", year=2024))
+    assert closed_from_callback.wait(timeout=2.0)
+
+
+def test_sync_client_ssrf_eager_limit_validation_and_single_bind(monkeypatch):
+    def validator(url: str) -> None:
+        pass
+
+    with Client(url_validator=validator, block_private_ips=True) as client:
+        assert client._async_client.url_validator is validator
+        assert client._async_client.block_private_ips is True
+        assert client._init_kwargs["url_validator"] is validator
+        assert client._init_kwargs["block_private_ips"] is True
+
+    # Eager limit validation BEFORE allocating a Client or _LoopThread.
+    threads_before = {t.ident for t in threading.enumerate()}
+    with pytest.raises(ValueError, match="limit"):
+        legisbr.scrape("sp", year=2024, limit=-1)
+    with pytest.raises(ValueError, match="limit"):
+        legisbr.scrape("sp", year=2024, limit=True)  # type: ignore[arg-type]
+    assert not [
+        t
+        for t in threading.enumerate()
+        if t.ident not in threads_before and t.name.startswith("legisbr-sync")
+    ]
+
+    # Single-bind check: Client.search / list_refs / search_refs must NOT call AsyncClient._bind_ref.
+    class SimpleRefsScraper(BaseScraper):
+        name = "SREF"
+        base_url = "https://example.org"
+
+        async def list_documents(self, year):
+            yield {
+                "year": year,
+                "type": "Lei",
+                "title": "Lei 1/2024",
+                "document_url": "https://example.org/1",
+            }
+
+        async def fetch(self, ref):
+            return document(
+                year=ref["year"],
+                type=ref["type"],
+                title=ref["title"],
+                document_url=ref["document_url"],
+            )
+
+    fake_spec = _make_fake_spec(SimpleRefsScraper, code="sref", name="SREF")
+    monkeypatch.setattr("legisbr.client.get_spec", lambda name: fake_spec)
+
+    async_bind_calls = 0
+    orig_async_bind = AsyncClient._bind_ref
+
+    def spy_async_bind(self, source, raw):
+        nonlocal async_bind_calls
+        async_bind_calls += 1
+        return orig_async_bind(self, source, raw)
+
+    monkeypatch.setattr(AsyncClient, "_bind_ref", spy_async_bind)
+
+    with Client() as client:
+        res = client.search("sref", year=2024)
+        assert len(res) == 1
+        listed = list(client.list_refs("sref", year=2024))
+        assert len(listed) == 1
+        searched = list(client.search_refs("sref", year=2024))
+        assert len(searched) == 1
+        assert res[0].fetch().title == "Lei 1/2024"
+    assert async_bind_calls == 0

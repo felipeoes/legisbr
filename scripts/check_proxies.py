@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
 import ssl
 import sys
 import time
@@ -26,6 +27,14 @@ from legisbr.core.proxy import _with_scheme  # noqa: E402
 ECHO_URL = "https://api.ipify.org"
 SITE_URL = "https://www.legislacao.pr.gov.br/legislacao/pesquisarAto.do?action=exibir&codAto=342000"
 BLOCKED = b"Acesso temporariamente bloqueado"
+_HEADERS: dict[str, str] | None = None
+
+
+def _headers() -> dict[str, str]:
+    global _HEADERS
+    if _HEADERS is None:
+        _HEADERS = HttpClient().headers
+    return _HEADERS
 
 
 async def _get(proxy: str | None, url: str, timeout: float) -> tuple[bytes, float]:
@@ -38,7 +47,7 @@ async def _get(proxy: str | None, url: str, timeout: float) -> tuple[bytes, floa
     )
     start = time.monotonic()
     async with aiohttp.ClientSession(
-        connector=connector, headers=HttpClient().headers
+        connector=connector, headers=_headers()
     ) as session:
         async with session.get(url, timeout=aiohttp.ClientTimeout(total=timeout)) as r:
             r.raise_for_status()
@@ -102,7 +111,9 @@ async def main() -> None:
         ok = await asyncio.gather(*(_reaches_site(p) for p in batch))
         working += [p for p, good in zip(batch, ok, strict=True) if good]
     working = working[: args.count]
-    args.out.write_text("".join(f"{p}\n" for p in working), encoding="utf-8")
+    tmp = args.out.with_name(args.out.name + ".tmp")
+    tmp.write_text("".join(f"{p}\n" for p in working), encoding="utf-8")
+    os.replace(tmp, args.out)
     print(f"{len(working)} reach the site; wrote {args.out}")
 
 

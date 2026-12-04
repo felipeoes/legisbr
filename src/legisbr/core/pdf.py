@@ -15,6 +15,7 @@ import base64
 import bisect
 import ctypes
 import hashlib
+import inspect
 import io
 import itertools
 import logging
@@ -22,13 +23,14 @@ import math
 import multiprocessing
 import os
 import re
-import string
+import threading
 import time
 import weakref
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
+from contextvars import ContextVar
 from dataclasses import dataclass
 from operator import itemgetter
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
@@ -36,12 +38,15 @@ from typing import TYPE_CHECKING, Any, Literal, TypeVar
 import pypdfium2 as pdfium
 import pypdfium2.raw as pdfium_c
 
+from legisbr.core._markdown import clean_markdown_core, valid_markdown_core
+
 if TYPE_CHECKING:
     from legisbr.core.ocr import OCR
 
 __all__ = [
     "PdfExecutor",
     "PdfRunner",
+    "active_pdf_runner",
     "default_pdf_workers",
     "is_pdf_scanned",
     "pdf_page_count",
@@ -58,6 +63,15 @@ logger = logging.getLogger(__name__)
 PdfExecutor = Literal["auto", "process", "thread"]
 _T = TypeVar("_T")
 
+# Process-wide re-entrant lock serializing all PDFium C++ library calls across
+# threads (PDFium is not thread-safe even on independent FPDF_DOCUMENT handles).
+_PDFIUM_LOCK = threading.RLock()
+_MAX_RENDER_DIM = 4096
+_MAX_RENDER_PIXELS = 16_000_000
+_MAX_OCR_LONGEST_EDGE = 1568
+_MAX_TABLE_EDGES = 1500
+_MAX_TABLE_INTERSECTIONS = 25_000
+
 _OCR_METADATA_KEYWORDS: tuple[str, ...] = (
     "tesseract",
     "ocr",
@@ -71,22 +85,8 @@ _OCR_METADATA_KEYWORDS: tuple[str, ...] = (
     "iris",
 )
 
-_SERVER_ERROR_PATTERNS: tuple[str, ...] = (
-    "the requested url was not found on this server",
-    "was not found on this server",
-    "file or directory not found",
-    "failed to open stream",
-    "http request failed",
-    "service unavailable",
-    "doesn't work properly without javascript enabled",
-    "object reference not set to an instance of an object",
-)
-
 _WATERMARK_CHECK_RE = re.compile(r"(?:\n[^\n]{0,2}){15,}")
 _MD_BASE64_IMAGE_RE = re.compile(r"!\[[^\]]*\]\(data:image/[^)]+\)")
-_C1_RE = re.compile(r"[\x80-\x9f]")
-_NON_IMAGE_LINK_RE = re.compile(r"(?<!!)\[([^\]]*)\]\([^)]*\)")
-_MULTI_BLANK_RE = re.compile(r"\n{3,}")
 
 # ---------------------------------------------------------------------------
 # Legislative structure restoration regexes (citation-safe, ALL PDF routes)
@@ -172,45 +172,12 @@ _DIGIT_IN_WORD_RE = re.compile(r"[a-zà-ÿ]{2,}\d[a-zà-ÿ]{2,}")
 _PUNCT_ODD_CHARS = frozenset("!@#$%^&*+={}[]<>~`|\\")
 
 
-def _from_cp1252(match: re.Match[str]) -> str:
-    return bytes([ord(match.group())]).decode("cp1252", errors="ignore")
-
-
 def _clean_markdown(text: str) -> str:
     """Clean markdown fences, cp1252 C1 controls, non-image links, and excess blank lines."""
-    if text.startswith("```markdown"):
-        text = text.removeprefix("```markdown").strip()
-    elif text.startswith("```md"):
-        text = text.removeprefix("```md").strip()
-    if text.endswith("```"):
-        text = text.removesuffix("```").strip()
-    text = _C1_RE.sub(_from_cp1252, text)
-    text = _NON_IMAGE_LINK_RE.sub(r"\1", text)
-    text = _MULTI_BLANK_RE.sub("\n\n", text)
-    return text.strip()
+    return clean_markdown_core(text, collapse_blank_lines=True)
 
 
-def _valid_markdown(text: str | None, min_length: int = 50) -> tuple[bool, str]:
-    if not text:
-        return (False, "text_markdown is None or empty")
-    stripped = text.strip()
-    if not stripped:
-        return (False, "text_markdown is empty after strip")
-    cleaned = stripped.translate(
-        str.maketrans("", "", string.punctuation + string.whitespace)
-    )
-    if not cleaned:
-        return (False, "text_markdown contains only punctuation/whitespace")
-    lower = stripped.lower()
-    for pattern in _SERVER_ERROR_PATTERNS:
-        if pattern in lower:
-            return (False, f"text_markdown contains server error: {pattern}")
-    if len(stripped) < min_length:
-        return (
-            False,
-            f"text_markdown too short ({len(stripped)} < {min_length} chars)",
-        )
-    return (True, "")
+_valid_markdown = valid_markdown_core
 
 
 def _text_quality_stats(text: str) -> dict[str, float]:
@@ -390,28 +357,24 @@ def _has_ocr_metadata_doc(doc: pdfium.PdfDocument) -> bool:
 
 def pdf_page_count(data: bytes) -> int:
     """Return the exact number of pages in a PDF, raising ``ValueError`` if invalid."""
-    try:
-        doc = _open_pdf(data)
-    except ValueError:
-        if _is_valid_zero_page_pdf(data):
-            return 0
-        raise
-    try:
-        return len(doc)
-    finally:
-        doc.close()
+    with _PDFIUM_LOCK:
+        try:
+            doc = _open_pdf(data)
+        except ValueError:
+            if _is_valid_zero_page_pdf(data):
+                return 0
+            raise
+        try:
+            return len(doc)
+        finally:
+            doc.close()
 
 
 @dataclass
 class _ImageInfo:
-    page_index: int
-    x0: float
     top: float
-    x1: float
-    bottom: float
     ratio: float
     nbbox: tuple[float, float, float, float]
-    bpp: int
     sha256: bytes
     vis_text_overlaps: int
     total_vis_text: int
@@ -493,15 +456,23 @@ def _populate_page_objects(
     image_size_limit: float = 0.1,
 ) -> _PageAnalysis:
     """Inspect PDFium page objects (images, invisible text, ruled paths) on an analyzed page."""
-    pw, ph = pa.width, pa.height
-    page_area = pw * ph if pw > 0 and ph > 0 else 0.0
+    mb = page.get_mediabox()
+    mx0, my0, mx1, my1 = mb
+    mw = abs(mx1 - mx0)
+    mh = abs(my1 - my0)
+    rot = page.get_rotation() % 360
+    vis_w, vis_h = (mh, mw) if rot in (90, 270) else (mw, mh)
+    if vis_w <= 0 or vis_h <= 0:
+        vis_w, vis_h = pa.width, pa.height
+    page_area = vis_w * vis_h if vis_w > 0 and vis_h > 0 else 0.0
     if page_area <= 0:
         return pa
+    to_vis = _make_user_to_visual(mb, rot)
 
     text_centers: list[tuple[float, float]] = []
     vis_text_centers: list[tuple[float, float]] = []
     raw_imgs: list[
-        tuple[float, float, float, float, float, int, bytes, int, bool, int]
+        tuple[float, float, float, float, float, Any, bytes, int, bool, int]
     ] = []
     txt_objs = 0
     invis_objs = 0
@@ -523,6 +494,7 @@ def _populate_page_objects(
     form_get = pdfium_c.FPDFFormObj_GetObject
     get_type = pdfium_c.FPDFPageObj_GetType
     get_bounds = pdfium_c.FPDFPageObj_GetBounds
+    get_mat = pdfium_c.FPDFPageObj_GetMatrix
     get_render_mode = pdfium_c.FPDFTextObj_GetTextRenderMode
     get_img_meta = pdfium_c.FPDFImageObj_GetImageMetadata
     count_segs = pdfium_c.FPDFPath_CountSegments
@@ -531,10 +503,41 @@ def _populate_page_objects(
     c_b = ctypes.c_float()
     c_r = ctypes.c_float()
     c_t = ctypes.c_float()
+    c_mat = pdfium_c.FS_MATRIX()
     meta = pdfium_c.FPDF_IMAGEOBJ_METADATA()
     page_raw = page.raw
 
-    def _walk(container: Any, is_form: bool, depth: int) -> None:
+    def _to_visual_bbox(
+        left: float,
+        bottom: float,
+        right: float,
+        top: float,
+        mat: tuple[float, float, float, float, float, float],
+    ) -> tuple[float, float, float, float]:
+        if mat == _ID_MATRIX:
+            p0 = to_vis(left, bottom)
+            p1 = to_vis(right, bottom)
+            p2 = to_vis(right, top)
+            p3 = to_vis(left, top)
+        else:
+            a, b, c, d, e, f = mat
+            p0 = to_vis(a * left + c * bottom + e, b * left + d * bottom + f)
+            p1 = to_vis(a * right + c * bottom + e, b * right + d * bottom + f)
+            p2 = to_vis(a * right + c * top + e, b * right + d * top + f)
+            p3 = to_vis(a * left + c * top + e, b * left + d * top + f)
+        return (
+            min(p0[0], p1[0], p2[0], p3[0]),
+            min(p0[1], p1[1], p2[1], p3[1]),
+            max(p0[0], p1[0], p2[0], p3[0]),
+            max(p0[1], p1[1], p2[1], p3[1]),
+        )
+
+    def _walk(
+        container: Any,
+        is_form: bool,
+        parent_mat: tuple[float, float, float, float, float, float],
+        depth: int,
+    ) -> None:
         nonlocal txt_objs, invis_objs, rects, has_rules, img_idx
         n_objs = form_count(container) if is_form else page_count(container)
         if n_objs <= 0:
@@ -547,8 +550,11 @@ def _populate_page_objects(
             if ot == obj_text:
                 txt_objs += 1
                 if get_bounds(raw_obj, c_l, c_b, c_r, c_t):
-                    cx = (c_l.value + c_r.value) * 0.5
-                    cy = (c_b.value + c_t.value) * 0.5
+                    vx0, vtop, vx1, vbot = _to_visual_bbox(
+                        c_l.value, c_b.value, c_r.value, c_t.value, parent_mat
+                    )
+                    cx = (vx0 + vx1) * 0.5
+                    cy = (vtop + vbot) * 0.5
                     text_centers.append((cx, cy))
                     if get_render_mode(raw_obj) == invis_mode:
                         invis_objs += 1
@@ -558,14 +564,11 @@ def _populate_page_objects(
                 cur_idx = img_idx
                 img_idx += 1
                 if get_bounds(raw_obj, c_l, c_b, c_r, c_t):
-                    left, b, r, t = c_l.value, c_b.value, c_r.value, c_t.value
-                    w, h = max(0.0, r - left), max(0.0, t - b)
-                    ratio = (w * h) / page_area
-                    bpp = (
-                        int(meta.bits_per_pixel)
-                        if get_img_meta(raw_obj, page_raw, meta)
-                        else -1
+                    vx0, vtop, vx1, vbot = _to_visual_bbox(
+                        c_l.value, c_b.value, c_r.value, c_t.value, parent_mat
                     )
+                    w, h = max(0.0, vx1 - vx0), max(0.0, vbot - vtop)
+                    ratio = (w * h) / page_area
                     sha = b""
                     raw_len = 0
                     is_jpeg = False
@@ -584,21 +587,33 @@ def _populate_page_objects(
                         except Exception:
                             pass
                     raw_imgs.append(
-                        (left, b, r, t, ratio, bpp, sha, raw_len, is_jpeg, cur_idx)
+                        (
+                            vx0,
+                            vtop,
+                            vx1,
+                            vbot,
+                            ratio,
+                            raw_obj,
+                            sha,
+                            raw_len,
+                            is_jpeg,
+                            cur_idx,
+                        )
                     )
             elif ot == obj_path:
                 if has_rules:
                     continue
                 if get_bounds(raw_obj, c_l, c_b, c_r, c_t):
-                    left, b, r, t = c_l.value, c_b.value, c_r.value, c_t.value
-                    w, h = abs(r - left), abs(t - b)
-                    # Symmetric >= 10pt thresholds handle both portrait and 90-deg rotated pages.
+                    vx0, vtop, vx1, vbot = _to_visual_bbox(
+                        c_l.value, c_b.value, c_r.value, c_t.value, parent_mat
+                    )
+                    w, h = vx1 - vx0, vbot - vtop
                     if w >= 10.0 and h <= 4.0:
-                        h_buckets.add(round(((b + t) * 0.5) / 3.0))
+                        h_buckets.add(round(((vtop + vbot) * 0.5) / 3.0))
                         if len(h_buckets) >= 3 and len(v_buckets) >= 3:
                             has_rules = True
                     elif h >= 10.0 and w <= 4.0:
-                        v_buckets.add(round(((left + r) * 0.5) / 3.0))
+                        v_buckets.add(round(((vx0 + vx1) * 0.5) / 3.0))
                         if len(h_buckets) >= 3 and len(v_buckets) >= 3:
                             has_rules = True
                     elif w >= 10.0 and h >= 10.0:
@@ -608,10 +623,15 @@ def _populate_page_objects(
                             if rects >= 4:
                                 has_rules = True
             elif ot == obj_form and depth < 3:
-                _walk(raw_obj, True, depth + 1)
+                if get_mat(raw_obj, c_mat):
+                    fm = (c_mat.a, c_mat.b, c_mat.c, c_mat.d, c_mat.e, c_mat.f)
+                    next_mat = _mul_matrix(parent_mat, fm)
+                else:
+                    next_mat = parent_mat
+                _walk(raw_obj, True, next_mat, depth + 1)
 
     try:
-        _walk(page_raw, False, 0)
+        _walk(page_raw, False, _ID_MATRIX, 0)
     except Exception:
         pass
 
@@ -620,37 +640,49 @@ def _populate_page_objects(
     bpp1_unocrd_cov = 0.0
     total_vis = len(vis_text_centers)
 
-    for left, b, r, t, ratio, bpp, sha, raw_len, is_jpeg, cur_idx in raw_imgs:
+    for (
+        vx0,
+        vtop,
+        vx1,
+        vbot,
+        ratio,
+        raw_obj,
+        sha,
+        raw_len,
+        is_jpeg,
+        cur_idx,
+    ) in raw_imgs:
         total_cov += ratio
         inside_any = 0
         inside_vis = 0
         if ratio >= 0.05:
             inside_any = sum(
-                1 for cx, cy in text_centers if left <= cx <= r and b <= cy <= t
+                1 for cx, cy in text_centers if vx0 <= cx <= vx1 and vtop <= cy <= vbot
             )
             inside_vis = sum(
-                1 for cx, cy in vis_text_centers if left <= cx <= r and b <= cy <= t
+                1
+                for cx, cy in vis_text_centers
+                if vx0 <= cx <= vx1 and vtop <= cy <= vbot
             )
-        if bpp == 1 and ratio >= 0.05 and inside_any < 5:
-            bpp1_unocrd_cov += ratio
-        top = ph - t
-        bottom = ph - b
+            # Defer FPDFImageObj_GetImageMetadata until we know the image lacks overlapping
+            # text so PDFium does not decompress full-page OCR'd bitmaps unnecessarily.
+            if (
+                inside_any < 5
+                and get_img_meta(raw_obj, page_raw, meta)
+                and int(meta.bits_per_pixel) == 1
+            ):
+                bpp1_unocrd_cov += ratio
         nbbox = (
-            round(left / pw, 2) if pw else 0.0,
-            round(top / ph, 2) if ph else 0.0,
-            round(r / pw, 2) if pw else 0.0,
-            round(bottom / ph, 2) if ph else 0.0,
+            round(vx0 / vis_w, 2) if vis_w else 0.0,
+            round(vtop / vis_h, 2) if vis_h else 0.0,
+            round(vx1 / vis_w, 2) if vis_w else 0.0,
+            round(vbot / vis_h, 2) if vis_h else 0.0,
         )
         images.append(
             _ImageInfo(
-                page_index=pa.page_index,
-                x0=left,
-                top=top,
-                x1=r,
-                bottom=bottom,
+                top=vtop,
                 ratio=ratio,
                 nbbox=nbbox,
-                bpp=bpp,
                 sha256=sha,
                 vis_text_overlaps=inside_vis,
                 total_vis_text=total_vis,
@@ -728,61 +760,66 @@ def is_pdf_scanned(
     Returns:
         ``(is_scanned, confidence)`` where *confidence* is in ``[0, 1]``.
     """
-    owns_doc = _doc is None
-    if owns_doc:
-        try:
-            doc = _open_pdf(content)
-        except ValueError:
-            if _is_valid_zero_page_pdf(content):
-                return (False, 0.0)
-            raise
-    else:
-        doc = _doc
-    assert doc is not None
-    try:
-        total_pages = len(doc)
-        if total_pages == 0:
-            return (False, 0.0)
-
-        if total_pages <= max_pages_to_check:
-            pages_to_check = list(range(total_pages))
-        else:
-            step = total_pages / max_pages_to_check
-            pages_to_check = sorted({int(i * step) for i in range(max_pages_to_check)})
-
-        ocr_meta_checked: bool | None = None
-
-        def get_ocr_meta() -> bool:
-            nonlocal ocr_meta_checked
-            if ocr_meta_checked is None:
-                ocr_meta_checked = _has_ocr_metadata_doc(doc)
-            return ocr_meta_checked
-
-        page_scores: list[float] = []
-        for page_num in pages_to_check:
-            if _analyses is not None and page_num in _analyses:
-                pa = _analyses[page_num]
-            else:
-                page = doc[page_num]
-                try:
-                    pa = _analyze_page(page, page_num, collect_image_hashes=False)
-                finally:
-                    page.close()
-                if _analyses is not None:
-                    _analyses[page_num] = pa
-            score, is_blank = _score_page_scan(pa, get_ocr_meta)
-            if not is_blank:
-                page_scores.append(score)
-
-        if not page_scores:
-            return (False, 1.0)
-        avg_score = sum(page_scores) / len(page_scores)
-        scanned = avg_score > 0.5
-        confidence = avg_score if scanned else 1.0 - avg_score
-        return (scanned, round(confidence, 4))
-    finally:
+    if max_pages_to_check < 1:
+        raise ValueError(f"max_pages_to_check must be >= 1, got {max_pages_to_check}")
+    with _PDFIUM_LOCK:
+        owns_doc = _doc is None
         if owns_doc:
-            doc.close()
+            try:
+                doc = _open_pdf(content)
+            except ValueError:
+                if _is_valid_zero_page_pdf(content):
+                    return (False, 0.0)
+                raise
+        else:
+            doc = _doc
+        assert doc is not None
+        try:
+            total_pages = len(doc)
+            if total_pages == 0:
+                return (False, 0.0)
+
+            if total_pages <= max_pages_to_check:
+                pages_to_check = list(range(total_pages))
+            else:
+                step = total_pages / max_pages_to_check
+                pages_to_check = sorted(
+                    {int(i * step) for i in range(max_pages_to_check)}
+                )
+
+            ocr_meta_checked: bool | None = None
+
+            def get_ocr_meta() -> bool:
+                nonlocal ocr_meta_checked
+                if ocr_meta_checked is None:
+                    ocr_meta_checked = _has_ocr_metadata_doc(doc)
+                return ocr_meta_checked
+
+            page_scores: list[float] = []
+            for page_num in pages_to_check:
+                if _analyses is not None and page_num in _analyses:
+                    pa = _analyses[page_num]
+                else:
+                    page = doc[page_num]
+                    try:
+                        pa = _analyze_page(page, page_num, collect_image_hashes=False)
+                    finally:
+                        page.close()
+                    if _analyses is not None:
+                        _analyses[page_num] = pa
+                score, is_blank = _score_page_scan(pa, get_ocr_meta)
+                if not is_blank:
+                    page_scores.append(score)
+
+            if not page_scores:
+                return (False, 1.0)
+            avg_score = sum(page_scores) / len(page_scores)
+            scanned = avg_score > 0.5
+            confidence = avg_score if scanned else 1.0 - avg_score
+            return (scanned, round(confidence, 4))
+        finally:
+            if owns_doc:
+                doc.close()
 
 
 # ---------------------------------------------------------------------------
@@ -860,10 +897,10 @@ def _extract_visual_lines(page: pdfium.PdfPage) -> list[_LineBox]:
             s = match.start() + (len(seg) - len(seg.lstrip()))
             e = s + len(txt) - 1
             probes = (s, (s + e) // 2, e) if e - s >= 2 else (s, e)
-            vx0 = pw
-            vx1 = 0.0
-            vtop = ph
-            vbot = 0.0
+            vx0 = math.inf
+            vx1 = -math.inf
+            vtop = math.inf
+            vbot = -math.inf
             got_any = False
             for idx in probes:
                 ch = full[idx]
@@ -1198,9 +1235,6 @@ def _extract_raw_edges_pdfium(
     """Extract horizontal & vertical vector edges in visual top-down coordinates via PDFium C++."""
     mb = page.get_mediabox()
     rot = page.get_rotation() % 360
-    mx0, my0, mx1, my1 = mb
-    mw = mx1 - mx0
-    mh = my1 - my0
     to_vis = _make_user_to_visual(mb, rot)
 
     h_edges: list[tuple[float, float, float]] = []
@@ -1241,18 +1275,8 @@ def _extract_raw_edges_pdfium(
             v_edges.append((x, y0, y1) if y0 <= y1 else (x, y1, y0))
 
     def emit_rect_user(lx: float, by: float, rx: float, ty: float) -> None:
-        if rot == 0:
-            vx0, vx1 = lx - mx0, rx - mx0
-            vy0, vy1 = mh - (ty - my0), mh - (by - my0)
-        elif rot == 90:
-            vx0, vx1 = by - my0, ty - my0
-            vy0, vy1 = lx - mx0, rx - mx0
-        elif rot == 180:
-            vx0, vx1 = mw - (rx - mx0), mw - (lx - mx0)
-            vy0, vy1 = by - my0, ty - my0
-        else:
-            vx0, vx1 = mh - (ty - my0), mh - (by - my0)
-            vy0, vy1 = mw - (rx - mx0), mw - (lx - mx0)
+        vx0, vy0 = to_vis(lx, ty)
+        vx1, vy1 = to_vis(rx, by)
         if vx0 > vx1:
             vx0, vx1 = vx1, vx0
         if vy0 > vy1:
@@ -1291,44 +1315,30 @@ def _extract_raw_edges_pdfium(
                 continue
 
             # Fast bounds rejection + filled thin-bar fast path (Word/LibreOffice rules)
+            bounds: tuple[float, float, float, float, float, float] | None = None
             if not is_form and get_bounds(raw_obj, c_l, c_b, c_r, c_t):
                 bl, bb, br, bt = c_l.value, c_b.value, c_r.value, c_t.value
                 bw = br - bl
                 bh = bt - bb
                 if bw < min_len_prefilter and bh < min_len_prefilter:
                     continue
-                if not get_draw_mode(raw_obj, c_fill, c_stroke):
-                    continue
-                if c_fill.value == 0 and c_stroke.value == 0:
-                    continue
-                ns = count_segs(raw_obj)
-                if ns < 2:
-                    continue
-                if (
-                    c_stroke.value == 0
-                    and ns == 5
-                    and (bw < min_len_prefilter or bh < min_len_prefilter)
-                ):
-                    if rot == 0:
-                        vx0, vx1 = bl - mx0, br - mx0
-                        vy0, vy1 = mh - (bt - my0), mh - (bb - my0)
-                        if bw >= min_len_prefilter:
-                            h_edges.append((vy0, vx0, vx1))
-                            h_edges.append((vy1, vx0, vx1))
-                        if bh >= min_len_prefilter:
-                            v_edges.append((vx0, vy0, vy1))
-                            v_edges.append((vx1, vy0, vy1))
-                    else:
-                        emit_rect_user(bl, bb, br, bt)
-                    continue
-            else:
-                if not get_draw_mode(raw_obj, c_fill, c_stroke):
-                    continue
-                if c_fill.value == 0 and c_stroke.value == 0:
-                    continue
-                ns = count_segs(raw_obj)
-                if ns < 2:
-                    continue
+                bounds = (bl, bb, br, bt, bw, bh)
+
+            if not get_draw_mode(raw_obj, c_fill, c_stroke):
+                continue
+            if c_fill.value == 0 and c_stroke.value == 0:
+                continue
+            ns = count_segs(raw_obj)
+            if ns < 2:
+                continue
+            if (
+                bounds is not None
+                and c_stroke.value == 0
+                and ns == 5
+                and (bounds[4] < min_len_prefilter or bounds[5] < min_len_prefilter)
+            ):
+                emit_rect_user(bounds[0], bounds[1], bounds[2], bounds[3])
+                continue
 
             if get_mat(raw_obj, c_mat):
                 pm = (c_mat.a, c_mat.b, c_mat.c, c_mat.d, c_mat.e, c_mat.f)
@@ -1409,7 +1419,6 @@ def _snap_and_merge_1d(
     merged: list[tuple[float, float, float]] = []
 
     cluster: list[tuple[float, float, float]] = [edges_sorted[0]]
-    last_pos = edges_sorted[0][0]
 
     def flush_cluster(cl: list[tuple[float, float, float]]) -> None:
         avg_pos = sum(e[0] for e in cl) / len(cl)
@@ -1427,12 +1436,11 @@ def _snap_and_merge_1d(
             merged.append((avg_pos, s0, s1))
 
     for e in edges_sorted[1:]:
-        if e[0] <= last_pos + snap_tol:
+        if e[0] <= cluster[0][0] + snap_tol:
             cluster.append(e)
         else:
             flush_cluster(cluster)
             cluster = [e]
-        last_pos = e[0]
     flush_cluster(cluster)
     return merged
 
@@ -1449,7 +1457,12 @@ def _find_table_cell_groups(
     """Find connected ruled-table cell groups ``[(x0, top, x1, bottom), ...]``."""
     hs = _snap_and_merge_1d(h_edges, snap_tol, join_tol, min_length)
     vs = _snap_and_merge_1d(v_edges, snap_tol, join_tol, min_length)
-    if len(hs) < 2 or len(vs) < 2:
+    if (
+        len(hs) < 2
+        or len(vs) < 2
+        or len(hs) > _MAX_TABLE_EDGES
+        or len(vs) > _MAX_TABLE_EDGES
+    ):
         return []
 
     hs.sort(key=itemgetter(0, 1))
@@ -1470,6 +1483,8 @@ def _find_table_cell_groups(
                 pt = (vx, hy)
                 vset = inter_v.get(pt)
                 if vset is None:
+                    if len(inter_v) >= _MAX_TABLE_INTERSECTIONS:
+                        return []
                     inter_v[pt] = {vi}
                     inter_h[pt] = {hi_idx}
                     pts_by_x[vx].append(hy)
@@ -1498,15 +1513,8 @@ def _find_table_cell_groups(
 
             xs_row = pts_by_y[hy]
             xi_start = bisect.bisect_right(xs_row, vx)
-            if xi_start >= len(xs_row):
-                continue
-
-            right_xs = [
-                rx
-                for rx in xs_row[xi_start:]
-                if not pt_hs.isdisjoint(inter_h[(rx, hy)])
-            ]
-            if not right_xs:
+            n_xs_row = len(xs_row)
+            if xi_start >= n_xs_row:
                 continue
 
             found = False
@@ -1516,7 +1524,12 @@ def _find_table_cell_groups(
                 if pt_vs.isdisjoint(inter_v[bpt]):
                     continue
                 bpt_hs = inter_h[bpt]
-                for rx in right_xs:
+                saw_top_edge = False
+                for xi in range(xi_start, n_xs_row):
+                    rx = xs_row[xi]
+                    if pt_hs.isdisjoint(inter_h[(rx, hy)]):
+                        continue
+                    saw_top_edge = True
                     br = (rx, by)
                     br_vs = inter_v.get(br)
                     if br_vs is None:
@@ -1527,7 +1540,7 @@ def _find_table_cell_groups(
                         cells.append((vx, hy, rx, by))
                         found = True
                         break
-                if found:
+                if found or not saw_top_edge:
                     break
 
     if len(cells) < 2:
@@ -1795,31 +1808,32 @@ def _extract_tables_for_pages(
     """Extract ruled GFM tables natively via PDFium on candidate pages."""
     if not page_indices_0based:
         return {}
-    owns_doc = _doc is None
-    doc = _open_pdf(data) if owns_doc else _doc
-    assert doc is not None
-    result: dict[int, list[_TableBlock]] = {}
-    try:
-        n_pages = len(doc)
-        for idx0 in page_indices_0based:
-            if not (0 <= idx0 < n_pages):
-                continue
-            page = doc[idx0]
-            try:
-                blocks = _extract_tables_pdfium_page(page)
-                if blocks:
-                    result[idx0] = blocks
-            finally:
-                page.close()
-    except Exception:
-        logger.debug(
-            "PDFium table extraction failed; falling back to text only",
-            exc_info=True,
-        )
-    finally:
-        if owns_doc:
-            doc.close()
-    return result
+    with _PDFIUM_LOCK:
+        owns_doc = _doc is None
+        doc = _open_pdf(data) if owns_doc else _doc
+        assert doc is not None
+        result: dict[int, list[_TableBlock]] = {}
+        try:
+            n_pages = len(doc)
+            for idx0 in page_indices_0based:
+                if not (0 <= idx0 < n_pages):
+                    continue
+                page = doc[idx0]
+                try:
+                    blocks = _extract_tables_pdfium_page(page)
+                    if blocks:
+                        result[idx0] = blocks
+                finally:
+                    page.close()
+        except Exception:
+            logger.debug(
+                "PDFium table extraction failed; falling back to text only",
+                exc_info=True,
+            )
+        finally:
+            if owns_doc:
+                doc.close()
+        return result
 
 
 # ---------------------------------------------------------------------------
@@ -1851,8 +1865,11 @@ def _select_substantive_images(
                 if im.sha256 and len(sha_pages.get(im.sha256, ())) >= 2:
                     continue
                 nbbox_freq = len(bbox_pages.get(im.nbbox, ()))
+                cy = (im.nbbox[1] + im.nbbox[3]) * 0.5
+                in_margin = cy < 0.15 or cy > 0.85
                 if nbbox_freq >= 2 and (
-                    im.vis_text_overlaps >= 5 or nbbox_freq >= max(3, n_pages // 2)
+                    im.vis_text_overlaps >= 5
+                    or (in_margin and nbbox_freq >= max(3, n_pages // 2))
                 ):
                     continue
             if n_pages == 1 and im.total_vis_text > 0:
@@ -1896,6 +1913,15 @@ def _encode_page_images(
                 b64 = base64.b64encode(raw_bytes).decode("ascii")
                 encoded.append((im.top, f"![image](data:image/jpeg;base64,{b64})"))
             else:
+                px_w, px_h = obj.get_px_size()
+                if px_w <= 0 or px_h <= 0 or px_w * px_h > _MAX_RENDER_PIXELS:
+                    logger.warning(
+                        "Skipping oversized PDF image (%dx%d px) on page %d",
+                        px_w,
+                        px_h,
+                        pa.page_index,
+                    )
+                    continue
                 bmp = obj.get_bitmap()
                 pil_img = None
                 try:
@@ -2046,6 +2072,24 @@ def _extract_pdf_core(
       4. Supports selective per-page OCR when a multi-page PDF has localized
          missing-ToUnicode or image-only pages (e.g. RN id=56 pp.20-31, RR id=1/19).
     """
+    with _PDFIUM_LOCK:
+        return _extract_pdf_core_locked(
+            data,
+            image_size_limit=image_size_limit,
+            check_readable=check_readable,
+            embed_images=embed_images,
+            yield_between_pages=yield_between_pages,
+        )
+
+
+def _extract_pdf_core_locked(
+    data: bytes,
+    image_size_limit: float = 0.1,
+    check_readable: bool = True,
+    embed_images: bool = True,
+    *,
+    yield_between_pages: bool = False,
+) -> _ExtractionResult:
     try:
         doc = _open_pdf(data)
     except ValueError:
@@ -2113,15 +2157,15 @@ def _extract_pdf_core(
 
         # Stage 2:
         # - For digital PDFs, inspect remaining pages for ruled lines & substantive image hashes.
-        # - For scanned PDFs with check_readable=True, also inspect non-sampled pages
-        #   (without hashing images) when any sampled page has un-OCR'd 1-bit coverage or
-        #   modest text (< 400 chars), or the page itself has < 400 chars, so >10p scanned
-        #   PDFs do not skip non-sampled un-OCR'd 1-bit CCITT pages.
+        # - For scanned PDFs with check_readable=True, inspect all remaining pages when any
+        #   sampled page has un-OCR'd 1-bit coverage (so >10p CCITT PDFs do not miss non-sampled
+        #   pages); otherwise inspect only individual non-sampled pages with < 400 chars so a
+        #   single short cover/TOC page never forces walking dense OCR'd pages.
         inspect_all_scanned = (
             scanned
             and check_readable
             and any(
-                pa.bpp1_unocrd_coverage > 0.0 or pa.text_len < 400
+                pa.bpp1_unocrd_coverage > 0.0
                 for pa in analyses
                 if pa.page_index in sample_set
             )
@@ -2154,7 +2198,9 @@ def _extract_pdf_core(
                 bad_pages.append(pa.page_index)
             elif _page_has_cmap_gibberish(pa.text_raw):
                 bad_pages.append(pa.page_index)
-            elif pa.text_len < 50 and pa.img_coverage >= 0.80:
+            elif pa.img_coverage >= 0.80 and (
+                pa.text_len < 50 or (pa.text_len < 180 and pa.invis_text_ratio == 0.0)
+            ):
                 # Ignore graphic front/back covers on large (>= 10p) digital PDFs (e.g. TO Const).
                 is_book_cover = (
                     not scanned
@@ -2234,76 +2280,140 @@ def _extract_pdf_core(
         doc.close()
 
 
-def slice_pdf_pages(pdf_bytes: bytes, pages: list[int]) -> bytes:
+def slice_pdf_pages(
+    pdf_bytes: bytes, pages: list[int], *, strict: bool = False
+) -> bytes:
     """Extract 1-based *pages* from *pdf_bytes* using ``pypdf``.
 
-    Preserves ``df.py`` semantics:
+    Preserves ``df.py`` semantics by default (``strict=False``):
     - 1-based page numbers, preserving requested order (including duplicates).
-    - Out-of-range page numbers are silently ignored.
-    - Returns original *pdf_bytes* unchanged when *pages* is empty or no page survives.
+    - Out-of-range page numbers are silently ignored when ``strict=False`` and
+      raise ``ValueError`` when ``strict=True``.
+    - Returns original *pdf_bytes* unchanged when ``strict=False`` and *pages*
+      is empty or no page survives.
     """
     if not pages:
+        if strict:
+            raise ValueError("Requested PDF page list must not be empty")
         return pdf_bytes
     import pypdf
 
     try:
         reader = pypdf.PdfReader(io.BytesIO(pdf_bytes))
+        total = len(reader.pages)
+        out_of_range = [p for p in pages if not (1 <= p <= total)]
+        if strict and out_of_range:
+            raise ValueError(
+                f"Requested PDF pages {out_of_range} out of range (1..{total})"
+            )
+        valid_indices = [p - 1 for p in pages if 1 <= p <= total]
+        if not valid_indices:
+            return pdf_bytes
+
+        writer = pypdf.PdfWriter()
+        for idx in valid_indices:
+            page = writer.add_page(reader.pages[idx])
+            try:
+                page.compress_content_streams()
+            except Exception:
+                pass
+        buf = io.BytesIO()
+        writer.write(buf)
+        return buf.getvalue()
+    except ValueError:
+        raise
     except Exception as exc:
-        raise ValueError(f"Could not open PDF: {exc}") from exc
-
-    total = len(reader.pages)
-    valid_indices = [p - 1 for p in pages if 1 <= p <= total]
-    if not valid_indices:
-        return pdf_bytes
-
-    writer = pypdf.PdfWriter()
-    for idx in valid_indices:
-        page = writer.add_page(reader.pages[idx])
-        try:
-            page.compress_content_streams()
-        except Exception:
-            pass
-    buf = io.BytesIO()
-    writer.write(buf)
-    return buf.getvalue()
+        raise ValueError(f"Could not slice PDF pages: {exc}") from exc
 
 
 def render_pdf_batch(
-    data: bytes, start: int, end: int, *, dpi: int = 150
+    data: bytes,
+    start: int = 0,
+    end: int | None = None,
+    *,
+    dpi: int = 120,
+    image_format: Literal["jpeg", "png"] = "jpeg",
+    jpeg_quality: int = 85,
+    max_longest_edge: int | None = _MAX_OCR_LONGEST_EDGE,
+    page_indices: Sequence[int] | None = None,
 ) -> list[bytes]:
-    """Render 0-based page slice ``[start, end)`` to PNG bytes at explicit *dpi*."""
-    try:
-        doc = _open_pdf(data)
-    except ValueError:
-        if _is_valid_zero_page_pdf(data):
-            return []
-        raise
-    try:
-        total = len(doc)
-        lo = max(0, start)
-        hi = min(end, total)
-        scale = dpi / 72.0
-        pngs: list[bytes] = []
-        for i in range(lo, hi):
-            page = doc[i]
-            try:
-                bitmap = page.render(scale=scale)
-                pil_image = None
+    """Render 0-based page slice ``[start, end)`` or explicit *page_indices* to image bytes."""
+    if image_format not in ("jpeg", "png"):
+        raise ValueError(f"Unsupported image_format: {image_format!r}")
+    if max_longest_edge is not None and max_longest_edge < 1:
+        raise ValueError(f"max_longest_edge must be >= 1, got {max_longest_edge}")
+    with _PDFIUM_LOCK:
+        try:
+            doc = _open_pdf(data)
+        except ValueError:
+            if _is_valid_zero_page_pdf(data):
+                if page_indices:
+                    raise ValueError(
+                        f"Requested PDF page indices {list(page_indices)} out of range (empty PDF)"
+                    )
+                return []
+            raise
+        try:
+            total = len(doc)
+            if page_indices is not None:
+                indices = list(page_indices)
+                out_of_range = [i for i in indices if not (0 <= i < total)]
+                if out_of_range:
+                    raise ValueError(
+                        f"Requested PDF page indices {out_of_range} out of range (0..{total - 1})"
+                    )
+            else:
+                lo = max(0, start)
+                hi = total if end is None else min(end, total)
+                indices = list(range(lo, hi))
+            base_scale = dpi / 72.0
+            max_dim = (
+                min(_MAX_RENDER_DIM, max_longest_edge)
+                if max_longest_edge is not None
+                else _MAX_RENDER_DIM
+            )
+            rendered: list[bytes] = []
+            for i in indices:
+                page = doc[i]
                 try:
-                    pil_image = bitmap.to_pil()
-                    buf = io.BytesIO()
-                    pil_image.save(buf, format="PNG", compress_level=1)
-                    pngs.append(buf.getvalue())
+                    pw, ph = page.get_size()
+                    scale = base_scale
+                    if pw > 0 and ph > 0:
+                        scale = min(
+                            base_scale,
+                            max_dim / max(pw, ph),
+                            math.sqrt(_MAX_RENDER_PIXELS / (pw * ph)),
+                        )
+                    bitmap = page.render(scale=scale)
+                    pil_image = None
+                    converted = None
+                    try:
+                        pil_image = bitmap.to_pil()
+                        buf = io.BytesIO()
+                        if image_format == "jpeg":
+                            target = (
+                                pil_image
+                                if pil_image.mode in ("RGB", "L")
+                                else pil_image.convert("RGB")
+                            )
+                            if target is not pil_image:
+                                converted = target
+                            target.save(buf, format="JPEG", quality=jpeg_quality)
+                        else:
+                            pil_image.save(buf, format="PNG", compress_level=1)
+                        rendered.append(buf.getvalue())
+                    finally:
+                        if converted is not None:
+                            converted.close()
+                        if pil_image is not None:
+                            pil_image.close()
+                        bitmap.warn_on_close = False
+                        bitmap.close()
                 finally:
-                    if pil_image is not None:
-                        pil_image.close()
-                    bitmap.warn_on_close = False
-                    bitmap.close()
-            finally:
-                page.close()
-        return pngs
-    finally:
-        doc.close()
+                    page.close()
+            return rendered
+        finally:
+            doc.close()
 
 
 def default_pdf_workers() -> int:
@@ -2341,6 +2451,7 @@ class PdfRunner:
             raise ValueError(f"Unsupported pdf_executor: {executor!r}")
         self.executor_mode: PdfExecutor = executor
         self.max_workers = max_workers
+        self._lock = threading.Lock()
         self._pool: ProcessPoolExecutor | None = None
         self._pool_started = False
         self._process_unavailable = False
@@ -2350,11 +2461,12 @@ class PdfRunner:
 
     def _get_thread_sem(self) -> asyncio.Semaphore:
         loop = asyncio.get_running_loop()
-        sem = self._thread_sems.get(loop)
-        if sem is None:
-            sem = asyncio.Semaphore(1)
-            self._thread_sems[loop] = sem
-        return sem
+        with self._lock:
+            sem = self._thread_sems.get(loop)
+            if sem is None:
+                sem = asyncio.Semaphore(1)
+                self._thread_sems[loop] = sem
+            return sem
 
     def _effective_workers(self) -> int:
         if self.max_workers is not None:
@@ -2362,35 +2474,46 @@ class PdfRunner:
         return default_pdf_workers()
 
     def _ensure_pool(self, workers: int) -> ProcessPoolExecutor:
-        if self._pool is None:
-            mp_ctx = multiprocessing.get_context("spawn")
-            self._pool = ProcessPoolExecutor(max_workers=workers, mp_context=mp_ctx)
-            self._pool_started = False
-        return self._pool
+        with self._lock:
+            if self._pool is None:
+                mp_ctx = multiprocessing.get_context("spawn")
+                self._pool = ProcessPoolExecutor(max_workers=workers, mp_context=mp_ctx)
+                self._pool_started = False
+            return self._pool
+
+    async def _run_in_thread(
+        self,
+        function: Callable[..., _T],
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> _T:
+        async with self._get_thread_sem():
+            return await asyncio.to_thread(function, *args, **kwargs)
 
     async def run(self, function: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
         workers = self._effective_workers()
+        with self._lock:
+            unavailable = self._process_unavailable
         use_thread = (
             self.executor_mode == "thread"
             or workers <= 0
-            or (self.executor_mode == "auto" and self._process_unavailable)
+            or (self.executor_mode == "auto" and unavailable)
         )
         if use_thread:
-            async with self._get_thread_sem():
-                return await asyncio.to_thread(function, *args, **kwargs)
+            return await self._run_in_thread(function, args, kwargs)
 
         try:
             pool = self._ensure_pool(workers)
         except (PermissionError, OSError) as exc:
             if self.executor_mode != "auto":
                 raise
-            self._process_unavailable = True
+            with self._lock:
+                self._process_unavailable = True
             logger.warning(
                 "PDF ProcessPoolExecutor unavailable (%s); falling back to thread mode",
                 exc,
             )
-            async with self._get_thread_sem():
-                return await asyncio.to_thread(function, *args, **kwargs)
+            return await self._run_in_thread(function, args, kwargs)
 
         loop = asyncio.get_running_loop()
         try:
@@ -2400,33 +2523,59 @@ class PdfRunner:
                 )
             else:
                 result = await loop.run_in_executor(pool, function, *args)
-            self._pool_started = True
+            with self._lock:
+                if self._pool is pool:
+                    self._pool_started = True
             return result
+        except BrokenProcessPool:
+            with self._lock:
+                if self._pool is pool:
+                    self._pool = None
+                    self._pool_started = False
+                    should_shutdown = True
+                else:
+                    should_shutdown = False
+            if should_shutdown:
+                pool.shutdown(wait=False, cancel_futures=True)
+            raise
+        except RuntimeError:
+            with self._lock:
+                fallback = self.executor_mode == "auto" and self._process_unavailable
+            if fallback:
+                return await self._run_in_thread(function, args, kwargs)
+            raise
         except (PermissionError, OSError) as exc:
-            if self.executor_mode != "auto" or self._pool_started:
+            pool_spawned = bool(getattr(pool, "_processes", None))
+            with self._lock:
+                already_started = self._pool_started
+                if (
+                    self.executor_mode == "auto"
+                    and not already_started
+                    and not pool_spawned
+                ):
+                    if self._pool is pool:
+                        self._pool = None
+                        self._pool_started = False
+                    self._process_unavailable = True
+                    do_fallback = True
+                else:
+                    if pool_spawned and self._pool is pool:
+                        self._pool_started = True
+                    do_fallback = False
+            if not do_fallback:
                 raise
-            if self._pool is pool:
-                self._pool = None
-                self._pool_started = False
             pool.shutdown(wait=False, cancel_futures=True)
-            self._process_unavailable = True
             logger.warning(
                 "PDF ProcessPoolExecutor unavailable (%s); falling back to thread mode",
                 exc,
             )
-            async with self._get_thread_sem():
-                return await asyncio.to_thread(function, *args, **kwargs)
-        except BrokenProcessPool:
-            if self._pool is pool:
-                self._pool = None
-                self._pool_started = False
-                pool.shutdown(wait=False, cancel_futures=True)
-            raise
+            return await self._run_in_thread(function, args, kwargs)
 
     def shutdown(self, *, wait: bool = False) -> None:
-        pool = self._pool
-        self._pool = None
-        self._pool_started = False
+        with self._lock:
+            pool = self._pool
+            self._pool = None
+            self._pool_started = False
         if pool is not None:
             pool.shutdown(wait=wait, cancel_futures=not wait)
 
@@ -2437,22 +2586,39 @@ def _apply_kwargs(
     return function(*args, **kwargs)
 
 
+active_pdf_runner: ContextVar[PdfRunner | None] = ContextVar(
+    "active_pdf_runner", default=None
+)
+
+_runners_lock = threading.Lock()
 _runners: dict[tuple[PdfExecutor, int | None], PdfRunner] = {}
 
 
 def _get_runner(executor: PdfExecutor, max_workers: int | None) -> PdfRunner:
     key = (executor, max_workers)
-    runner = _runners.get(key)
-    if runner is None:
-        runner = PdfRunner(executor=executor, max_workers=max_workers)
-        _runners[key] = runner
-    return runner
+    with _runners_lock:
+        runner = _runners.get(key)
+        if runner is None:
+            runner = PdfRunner(executor=executor, max_workers=max_workers)
+            _runners[key] = runner
+        return runner
+
+
+def _resolve_runner(executor: PdfExecutor, max_workers: int | None) -> PdfRunner:
+    bound = active_pdf_runner.get()
+    if bound is not None and (
+        (executor == "auto" and max_workers is None)
+        or (executor == bound.executor_mode and max_workers == bound.max_workers)
+    ):
+        return bound
+    return _get_runner(executor, max_workers)
 
 
 def shutdown_pdf_pool(*, wait: bool = False) -> None:
     """Shut down all cached module-level PDF worker pools cleanly."""
-    runners = list(_runners.values())
-    _runners.clear()
+    with _runners_lock:
+        runners = list(_runners.values())
+        _runners.clear()
     for runner in runners:
         runner.shutdown(wait=wait)
 
@@ -2468,8 +2634,19 @@ async def run_pdf_task(
     **kwargs: Any,
 ) -> _T:
     """Execute a CPU-bound PDF callable using the configured bounded runner."""
-    runner = _get_runner(executor, max_workers)
+    runner = _resolve_runner(executor, max_workers)
     return await runner.run(function, *args, **kwargs)
+
+
+def _ocr_accepts_pages(ocr: OCR) -> bool:
+    """Return True if ``ocr.pdf`` explicitly declares a ``pages`` parameter."""
+    pdf_fn = getattr(ocr, "pdf", None)
+    if pdf_fn is None:
+        return False
+    try:
+        return "pages" in inspect.signature(pdf_fn).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 async def pdf_to_markdown(
@@ -2484,12 +2661,13 @@ async def pdf_to_markdown(
     """Convert PDF *data* to cleaned Markdown, falling back to *ocr* when scanned/unreadable.
 
     For partially-OCR'd or partially broken-CMap PDFs (e.g. ``RN id=56`` pp. 20–31,
-    ``RR id=1``/``19`` pp. 2–3), slices and OCRs *only* the affected pages and splices
+    ``RR id=1``/``19`` pp. 2–3), OCRs *only* the affected pages (passing ``pages=``
+    directly when supported by *ocr*, avoiding PDF slicing/IPC copies) and splices
     them back into their exact document order.
     """
-    runner = _get_runner(executor, max_workers)
-    yield_pages = executor == "thread" or (
-        executor == "auto"
+    runner = _resolve_runner(executor, max_workers)
+    yield_pages = runner.executor_mode == "thread" or (
+        runner.executor_mode == "auto"
         and (runner._process_unavailable or runner._effective_workers() <= 0)
     )
     res = await run_pdf_task(
@@ -2516,15 +2694,20 @@ async def pdf_to_markdown(
                 runs.append([idx])
             else:
                 runs[-1].append(idx)
+        use_pages = _ocr_accepts_pages(ocr)
         for run in runs:
-            sliced = await run_pdf_task(
-                slice_pdf_pages,
-                data,
-                [p + 1 for p in run],
-                executor=executor,
-                max_workers=max_workers,
-            )
-            ocr_md = _clean_markdown(await ocr.pdf(sliced))
+            if use_pages:
+                ocr_md = _clean_markdown(await ocr.pdf(data, pages=run))
+            else:
+                sliced = await run_pdf_task(
+                    slice_pdf_pages,
+                    data,
+                    [p + 1 for p in run],
+                    strict=True,
+                    executor=executor,
+                    max_workers=max_workers,
+                )
+                ocr_md = _clean_markdown(await ocr.pdf(sliced))
             pages_md[run[0]] = ocr_md
             for extra_p in run[1:]:
                 pages_md[extra_p] = ""

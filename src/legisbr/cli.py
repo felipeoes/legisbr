@@ -12,10 +12,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from legisbr.registry import SCRAPERS, ScraperSpec, get_spec
+from legisbr.registry import SCRAPERS, ScraperSpec
 from legisbr.settings import Settings, export_dotenv
 
 logger = logging.getLogger(__name__)
+_CHILD_TERMINATE_TIMEOUT = 5.0
 
 
 def load_settings() -> Settings:
@@ -53,9 +54,9 @@ def _resolve_years(
 def _configure_logging(
     *, verbose: bool, log_file: Path | None = None
 ) -> logging.Handler | None:
-    level = logging.DEBUG if verbose else logging.WARNING
+    stream_level = logging.DEBUG if verbose else logging.WARNING
     root = logging.getLogger("legisbr")
-    root.setLevel(level)
+    root.setLevel(logging.DEBUG if (verbose or log_file) else logging.WARNING)
     if not any(
         isinstance(h, logging.StreamHandler) and not isinstance(h, logging.FileHandler)
         for h in root.handlers
@@ -66,11 +67,14 @@ def _configure_logging(
         )
         root.addHandler(stream)
     for handler in root.handlers:
-        handler.setLevel(level)
+        if isinstance(handler, logging.StreamHandler) and not isinstance(
+            handler, logging.FileHandler
+        ):
+            handler.setLevel(stream_level)
     if log_file is None:
         return None
     log_file.parent.mkdir(parents=True, exist_ok=True)
-    file_handler = logging.FileHandler(log_file, encoding="utf-8")
+    file_handler = logging.FileHandler(log_file, encoding="utf-8", errors="replace")
     file_handler.setLevel(logging.DEBUG)
     file_handler.setFormatter(
         logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -96,6 +100,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     year_group.add_argument("--year", type=int, help="Scrape a single year")
     year_group.add_argument(
         "--years", type=str, help="Inclusive year range START:END (e.g. 2020:2024)"
+    )
+    run.add_argument(
+        "--types",
+        nargs="+",
+        help="Restrict scraping to specific norm types",
     )
     run.add_argument("--overwrite", action="store_true")
     run.add_argument(
@@ -179,7 +188,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     export.add_argument("-s", "--scrapers", nargs="+", required=True)
     export.add_argument(
-        "--format", choices=("parquet", "jsonl", "json"), default="jsonl"
+        "--format",
+        choices=("parquet", "jsonl", "json"),
+        default=None,
+        help="Output format (default: inferred from --out extension, else jsonl)",
     )
     export.add_argument(
         "--single-file",
@@ -333,12 +345,15 @@ async def run_scraper(
         pdf_workers = 1 if low_memory else cfg.pdf_workers
         cache_mb = 2 if low_memory else 16
         proxy_config = cfg.build_proxy_config() if spec.needs_proxy else None
+        if spec.needs_proxy and proxy_config is None:
+            workers = min(workers, 16)
         http = HttpClient(
             rps=spec.rps,
             max_retries=spec.max_retries,
             pause_on_403=spec.pause_on_403,
             disable_cookies=spec.disable_cookies,
             verify_ssl=not spec.insecure_tls,
+            legacy_tls_ciphers=spec.legacy_tls_ciphers,
             max_connections=max(100, workers),
             max_connections_per_host=max(16, workers),
             proxy_service=ProxyService(proxy_config) if proxy_config else None,
@@ -368,7 +383,7 @@ async def run_scraper(
             pdf_workers=pdf_workers,
         )
         async with scraper:
-            result = await scraper.run()
+            result = await scraper.run(types=getattr(args, "types", None))
             total = sum(row["documents"] for row in await store.summary())
         print(
             f"{name}: {result.docs} saved, {result.skipped} skipped, {result.errors} errors; {total} total"
@@ -381,20 +396,63 @@ async def run_scraper(
         shutdown_pdf_pool()
 
 
-async def run_in_processes(specs: list[ScraperSpec], args: argparse.Namespace) -> int:
+async def run_in_processes(
+    specs: list[ScraperSpec],
+    args: argparse.Namespace,
+    *,
+    settings: Settings | None = None,
+) -> int:
     """One process per scraper, so CPU-bound parsing in one never stalls the others."""
     import asyncio
 
-    jobs = args.jobs or min(len(specs), os.cpu_count() or 1)
+    jobs = min(len(specs), os.cpu_count() or 1) if args.jobs is None else args.jobs
     if jobs < 1:
         raise ValueError("--jobs must be positive")
-    env = {
-        **os.environ,
-        "PDF_WORKERS": str(max(1, min(8, 2 * (os.cpu_count() or 1) // jobs))),
-    }
+    # Validate --year / --years eagerly before spawning child processes.
+    _resolve_years(
+        getattr(args, "year", None),
+        getattr(args, "years", None),
+        default=None,
+    )
+    pdf_jobs = min(jobs, sum(1 for spec in specs if spec.uses_pdf))
+    if pdf_jobs > 0:
+        scaled_pdf_workers = max(1, min(8, 2 * (os.cpu_count() or 1) // pdf_jobs))
+        raw_existing_pdf = os.environ.get("PDF_WORKERS")
+        if raw_existing_pdf is not None and raw_existing_pdf.strip() != "":
+            existing_pdf = int(raw_existing_pdf)
+            pdf_workers = (
+                0 if existing_pdf <= 0 else min(existing_pdf, scaled_pdf_workers)
+            )
+        else:
+            pdf_workers = scaled_pdf_workers
+    else:
+        pdf_workers = 0
+    ocr_jobs = min(jobs, sum(1 for spec in specs if spec.needs_ocr))
+    scaled_llm_concurrency: int | None = None
+    if ocr_jobs > 1:
+        raw_existing_llm = os.environ.get("LLM_CONCURRENCY")
+        base_llm = (
+            int(raw_existing_llm)
+            if raw_existing_llm is not None and raw_existing_llm.strip() != ""
+            else (
+                settings.llm_concurrency
+                if settings is not None
+                else Settings().llm_concurrency
+            )
+        )
+        # Most needs_ocr scrapers make 0–5 LLM calls per year; dividing by all
+        # ocr_jobs (up to 17) crushed heavy OCR runs like RO/ES/SE/DF down to 4
+        # slots for their entire runtime. Cap the divisor at 2 so two concurrent
+        # heavy OCR scrapers share base_llm cleanly without starving singletons.
+        scaled_llm_concurrency = max(4, base_llm // min(ocr_jobs, 2))
     extra = [
         *(("--year", str(args.year)) if args.year is not None else ()),
-        *(("--years", str(args.years)) if getattr(args, "years", None) else ()),
+        *(
+            ("--years", str(args.years))
+            if getattr(args, "years", None) is not None
+            else ()
+        ),
+        *(("--types", *args.types) if getattr(args, "types", None) else ()),
         *(("--overwrite",) if args.overwrite else ()),
         *(("--no-raw",) if getattr(args, "no_raw", False) else ()),
         *(("--fts",) if getattr(args, "fts", False) else ()),
@@ -405,15 +463,23 @@ async def run_in_processes(specs: list[ScraperSpec], args: argparse.Namespace) -
             else ()
         ),
         *(("--verbose",) if args.verbose else ()),
-        *(
-            ("--log-file", str(args.log_file))
-            if getattr(args, "log_file", None) is not None
-            else ()
-        ),
     ]
+    base_log_file: Path | None = getattr(args, "log_file", None)
     gate = asyncio.Semaphore(jobs)
 
     async def child(spec: ScraperSpec) -> int:
+        child_extra = list(extra)
+        if base_log_file is not None:
+            child_log = base_log_file.with_name(
+                f"{base_log_file.stem}.{spec.name}{base_log_file.suffix}"
+            )
+            child_extra.extend(("--log-file", str(child_log)))
+        child_env = {
+            **os.environ,
+            "PDF_WORKERS": str(pdf_workers if spec.uses_pdf else 0),
+        }
+        if spec.needs_ocr and scaled_llm_concurrency is not None:
+            child_env["LLM_CONCURRENCY"] = str(scaled_llm_concurrency)
         async with gate:
             process = await asyncio.create_subprocess_exec(
                 sys.executable,
@@ -422,15 +488,21 @@ async def run_in_processes(specs: list[ScraperSpec], args: argparse.Namespace) -
                 "run",
                 "-s",
                 spec.name,
-                *extra,
-                env=env,
+                *child_extra,
+                env=child_env,
             )
             try:
                 return await process.wait()
             finally:
                 if process.returncode is None:
                     process.terminate()
-                    await process.wait()
+                    try:
+                        await asyncio.wait_for(
+                            process.wait(), timeout=_CHILD_TERMINATE_TIMEOUT
+                        )
+                    except TimeoutError:
+                        process.kill()
+                        await process.wait()
 
     async with asyncio.TaskGroup() as group:
         tasks = [group.create_task(child(spec)) for spec in specs]
@@ -456,27 +528,43 @@ _STATS_COLUMNS = (
 )
 
 
-async def print_stats(specs: list[ScraperSpec], settings: Settings) -> None:
-    import json
+def _read_last_run_readonly(database: Path) -> tuple[str, str] | None:
+    from legisbr.core.archive import _open_readonly
+    from legisbr.core.store import _has_table
 
-    from legisbr.core.store import Store
+    conn, _ = _open_readonly(database)
+    try:
+        if not _has_table(conn, "runs"):
+            return None
+        row = conn.execute(
+            "SELECT llm_usage, stats FROM runs "
+            "WHERE finished_at IS NOT NULL ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        if row is None:
+            return None
+        return (str(row["llm_usage"] or "{}"), str(row["stats"] or "{}"))
+    finally:
+        conn.close()
+
+
+async def print_stats(specs: list[ScraperSpec], settings: Settings) -> None:
+    import asyncio
+    import json
 
     print("| " + " | ".join(_STATS_COLUMNS) + " |")
     print("|" + "---|" * len(_STATS_COLUMNS))
     for spec in specs:
         database = _database_for(spec, settings)
-        if not database.exists():
+        if not database.is_file():
             continue
-        async with Store(database) as store:
-            row = store.connection.execute(
-                "SELECT llm_usage, stats FROM runs WHERE finished_at IS NOT NULL ORDER BY id DESC LIMIT 1"
-            ).fetchone()
+        row = await asyncio.to_thread(_read_last_run_readonly, database)
         if row is None:
             continue
-        stats = json.loads(row["stats"])
+        raw_llm_usage, raw_stats = row
+        stats = json.loads(raw_stats)
         http = stats.get("http", {})
         llm = sum(
-            usage.get("requests", 0) for usage in json.loads(row["llm_usage"]).values()
+            usage.get("requests", 0) for usage in json.loads(raw_llm_usage).values()
         )
         cells = [
             spec.name,
@@ -506,10 +594,21 @@ async def _run_search(args: argparse.Namespace, cfg: Settings) -> int:
 
     years = _resolve_years(args.year, args.years, default=None)
     items: list[dict[str, Any]] = []
+    ocr: Any | None = None
+    if args.fetch and cfg.llm_model:
+        from legisbr.core.ocr import OCR
+
+        ocr = OCR(
+            cfg.llm_model,
+            batch_size=cfg.llm_batch_size,
+            concurrency=cfg.llm_concurrency,
+            pdf_input=cfg.llm_pdf_input,
+        )
     async with AsyncClient(
-        ocr=(cfg.llm_model or None) if args.fetch else None,
+        ocr=ocr,
         proxy_file=cfg.proxy_file_path,
         proxy_endpoint=cfg.proxy_endpoint,
+        pdf_workers=cfg.pdf_workers,
     ) as client:
         results = await client.search(
             args.source,
@@ -556,28 +655,47 @@ async def _run_search(args: argparse.Namespace, cfg: Settings) -> int:
     return 0
 
 
+def _open_archive_index(cfg: Settings, data_dir: Path | None) -> Any:
+    from legisbr.core.archive import AsyncArchiveIndex, _source_name_for
+
+    if data_dir is not None:
+        return AsyncArchiveIndex(data_dir)
+    roots: list[Path] = [cfg.save_dir]
+    for extra_root in (
+        cfg.state_legislation_save_dir,
+        cfg.specific_legislation_save_dir,
+    ):
+        if extra_root is not None and extra_root not in roots:
+            roots.append(extra_root)
+    if len(roots) == 1:
+        return AsyncArchiveIndex(roots[0])
+    databases: dict[str, Path] = {}
+    for root in roots:
+        if not root.exists():
+            continue
+        if root.is_file():
+            databases[_source_name_for(root)] = root
+            continue
+        direct_db = root / "documents.db"
+        if direct_db.is_file():
+            databases[_source_name_for(direct_db)] = direct_db
+        for db_path in sorted(root.glob("*/documents.db")):
+            if db_path.is_file():
+                databases[_source_name_for(db_path)] = db_path
+    return AsyncArchiveIndex(databases=databases)
+
+
 async def _run_query(args: argparse.Namespace, cfg: Settings) -> int:
     import json
 
-    from legisbr.core.archive import AsyncArchiveIndex
-
-    data_dir = args.data_dir or cfg.save_dir
-    resolved_sources: list[str] | None = None
-    if args.sources:
-        resolved_sources = []
-        for raw in args.sources:
-            try:
-                resolved_sources.append(get_spec(raw).name)
-            except ValueError:
-                resolved_sources.append(raw)
-    index = AsyncArchiveIndex(data_dir)
-    hits = await index.query(
-        args.query,
-        sources=resolved_sources,
-        year=args.year,
-        doc_type=args.doc_type,
-        limit=args.limit,
-    )
+    async with _open_archive_index(cfg, args.data_dir) as index:
+        hits = await index.query(
+            args.query,
+            sources=args.sources,
+            year=args.year,
+            doc_type=args.doc_type,
+            limit=args.limit,
+        )
     if args.json:
         print(json.dumps([asdict(hit) for hit in hits], ensure_ascii=False, indent=2))
         return 0
@@ -616,26 +734,29 @@ async def _run_index(args: argparse.Namespace, cfg: Settings) -> int:
     return int(failed)
 
 
-async def async_main(
-    argv: list[str] | None = None, *, settings: Settings | None = None
+def _run_mcp_serve(args: argparse.Namespace, cfg: Settings) -> int:
+    from legisbr.mcp_server import run_mcp_server
+
+    data_dir = args.data_dir or cfg.save_dir
+    run_mcp_server(
+        data_dir,
+        allow_live_fetch=args.allow_live_fetch,
+        transport=args.transport,
+        host=args.host,
+        port=args.port,
+    )
+    return 0
+
+
+async def _async_main_args(
+    args: argparse.Namespace, *, settings: Settings | None = None
 ) -> int:
-    args = parse_args(argv)
     if args.command == "list":
         return _run_list(as_json=args.json)
 
     cfg = settings or load_settings()
     if args.command == "mcp" and args.mcp_command == "serve":
-        from legisbr.mcp_server import run_mcp_server
-
-        data_dir = args.data_dir or cfg.save_dir
-        run_mcp_server(
-            data_dir,
-            allow_live_fetch=args.allow_live_fetch,
-            transport=args.transport,
-            host=args.host,
-            port=args.port,
-        )
-        return 0
+        return _run_mcp_serve(args, cfg)
 
     file_handler: logging.Handler | None = None
     try:
@@ -665,7 +786,7 @@ async def async_main(
             await print_stats(specs, cfg)
             return 0
         if args.command == "run" and len(specs) > 1:
-            return await run_in_processes(specs, args)
+            return await run_in_processes(specs, args, settings=cfg)
         if args.command == "run":
             from legisbr.core.ocr import OCR
 
@@ -678,11 +799,51 @@ async def async_main(
                         batch_size=cfg.llm_batch_size,
                         concurrency=2 if low_memory else cfg.llm_concurrency,
                         pdf_input=cfg.llm_pdf_input,
-                        dpi=120 if low_memory else 150,
+                        dpi=120,
                     )
                     await stack.enter_async_context(ocr.agent)
                 ok = await run_scraper(specs[0], args, ocr, cfg)
             return 0 if ok else 1
+
+        if args.command == "export":
+            import asyncio
+
+            from legisbr.core.store import (
+                _EXPORT_SUFFIX_TO_FMT,
+                _export_archive_with_count,
+            )
+
+            if (
+                args.out is not None
+                and len(specs) > 1
+                and args.out.suffix.lower() in _EXPORT_SUFFIX_TO_FMT
+            ):
+                raise ValueError(
+                    "Cannot export multiple scrapers to a single file path; "
+                    "pass a directory to --out"
+                )
+            failed = False
+            for spec in specs:
+                try:
+                    database = _database_for(spec, cfg)
+                    if not database.is_file():
+                        raise FileNotFoundError(database)
+                    out = args.out or database.parent / "export"
+                    if args.out and len(specs) > 1:
+                        out = out / spec.name
+                    _, count = await asyncio.to_thread(
+                        _export_archive_with_count,
+                        database,
+                        out,
+                        fmt=args.format,
+                        single_file=True if args.single_file else None,
+                        default_source=spec.name,
+                    )
+                    print(f"{spec.name}: {count} documents export")
+                except Exception:
+                    logger.exception(f"{spec.name}: export failed")
+                    failed = True
+            return int(failed)
 
         from legisbr.core.store import Store
 
@@ -690,28 +851,16 @@ async def async_main(
         for spec in specs:
             try:
                 database = _database_for(spec, cfg)
-                if args.command == "export" and not database.exists():
-                    raise FileNotFoundError(database)
                 async with Store(database, source=spec.name) as store:
-                    if args.command == "import-json":
-                        count, rejected = await store.import_json(database.parent)
-                        if rejected:
-                            failed = True
-                            print(
-                                f"{spec.name}: {rejected} invalid rows rejected (see errors table)"
-                            )
-                    else:
-                        out = args.out or database.parent / "export"
-                        if args.out and len(specs) > 1:
-                            out /= spec.name
-                        count = await store.export(
-                            out,
-                            args.format,
-                            single_file=bool(getattr(args, "single_file", False)),
+                    count, rejected = await store.import_json(database.parent)
+                    if rejected:
+                        failed = True
+                        print(
+                            f"{spec.name}: {rejected} invalid rows rejected (see errors table)"
                         )
-                print(f"{spec.name}: {count} documents {args.command}")
+                print(f"{spec.name}: {count} documents import-json")
             except Exception:
-                logger.exception(f"{spec.name}: {args.command} failed")
+                logger.exception(f"{spec.name}: import-json failed")
                 failed = True
         return int(failed)
     except Exception:
@@ -723,28 +872,23 @@ async def async_main(
             file_handler.close()
 
 
+async def async_main(
+    argv: list[str] | None = None, *, settings: Settings | None = None
+) -> int:
+    return await _async_main_args(parse_args(argv), settings=settings)
+
+
 def main(argv: list[str] | None = None, *, settings: Settings | None = None) -> int:
     """Synchronous CLI entrypoint returning a process exit code."""
     args = parse_args(argv)
     if args.command == "list":
         return _run_list(as_json=args.json)
     if args.command == "mcp" and args.mcp_command == "serve":
-        from legisbr.mcp_server import run_mcp_server
-
-        cfg = settings or load_settings()
-        data_dir = args.data_dir or cfg.save_dir
-        run_mcp_server(
-            data_dir,
-            allow_live_fetch=args.allow_live_fetch,
-            transport=args.transport,
-            host=args.host,
-            port=args.port,
-        )
-        return 0
+        return _run_mcp_serve(args, settings or load_settings())
     import asyncio
 
     try:
-        return asyncio.run(async_main(argv, settings=settings))
+        return asyncio.run(_async_main_args(args, settings=settings))
     except KeyboardInterrupt:
         return 130
 

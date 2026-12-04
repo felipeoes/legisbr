@@ -12,6 +12,7 @@ import pytest
 
 from legisbr.core.http import HttpClient, Response
 from legisbr.core.store import Store
+from legisbr.registry import get_spec
 
 sys.path.insert(0, str(Path(__file__).parent))
 
@@ -62,7 +63,13 @@ def make_mock_json_response(payload, status=200):
 def integration_scraper_factory(tmp_path):
     @asynccontextmanager
     async def factory(cls, year=2024):
-        http = HttpClient(rps=1, max_retries=2)
+        spec = get_spec(cls.name)
+        http = HttpClient(
+            rps=1,
+            max_retries=2,
+            verify_ssl=not spec.insecure_tls,
+            legacy_tls_ciphers=spec.legacy_tls_ciphers,
+        )
         async with cls(
             store=Store(tmp_path / cls.name / "documents.db"),
             http=http,

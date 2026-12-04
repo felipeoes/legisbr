@@ -5,15 +5,25 @@ import io
 
 import pypdf
 import pytest
-from pydantic_ai.messages import ModelResponse, ToolCallPart
+from PIL import Image
+from pydantic_ai.messages import BinaryContent, ModelResponse, TextPart
 from pydantic_ai.models.function import FunctionModel
 
-from legisbr.core.ocr import OCR, OCRError, OCROutput
+from legisbr.core.ocr import OCR, OCRError
 
 
 def pdf_bytes():
     writer = pypdf.PdfWriter()
     for _ in range(3):
+        writer.add_blank_page(width=595, height=842)
+    buf = io.BytesIO()
+    writer.write(buf)
+    return buf.getvalue()
+
+
+def _pdf_with_pages(n: int) -> bytes:
+    writer = pypdf.PdfWriter()
+    for _ in range(n):
         writer.add_blank_page(width=595, height=842)
     buf = io.BytesIO()
     writer.write(buf)
@@ -32,9 +42,7 @@ async def test_any_failed_batch_rejects_entire_pdf(pdf_input, failed_batch):
         calls += 1
         if current == failed_batch:
             raise ValueError("batch failed")
-        return ModelResponse(
-            parts=[ToolCallPart(info.output_tools[0].name, {"text_markdown": "page"})]
-        )
+        return ModelResponse(parts=[TextPart("page")])
 
     with ocr.agent.override(model=FunctionModel(respond)):
         with pytest.raises(OCRError):
@@ -59,9 +67,7 @@ async def test_shared_concurrency_and_usage():
                 pass
         await asyncio.sleep(0.01)
         active -= 1
-        return ModelResponse(
-            parts=[ToolCallPart(info.output_tools[0].name, {"text_markdown": "page"})]
-        )
+        return ModelResponse(parts=[TextPart("page")])
 
     with ocr.agent.override(model=FunctionModel(respond)):
         texts = await asyncio.gather(*(ocr.pdf(pdf_bytes()) for _ in range(3)))
@@ -70,24 +76,23 @@ async def test_shared_concurrency_and_usage():
     assert sum(usage.requests for usage in ocr.usage.values()) == 9
 
 
-async def test_successful_blank_batch_is_not_a_failure():
+async def test_successful_blank_batch_and_markdown_fence_stripping():
     ocr = OCR("test", batch_size=1, concurrency=1)
+    assert ocr.agent.output_type is str
     calls = 0
 
     async def respond(messages, info):
         nonlocal calls
         calls += 1
-        return ModelResponse(
-            parts=[
-                ToolCallPart(
-                    info.output_tools[0].name,
-                    {"text_markdown": "" if calls == 2 else "page"},
-                )
-            ]
-        )
+        assert info.output_tools == []
+        if calls == 1:
+            return ModelResponse(parts=[TextPart("```markdown\npage 1\n```")])
+        if calls == 2:
+            return ModelResponse(parts=[TextPart("   \n\t  ")])
+        return ModelResponse(parts=[TextPart("page 3")])
 
     with ocr.agent.override(model=FunctionModel(respond)):
-        assert await ocr.pdf(pdf_bytes()) == "page\n\n\n\npage"
+        assert await ocr.pdf(pdf_bytes()) == "page 1\n\n\n\npage 3"
     assert calls == 3
 
 
@@ -113,16 +118,6 @@ async def test_live_usage_cost_can_be_saved_to_sqlite() -> None:
     assert saved["claude-haiku-5-5"]["cost"] == "0.000123"
 
 
-@pytest.mark.parametrize(
-    "payload", [{}, {"text_markdown": None}, {"text_markdown": 42}]
-)
-def test_ocr_output_requires_a_string(payload: dict) -> None:
-    from pydantic import ValidationError
-
-    with pytest.raises(ValidationError):
-        OCROutput.model_validate(payload)
-
-
 def test_ocr_missing_pydantic_ai_raises_install_hint(monkeypatch) -> None:
     import sys
 
@@ -134,72 +129,221 @@ def test_ocr_missing_pydantic_ai_raises_install_hint(monkeypatch) -> None:
     assert "ocr-" not in str(exc_info.value)
 
 
-async def test_pdf_batch_rendering_is_serialized_while_llm_calls_stay_concurrent(
+async def test_pdf_rendering_is_decoupled_from_llm_sem_and_bounded_by_render_sem(
     monkeypatch,
 ) -> None:
-    import threading
-    import time
+    import legisbr.core.ocr as ocr_mod
+    from legisbr.core import pdf as pdf_mod
 
-    ocr = OCR("test", batch_size=1, concurrency=3)
-    render_lock = threading.Lock()
-    render_active = render_peak = 0
-    llm_active = llm_peak = 0
-    reached_two = asyncio.Event()
-    real_render = ocr._render_batch
+    ocr = OCR("test", batch_size=1, concurrency=1)
+    # With concurrency=1, LLM sem has 1 slot; rendering happens OUTSIDE self.sem so
+    # batch 1 can render while batch 0 is holding the sole LLM slot!
+    llm_busy = asyncio.Event()
+    batch1_rendered_while_llm_busy = asyncio.Event()
+    render_calls = 0
 
-    def tracked_render(data: bytes, start: int, end: int):
-        nonlocal render_active, render_peak
-        with render_lock:
-            render_active += 1
-            render_peak = max(render_peak, render_active)
-        time.sleep(0.01)
-        result = real_render(data, start, end)
-        with render_lock:
-            render_active -= 1
-        return result
+    async def async_pdf_task(fn, *args, **kwargs):
+        if fn is ocr_mod.render_pdf_batch:
+            nonlocal render_calls
+            idx = render_calls
+            render_calls += 1
+            if idx == 1:
+                await asyncio.wait_for(llm_busy.wait(), timeout=2.0)
+                batch1_rendered_while_llm_busy.set()
+            return [b"\xff\xd8\xff" + f"batch-{idx}".encode()]
+        return fn(*args, **kwargs)
 
-    monkeypatch.setattr(ocr, "_render_batch", tracked_render)
+    monkeypatch.setattr(pdf_mod, "run_pdf_task", async_pdf_task)
 
     async def respond(messages, info):
-        nonlocal llm_active, llm_peak
-        llm_active += 1
-        llm_peak = max(llm_peak, llm_active)
-        try:
-            if llm_active >= 2:
-                reached_two.set()
-            else:
-                await asyncio.wait_for(reached_two.wait(), timeout=5.0)
-        finally:
-            llm_active -= 1
-        return ModelResponse(
-            parts=[ToolCallPart(info.output_tools[0].name, {"text_markdown": "page"})]
-        )
+        if not llm_busy.is_set():
+            llm_busy.set()
+            await asyncio.wait_for(batch1_rendered_while_llm_busy.wait(), timeout=2.0)
+        return ModelResponse(parts=[TextPart("page")])
 
     with ocr.agent.override(model=FunctionModel(respond)):
-        text = await ocr.pdf(pdf_bytes())
+        text = await asyncio.wait_for(ocr.pdf(_pdf_with_pages(2)), timeout=3.0)
 
-    assert text == "page\n\npage\n\npage"
-    assert render_peak == 1
-    assert llm_peak >= 2
+    assert batch1_rendered_while_llm_busy.is_set()
+    assert text == "page\n\npage"
+
+    # With concurrency=8, _render_sem bounds concurrent renders to min(4, 8) == 4.
+    ocr8 = OCR("test", batch_size=1, concurrency=8)
+    render_active = render_peak = 0
+    reached_four = asyncio.Event()
+
+    async def bounded_pdf_task(fn, *args, **kwargs):
+        nonlocal render_active, render_peak
+        if fn is ocr_mod.render_pdf_batch:
+            render_active += 1
+            render_peak = max(render_peak, render_active)
+            if render_active >= 4:
+                reached_four.set()
+            await asyncio.sleep(0.02)
+            render_active -= 1
+            return [b"\xff\xd8\xffimg"]
+        return fn(*args, **kwargs)
+
+    monkeypatch.setattr(pdf_mod, "run_pdf_task", bounded_pdf_task)
+
+    async def fast_respond(messages, info):
+        return ModelResponse(parts=[TextPart("ok")])
+
+    with ocr8.agent.override(model=FunctionModel(fast_respond)):
+        out = await asyncio.wait_for(ocr8.pdf(_pdf_with_pages(6)), timeout=3.0)
+    assert out == "\n\n".join(["ok"] * 6)
+    assert render_peak == 4
 
 
-def test_ocr_dpi_validation_and_batch_rendering() -> None:
-    import struct
+def test_ocr_defaults_dpi_validation_and_jpeg_batch_rendering() -> None:
+    default_ocr = OCR("test")
+    assert default_ocr.concurrency == 24
+    assert default_ocr.dpi == 120
 
     with pytest.raises(ValueError, match="positive"):
         OCR("test", dpi=0)
     ocr_low = OCR("test", dpi=100)
     parts = ocr_low._render_batch(pdf_bytes(), 0, 1)
     assert len(parts) == 1
-    assert parts[0].data.startswith(b"\x89PNG\r\n\x1a\n")
-    width, _ = struct.unpack(">II", parts[0].data[16:24])
-    assert 800 <= width <= 900
+    assert parts[0].media_type == "image/jpeg"
+    assert parts[0].data.startswith(b"\xff\xd8\xff")
+    with Image.open(io.BytesIO(parts[0].data)) as img:
+        assert img.format == "JPEG"
+        assert 800 <= img.width <= 900
+
+
+async def test_ocr_pdf_doc_sem_prevents_large_pdf_starving_other_docs(
+    monkeypatch,
+) -> None:
+    import legisbr.core.ocr as ocr_mod
+    from legisbr.core import pdf as pdf_mod
+
+    ocr = OCR("test", batch_size=1, concurrency=8)
+    # While 2 docs are active, doc_limit = max(4, min(12, (8 * 3) // 4)) = 6,
+    # leaving 2 global slots for the second doc.
+    large_pdf = _pdf_with_pages(12)
+    small_pdf = _pdf_with_pages(1)
+    large_tag = f"doc-{len(large_pdf)}-".encode()
+
+    large_active = large_peak_contended = 0
+    large_saturated = asyncio.Event()
+    small_done = asyncio.Event()
+
+    async def async_pdf_task(fn, *args, **kwargs):
+        if fn is ocr_mod.render_pdf_batch:
+            data = args[0]
+            if data == small_pdf:
+                await asyncio.wait_for(large_saturated.wait(), timeout=2.0)
+            idx = (kwargs.get("page_indices") or [0])[0]
+            return [f"doc-{len(data)}-p{idx}".encode()]
+        return fn(*args, **kwargs)
+
+    monkeypatch.setattr(pdf_mod, "run_pdf_task", async_pdf_task)
+
+    async def respond(messages, info):
+        nonlocal large_active, large_peak_contended
+        payload = b""
+        for msg in messages:
+            for part in getattr(msg, "parts", ()):
+                content = getattr(part, "content", None)
+                if isinstance(content, list):
+                    for item in content:
+                        if isinstance(item, BinaryContent):
+                            payload = item.data
+        if payload.startswith(large_tag):
+            large_active += 1
+            if not small_done.is_set():
+                large_peak_contended = max(large_peak_contended, large_active)
+            if large_active >= 6:
+                large_saturated.set()
+            try:
+                await asyncio.wait_for(small_done.wait(), timeout=2.0)
+            finally:
+                large_active -= 1
+            return ModelResponse(parts=[TextPart("big")])
+        small_done.set()
+        return ModelResponse(parts=[TextPart("small")])
+
+    with ocr.agent.override(model=FunctionModel(respond)):
+        large_out, small_out = await asyncio.wait_for(
+            asyncio.gather(ocr.pdf(large_pdf), ocr.pdf(small_pdf)), timeout=2.0
+        )
+
+    assert small_out == "small"
+    assert large_peak_contended == 6
+    assert large_out == "\n\n".join(["big"] * 12)
+    assert ocr._active_docs == 0
+
+
+async def test_ocr_pdf_explicit_pages_renders_non_contiguous_without_slicing(
+    monkeypatch,
+) -> None:
+    import legisbr.core.ocr as ocr_mod
+
+    pdf5 = _pdf_with_pages(5)
+
+    # 1. Image mode (pdf_input=False): never calls slice_pdf_pages or pdf_page_count!
+    def fail_slice(*args, **kwargs):
+        raise AssertionError("slice_pdf_pages must not be called in image mode")
+
+    def fail_count(*args, **kwargs):
+        raise AssertionError("pdf_page_count must not be called when pages= is given")
+
+    seen_batches: list[list[int]] = []
+    real_render = ocr_mod.render_pdf_batch
+
+    def spy_render(data, *args, **kwargs):
+        seen_batches.append(list(kwargs["page_indices"]))
+        return real_render(data, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ocr_mod, "slice_pdf_pages", fail_slice)
+        mp.setattr(ocr_mod, "pdf_page_count", fail_count)
+        mp.setattr(ocr_mod, "render_pdf_batch", spy_render)
+
+        ocr = OCR("test", batch_size=2, concurrency=2, pdf_input=False)
+
+        async def respond_img(messages, info):
+            n_imgs = sum(
+                1
+                for msg in messages
+                for part in getattr(msg, "parts", ())
+                for item in (
+                    part.content
+                    if isinstance(getattr(part, "content", None), list)
+                    else ()
+                )
+                if isinstance(item, BinaryContent) and item.media_type == "image/jpeg"
+            )
+            return ModelResponse(parts=[TextPart(f"imgs:{n_imgs}")])
+
+        with ocr.agent.override(model=FunctionModel(respond_img)):
+            out = await ocr.pdf(pdf5, pages=[0, 2, 4])
+        assert seen_batches == [[0, 2], [4]]
+        assert out == "imgs:2\n\nimgs:1"
+
+    # 2. PDF input mode (pdf_input=True): slices 1-based pages per batch.
+    sliced_calls: list[list[int]] = []
+    real_slice = ocr_mod.slice_pdf_pages
+
+    def spy_slice(data, pages_1based, *, strict=False):
+        sliced_calls.append(list(pages_1based))
+        return real_slice(data, pages_1based, strict=strict)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ocr_mod, "slice_pdf_pages", spy_slice)
+        ocr_pdf = OCR("test", batch_size=2, concurrency=2, pdf_input=True)
+
+        async def respond_pdf(messages, info):
+            return ModelResponse(parts=[TextPart("chunk")])
+
+        with ocr_pdf.agent.override(model=FunctionModel(respond_pdf)):
+            out_pdf = await ocr_pdf.pdf(pdf5, pages=[0, 2, 4])
+        assert sliced_calls == [[1, 3], [5]]
+        assert out_pdf == "chunk\n\nchunk"
 
 
 async def test_ocr_images_sniffs_mime_types_and_transcodes_bmp_and_tiff() -> None:
-    from PIL import Image
-    from pydantic_ai.messages import BinaryContent
-
     def encode(fmt: str) -> bytes:
         img = Image.new("RGB", (16, 16), (120, 80, 40))
         buf = io.BytesIO()
@@ -224,9 +368,7 @@ async def test_ocr_images_sniffs_mime_types_and_transcodes_bmp_and_tiff() -> Non
                     for item in content:
                         if isinstance(item, BinaryContent):
                             seen_parts.append(item)
-        return ModelResponse(
-            parts=[ToolCallPart(info.output_tools[0].name, {"text_markdown": "ok"})]
-        )
+        return ModelResponse(parts=[TextPart("ok")])
 
     ocr = OCR("test", batch_size=10, concurrency=1)
     with ocr.agent.override(model=FunctionModel(respond)):
@@ -244,18 +386,52 @@ async def test_ocr_images_sniffs_mime_types_and_transcodes_bmp_and_tiff() -> Non
             await ocr.images([b"not an image payload"])
 
 
-def _pdf_with_pages(n: int) -> bytes:
-    writer = pypdf.PdfWriter()
-    for _ in range(n):
-        writer.add_blank_page(width=595, height=842)
-    buf = io.BytesIO()
-    writer.write(buf)
-    return buf.getvalue()
+async def test_ocr_images_runs_batches_in_parallel_preserving_order() -> None:
+    def make_png(color: int) -> bytes:
+        img = Image.new("RGB", (8, 8), (color, color, color))
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        return buf.getvalue()
+
+    raw_pngs = [make_png(i * 40) for i in range(4)]
+    by_bytes = {raw: i for i, raw in enumerate(raw_pngs)}
+    active = peak = 0
+    reached_two = asyncio.Event()
+
+    async def respond(messages, info):
+        nonlocal active, peak
+        idx = -1
+        for msg in messages:
+            for part in getattr(msg, "parts", ()):
+                content = getattr(part, "content", None)
+                if isinstance(content, list):
+                    for item in content:
+                        if isinstance(item, BinaryContent) and item.data in by_bytes:
+                            idx = by_bytes[item.data]
+        active += 1
+        peak = max(peak, active)
+        if active >= 2:
+            reached_two.set()
+        else:
+            await asyncio.wait_for(reached_two.wait(), timeout=2.0)
+        # Reverse sleep order so batch 3 finishes before batch 0!
+        await asyncio.sleep(0.01 * (4 - idx))
+        active -= 1
+        return ModelResponse(parts=[TextPart(f"img{idx}")])
+
+    ocr = OCR("test", batch_size=1, concurrency=4)
+    with ocr.agent.override(model=FunctionModel(respond)):
+        out = await asyncio.wait_for(ocr.images(raw_pngs), timeout=3.0)
+
+    assert peak >= 2
+    assert out == "img0\n\nimg1\n\nimg2\n\nimg3"
 
 
 async def test_ocr_default_model_settings_anthropic_caching_and_overrides(
     monkeypatch,
 ) -> None:
+    from pydantic_ai.models import ModelRequestParameters
+
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-anthropic-key")
     monkeypatch.setenv("OPENAI_API_KEY", "test-openai-key")
 
@@ -280,10 +456,19 @@ async def test_ocr_default_model_settings_anthropic_caching_and_overrides(
         "anthropic_cache_instructions": True,
     }
 
-    # 3. Mixed fallback (Anthropic + OpenAI) must NOT enable Anthropic-only cache setting.
+    # 3. Mixed fallback (Anthropic + OpenAI) enables caching ONLY on the Anthropic model!
     mixed = OCR("anthropic:claude-haiku-4-5,openai:gpt-4.1-mini")
     assert mixed.model_settings == {"thinking": False}
     assert "anthropic_cache_instructions" not in mixed.model_settings
+    anth_prepared, anth_params = mixed.agent.model.models[0].prepare_request(
+        mixed.agent.model_settings, ModelRequestParameters()
+    )
+    assert anth_params.thinking is False
+    assert anth_prepared == {"anthropic_cache_instructions": True}
+    oai_prepared, _ = mixed.agent.model.models[1].prepare_request(
+        mixed.agent.model_settings, ModelRequestParameters()
+    )
+    assert not oai_prepared or "anthropic_cache_instructions" not in oai_prepared
 
     # 4. Caller model_settings overrides take precedence over defaults.
     custom = OCR(
@@ -301,8 +486,6 @@ async def test_ocr_default_model_settings_anthropic_caching_and_overrides(
     }
 
     # 5. Model settings are forwarded through Agent -> model.prepare_request() & agent.run().
-    from pydantic_ai.models import ModelRequestParameters
-
     prepared_settings, prepared_params = anthropic_single.agent.model.prepare_request(
         anthropic_single.agent.model_settings, ModelRequestParameters()
     )
@@ -313,9 +496,7 @@ async def test_ocr_default_model_settings_anthropic_caching_and_overrides(
 
     async def respond(messages, info):
         seen_settings.append(dict(info.model_settings) if info.model_settings else None)
-        return ModelResponse(
-            parts=[ToolCallPart(info.output_tools[0].name, {"text_markdown": "ok"})]
-        )
+        return ModelResponse(parts=[TextPart("ok")])
 
     with custom.agent.override(model=FunctionModel(respond)):
         assert await custom.pdf(_pdf_with_pages(1)) == "ok"
@@ -327,12 +508,14 @@ async def test_ocr_default_model_settings_anthropic_caching_and_overrides(
 async def test_ocr_pdf_sliding_window_does_not_block_on_slow_straggler(
     monkeypatch,
 ) -> None:
+    import legisbr.core.ocr as ocr_mod
+
     ocr = OCR("test", batch_size=1, concurrency=2)
     monkeypatch.setattr(
-        ocr,
-        "_render_batch",
-        lambda data, start, end: [
-            ocr._binary_content(data=f"batch-{start}".encode(), media_type="image/png")
+        ocr_mod,
+        "render_pdf_batch",
+        lambda data, start=0, end=None, **kw: [
+            f"batch-{(kw.get('page_indices') or [start])[0]}".encode()
         ],
     )
     release_batch_0 = asyncio.Event()
@@ -362,13 +545,7 @@ async def test_ocr_pdf_sliding_window_does_not_block_on_slow_straggler(
                 if set(completed) == {1, 2, 3}:
                     later_batches_done.set()
                     release_batch_0.set()
-            return ModelResponse(
-                parts=[
-                    ToolCallPart(
-                        info.output_tools[0].name, {"text_markdown": f"p{batch_idx}"}
-                    )
-                ]
-            )
+            return ModelResponse(parts=[TextPart(f"p{batch_idx}")])
         finally:
             active -= 1
 
@@ -383,12 +560,14 @@ async def test_ocr_pdf_sliding_window_does_not_block_on_slow_straggler(
 async def test_ocr_pdf_sliding_window_all_or_nothing_cancels_in_flight_batches(
     monkeypatch,
 ) -> None:
+    import legisbr.core.ocr as ocr_mod
+
     ocr = OCR("test", batch_size=1, concurrency=2)
     monkeypatch.setattr(
-        ocr,
-        "_render_batch",
-        lambda data, start, end: [
-            ocr._binary_content(data=f"batch-{start}".encode(), media_type="image/png")
+        ocr_mod,
+        "render_pdf_batch",
+        lambda data, start=0, end=None, **kw: [
+            f"batch-{(kw.get('page_indices') or [start])[0]}".encode()
         ],
     )
     batch_0_started = asyncio.Event()
@@ -415,13 +594,7 @@ async def test_ocr_pdf_sliding_window_all_or_nothing_cancels_in_flight_batches(
         if batch_idx == 1:
             await asyncio.wait_for(batch_0_started.wait(), timeout=2.0)
             raise ValueError("batch 1 exploded")
-        return ModelResponse(
-            parts=[
-                ToolCallPart(
-                    info.output_tools[0].name, {"text_markdown": f"p{batch_idx}"}
-                )
-            ]
-        )
+        return ModelResponse(parts=[TextPart(f"p{batch_idx}")])
 
     before_tasks = set(asyncio.all_tasks())
     with ocr.agent.override(model=FunctionModel(respond)):
@@ -432,3 +605,346 @@ async def test_ocr_pdf_sliding_window_all_or_nothing_cancels_in_flight_batches(
     assert "batch 1 exploded" in str(exc_info.value.__cause__)
     assert batch_0_cancelled.is_set()
     assert not (set(asyncio.all_tasks()) - before_tasks)
+
+
+async def test_ocr_retry_predicate_retries_transient_up_to_5_and_skips_4xx(
+    monkeypatch,
+) -> None:
+    import pydantic_ai.exceptions as pe
+    import legisbr.core.ocr as ocr_mod
+    from legisbr.core.ocr import _is_retryable_ocr_error
+
+    # Retryable single exceptions
+    assert _is_retryable_ocr_error(TimeoutError("timed out")) is True
+    assert _is_retryable_ocr_error(pe.ModelHTTPError(408, "m")) is True
+    assert _is_retryable_ocr_error(pe.ModelHTTPError(429, "m")) is True
+    assert _is_retryable_ocr_error(pe.ModelHTTPError(500, "m")) is True
+    assert _is_retryable_ocr_error(pe.ModelHTTPError(503, "m")) is True
+    assert _is_retryable_ocr_error(pe.ModelConnectionError("m", "conn")) is True
+    assert _is_retryable_ocr_error(pe.ModelTimeoutError("m", "to")) is True
+    assert _is_retryable_ocr_error(pe.ModelRequestTimeout("m", 5.0)) is True
+    assert _is_retryable_ocr_error(pe.ModelRateLimitError("m", "rl")) is True
+    assert _is_retryable_ocr_error(pe.ModelServerError("m", "srv")) is True
+    assert _is_retryable_ocr_error(pe.ModelUnavailableError("m", "unavail")) is True
+
+    # Non-retryable 4xx & rejection errors
+    for code in (400, 401, 403, 404):
+        assert _is_retryable_ocr_error(pe.ModelHTTPError(code, "m")) is False
+    assert _is_retryable_ocr_error(pe.ModelRequestRejectedError("m", "bad")) is False
+    assert _is_retryable_ocr_error(pe.ModelAuthenticationError("m", "auth")) is False
+    assert _is_retryable_ocr_error(pe.ModelNotFoundError("m", "404")) is False
+    assert _is_retryable_ocr_error(ValueError("bad input")) is False
+
+    # FallbackExceptionGroup recursion
+    transient_group = pe.FallbackExceptionGroup(
+        "all failed", [pe.ModelHTTPError(503, "a"), pe.ModelHTTPError(429, "b")]
+    )
+    assert _is_retryable_ocr_error(transient_group) is True
+    mixed_group = pe.FallbackExceptionGroup(
+        "mixed", [pe.ModelHTTPError(404, "a"), pe.ModelHTTPError(503, "b")]
+    )
+    assert _is_retryable_ocr_error(mixed_group) is True
+    permanent_group = pe.FallbackExceptionGroup(
+        "permanent", [pe.ModelHTTPError(400, "a"), pe.ModelHTTPError(401, "b")]
+    )
+    assert _is_retryable_ocr_error(permanent_group) is False
+
+    # Verify _run() does NOT retry 400 (only 1 attempt) and DOES retry 429 up to 5 attempts.
+    monkeypatch.setattr(
+        ocr_mod, "wait_exponential_jitter", lambda **kw: lambda state: 0
+    )
+    ocr = OCR("test", batch_size=1, concurrency=1)
+
+    attempts_400 = 0
+
+    async def fail_400(messages, info):
+        nonlocal attempts_400
+        attempts_400 += 1
+        raise pe.ModelHTTPError(400, "test")
+
+    with ocr.agent.override(model=FunctionModel(fail_400)):
+        with pytest.raises(OCRError):
+            await ocr.pdf(_pdf_with_pages(1))
+    assert attempts_400 == 1
+
+    attempts_429 = 0
+
+    async def flaky_429(messages, info):
+        nonlocal attempts_429
+        attempts_429 += 1
+        if attempts_429 < 5:
+            raise pe.ModelHTTPError(429, "test")
+        return ModelResponse(parts=[TextPart("recovered")])
+
+    with ocr.agent.override(model=FunctionModel(flaky_429)):
+        assert await ocr.pdf(_pdf_with_pages(1)) == "recovered"
+    assert attempts_429 == 5
+
+    attempts_perm_503 = 0
+
+    async def always_503(messages, info):
+        nonlocal attempts_perm_503
+        attempts_perm_503 += 1
+        raise pe.ModelHTTPError(503, "test")
+
+    with ocr.agent.override(model=FunctionModel(always_503)):
+        with pytest.raises(OCRError):
+            await ocr.pdf(_pdf_with_pages(1))
+    assert attempts_perm_503 == 5
+
+
+async def test_ocr_images_handles_cmyk_and_multipage_tiffs() -> None:
+    # 1. CMYK single-page TIFF
+    cmyk_buf = io.BytesIO()
+    Image.new("CMYK", (16, 16), (10, 20, 30, 40)).save(cmyk_buf, format="TIFF")
+    cmyk_tiff = cmyk_buf.getvalue()
+
+    # 2. Multi-page (3-frame) TIFF with distinct colors + a CMYK frame
+    frames = [
+        Image.new("RGB", (16, 16), (255, 0, 0)),
+        Image.new("RGB", (16, 16), (0, 255, 0)),
+        Image.new("CMYK", (16, 16), (0, 0, 255, 10)),
+    ]
+    multi_buf = io.BytesIO()
+    frames[0].save(multi_buf, format="TIFF", save_all=True, append_images=frames[1:])
+    multi_tiff = multi_buf.getvalue()
+
+    batches_seen: list[list[BinaryContent]] = []
+
+    async def respond(messages, info):
+        batch: list[BinaryContent] = []
+        for msg in messages:
+            for part in getattr(msg, "parts", ()):
+                content = getattr(part, "content", None)
+                if isinstance(content, list):
+                    for item in content:
+                        if isinstance(item, BinaryContent):
+                            batch.append(item)
+        batches_seen.append(batch)
+        return ModelResponse(parts=[TextPart(f"b{len(batches_seen)}")])
+
+    ocr = OCR("test", batch_size=2, concurrency=1)
+    with ocr.agent.override(model=FunctionModel(respond)):
+        out = await ocr.images([cmyk_tiff, multi_tiff])
+
+    assert out == "b1\n\nb2"
+    # Total 4 frames (1 CMYK + 3 multi-page TIFF frames), batched into 2 + 2.
+    assert [len(b) for b in batches_seen] == [2, 2]
+    all_parts = [p for b in batches_seen for p in b]
+    assert all(p.media_type == "image/png" for p in all_parts)
+    assert all(p.data.startswith(b"\x89PNG\r\n\x1a\n") for p in all_parts)
+
+
+async def test_ocr_pdf_page_count_uses_render_sem_and_pdf_input_bypasses_slice(
+    monkeypatch,
+) -> None:
+    import legisbr.core.ocr as ocr_mod
+
+    ocr = OCR("test", batch_size=5, concurrency=2, pdf_input=True)
+    sem_acquired_during_count: list[bool] = []
+    initial_sem_value = ocr._render_sem._value
+    real_count = ocr_mod.pdf_page_count
+
+    def spy_count(data: bytes) -> int:
+        sem_acquired_during_count.append(ocr._render_sem._value < initial_sem_value)
+        return real_count(data)
+
+    def fail_slice(*args, **kwargs):
+        raise AssertionError(
+            "slice_pdf_pages should be bypassed when start==0 and end==count"
+        )
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ocr_mod, "pdf_page_count", spy_count)
+        mp.setattr(ocr_mod, "slice_pdf_pages", fail_slice)
+
+        async def respond(messages, info):
+            return ModelResponse(parts=[TextPart("full")])
+
+        with ocr.agent.override(model=FunctionModel(respond)):
+            assert await ocr.pdf(_pdf_with_pages(3)) == "full"
+    # First call was pdf_page_count in pdf(), which must hold _render_sem!
+    assert sem_acquired_during_count == [True]
+
+    # Out-of-range batch with pdf_input=True raises ValueError via strict=True.
+    ocr2 = OCR("test", batch_size=1, concurrency=1, pdf_input=True)
+    with pytest.raises(ValueError, match="out of range"):
+        ocr2._render_batch(_pdf_with_pages(2), 0, 5)
+
+
+async def test_ocr_pdf_rendering_is_picklable_under_real_process_executor(
+    monkeypatch,
+) -> None:
+    from legisbr.core import pdf as pdf_mod
+
+    runner = pdf_mod.PdfRunner(executor="process", max_workers=1)
+    try:
+
+        async def real_task(fn, *args, **kwargs):
+            return await runner.run(fn, *args, **kwargs)
+
+        monkeypatch.setattr(pdf_mod, "run_pdf_task", real_task)
+        ocr = OCR("test", batch_size=2, concurrency=2, pdf_input=False)
+
+        async def respond(messages, info):
+            return ModelResponse(parts=[TextPart("spawned")])
+
+        with ocr.agent.override(model=FunctionModel(respond)):
+            out = await ocr.pdf(_pdf_with_pages(2))
+        assert out == "spawned"
+    finally:
+        runner.shutdown(wait=True)
+
+
+async def test_ocr_blank_page_sentinel_normalizes_to_empty_string() -> None:
+    ocr = OCR("test", batch_size=1, concurrency=1)
+
+    async def respond(messages, info):
+        return ModelResponse(parts=[TextPart("[EM BRANCO]")])
+
+    with ocr.agent.override(model=FunctionModel(respond)):
+        out = await ocr.pdf(_pdf_with_pages(1))
+    assert out == ""
+
+
+async def test_ocr_work_conserving_doc_gate_caps_contention_and_bursts_alone(
+    monkeypatch,
+) -> None:
+    import legisbr.core.ocr as ocr_mod
+    from legisbr.core import pdf as pdf_mod
+
+    async def fast_pdf_task(fn, *args, **kwargs):
+        if fn is ocr_mod.render_pdf_batch:
+            data = args[0]
+            idx = (kwargs.get("page_indices") or [0])[0]
+            return [f"doc-{len(data)}-p{idx}".encode()]
+        return fn(*args, **kwargs)
+
+    monkeypatch.setattr(pdf_mod, "run_pdf_task", fast_pdf_task)
+
+    def extract_payload(messages) -> bytes:
+        for msg in messages:
+            for part in getattr(msg, "parts", ()):
+                content = getattr(part, "content", None)
+                if isinstance(content, list):
+                    for item in content:
+                        if isinstance(item, BinaryContent):
+                            return item.data
+        return b""
+
+    # (a) When 2 large docs run concurrently at concurrency=20, each is capped at <= 12.
+    ocr = OCR("test", batch_size=1, concurrency=20)
+    doc_a = _pdf_with_pages(16)
+    doc_b = _pdf_with_pages(17)
+    tag_a = f"doc-{len(doc_a)}-".encode()
+    active_a = active_b = peak_a = peak_b = 0
+    both_running = asyncio.Event()
+
+    async def respond_contended(messages, info):
+        nonlocal active_a, active_b, peak_a, peak_b
+        is_a = extract_payload(messages).startswith(tag_a)
+        if is_a:
+            active_a += 1
+            peak_a = max(peak_a, active_a)
+        else:
+            active_b += 1
+            peak_b = max(peak_b, active_b)
+        if active_a >= 8 and active_b >= 8:
+            both_running.set()
+        try:
+            await asyncio.wait_for(both_running.wait(), timeout=2.0)
+            await asyncio.sleep(0.01)
+        finally:
+            if is_a:
+                active_a -= 1
+            else:
+                active_b -= 1
+        return ModelResponse(parts=[TextPart("ok")])
+
+    with ocr.agent.override(model=FunctionModel(respond_contended)):
+        await asyncio.wait_for(
+            asyncio.gather(ocr.pdf(doc_a), ocr.pdf(doc_b)), timeout=3.0
+        )
+    assert peak_a <= 12
+    assert peak_b <= 12
+    assert ocr._active_docs == 0
+
+    # (b) When a lone giant doc runs alone, it bursts all the way to full concurrency (20).
+    giant = _pdf_with_pages(24)
+    lone_active = lone_peak = 0
+    reached_full = asyncio.Event()
+
+    async def respond_lone(messages, info):
+        nonlocal lone_active, lone_peak
+        lone_active += 1
+        lone_peak = max(lone_peak, lone_active)
+        if lone_active >= 20:
+            reached_full.set()
+        try:
+            await asyncio.wait_for(reached_full.wait(), timeout=2.0)
+        finally:
+            lone_active -= 1
+        return ModelResponse(parts=[TextPart("ok")])
+
+    with ocr.agent.override(model=FunctionModel(respond_lone)):
+        out = await asyncio.wait_for(ocr.pdf(giant), timeout=3.0)
+    assert lone_peak == 20
+    assert len(out.split("\n\n")) == 24
+    assert ocr._active_docs == 0
+
+    # (c) Dynamic wake: doc starts contended (capped at 12), bursts to 20 once peer finishes!
+    giant2 = _pdf_with_pages(24)
+    short = _pdf_with_pages(1)
+    short_tag = f"doc-{len(short)}-".encode()
+    g_active = g_peak_contended = g_peak_total = 0
+    contended_hit = asyncio.Event()
+    short_finished = asyncio.Event()
+    burst_hit = asyncio.Event()
+
+    async def respond_transition(messages, info):
+        nonlocal g_active, g_peak_contended, g_peak_total
+        payload = extract_payload(messages)
+        if payload.startswith(short_tag):
+            await asyncio.wait_for(contended_hit.wait(), timeout=2.0)
+            return ModelResponse(parts=[TextPart("short")])
+        g_active += 1
+        g_peak_total = max(g_peak_total, g_active)
+        if not short_finished.is_set():
+            g_peak_contended = max(g_peak_contended, g_active)
+            if g_active >= 12:
+                contended_hit.set()
+        if g_active >= 20:
+            burst_hit.set()
+        try:
+            await asyncio.wait_for(burst_hit.wait(), timeout=2.0)
+        finally:
+            g_active -= 1
+        return ModelResponse(parts=[TextPart("g")])
+
+    async def run_short() -> str:
+        res = await ocr.pdf(short)
+        short_finished.set()
+        return res
+
+    with ocr.agent.override(model=FunctionModel(respond_transition)):
+        g_out, s_out = await asyncio.wait_for(
+            asyncio.gather(ocr.pdf(giant2), run_short()), timeout=3.0
+        )
+    assert s_out == "short"
+    assert g_peak_contended == 12
+    assert g_peak_total == 20
+    assert len(g_out.split("\n\n")) == 24
+    assert ocr._active_docs == 0
+
+    # (d) OCR.images() also tracks _active_docs and restores to 0 on error.
+    img_buf = io.BytesIO()
+    Image.new("RGB", (4, 4), (1, 2, 3)).save(img_buf, format="PNG")
+    raw_png = img_buf.getvalue()
+
+    async def fail_respond(messages, info):
+        raise ValueError("boom")
+
+    with ocr.agent.override(model=FunctionModel(fail_respond)):
+        with pytest.raises(OCRError):
+            await ocr.images([raw_png])
+    assert ocr._active_docs == 0

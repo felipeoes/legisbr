@@ -2,9 +2,17 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Annotated, Any, TypeAlias
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 
 NonEmptyStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 DocRef: TypeAlias = dict[str, Any]
@@ -26,6 +34,19 @@ class Document(BaseModel):
     summary: str = ""
     raw: bytes | None = Field(default=None, exclude=True)
     raw_ext: str | None = Field(default=None, exclude=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def strip_internal_keys(cls, data: Any) -> Any:
+        if isinstance(data, Mapping) and any(
+            isinstance(k, str) and k.startswith("_") for k in data
+        ):
+            return {
+                k: v
+                for k, v in data.items()
+                if not (isinstance(k, str) and k.startswith("_"))
+            }
+        return data
 
     @field_validator("title")
     @classmethod

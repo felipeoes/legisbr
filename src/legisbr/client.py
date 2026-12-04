@@ -10,7 +10,6 @@ from collections.abc import (
     AsyncIterator,
     Awaitable,
     Callable,
-    Iterator,
     Mapping,
     Sequence,
 )
@@ -20,11 +19,11 @@ from pathlib import Path
 from typing import Any, Self, TypeVar
 
 from legisbr._sync import DocumentStream, _BridgeStream, _LoopThread
-from legisbr.core.document import DocRef, Document
+from legisbr.core.document import DocRef, Document, clean_title
 from legisbr.core.http import HttpClient
 from legisbr.core.images import ImageCache
 from legisbr.core.ocr import OCR
-from legisbr.core.pdf import PdfExecutor
+from legisbr.core.pdf import PdfExecutor, PdfRunner, active_pdf_runner
 from legisbr.core.proxy import ProxyService
 from legisbr.core.query import (
     NormNotFoundError,
@@ -38,7 +37,8 @@ from legisbr.core.query import (
 )
 from legisbr.core.scraper import BaseScraper, RunResult
 from legisbr.core.sink import DocumentSink, ErrorRecord, NullSink
-from legisbr.registry import ScraperSpec, SourceInfo, SourceInput, get_spec
+from legisbr.core.store import Store
+from legisbr.registry import ScraperSpec, Source, SourceInfo, SourceInput, get_spec
 from legisbr.registry import sources as registry_sources
 
 logger = logging.getLogger(__name__)
@@ -46,12 +46,17 @@ logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
 
 
-def _normalize_years(years: int | range | None, default: range) -> range:
-    if years is None:
-        return default
-    if isinstance(years, int):
-        return range(years, years + 1)
-    return years
+def _validate_limit(limit: int | None) -> None:
+    if limit is not None and (isinstance(limit, bool) or limit < 0):
+        raise ValueError("limit must be non-negative or None")
+
+
+def _normalize_types(types: Sequence[str] | None) -> set[str] | None:
+    if types is None:
+        return None
+    if isinstance(types, str):
+        raise TypeError("types must be a sequence of strings, not a single str")
+    return {normalize_search_text(t) for t in types}
 
 
 class AsyncClient:
@@ -72,6 +77,8 @@ class AsyncClient:
         pdf_workers: int | None = None,
         image_cache_mb: int = 16,
         on_error: Callable[[ErrorRecord], Awaitable[None] | None] | None = None,
+        url_validator: Callable[[str], None] | None = None,
+        block_private_ips: bool = False,
     ) -> None:
         if workers is not None and workers < 1:
             raise ValueError("workers must be positive")
@@ -93,6 +100,8 @@ class AsyncClient:
             "pdf_workers": pdf_workers,
             "image_cache_mb": image_cache_mb,
             "on_error": on_error,
+            "url_validator": url_validator,
+            "block_private_ips": block_private_ips,
         }
 
         self.low_memory = low_memory
@@ -102,6 +111,8 @@ class AsyncClient:
         self.force_rps = force_rps
         self.verify_ssl = verify_ssl
         self.on_error = on_error
+        self.url_validator = url_validator
+        self.block_private_ips = block_private_ips
 
         if low_memory:
             self.workers: int | None = min(workers, 4) if workers is not None else 4
@@ -121,25 +132,50 @@ class AsyncClient:
         if isinstance(ocr, str):
             self._ocr_model: str = ocr.strip()
             self._ocr: OCR | None = None
+            self._owns_ocr = bool(self._ocr_model)
         else:
             self._ocr_model = ""
             self._ocr = ocr
+            self._owns_ocr = False
 
         self._entered = False
         self._closed = False
+        self._enter_lock = asyncio.Lock()
         self._stack = AsyncExitStack()
         self._ocr_lock = asyncio.Lock()
+        self._pdf_runner: PdfRunner | None = None
         self._http_clients: dict[str, HttpClient] = {}
         self._scrapers: dict[str, BaseScraper] = {}
         self._setup_done: set[str] = set()
         self._setup_locks: dict[str, asyncio.Lock] = {}
 
+    def _check_open(self) -> None:
+        if self._closed:
+            raise RuntimeError("Client is closed")
+
+    def _ensure_pdf_runner(self) -> PdfRunner:
+        if self._pdf_runner is None:
+            self._pdf_runner = PdfRunner(
+                executor=self.pdf_executor,
+                max_workers=self.pdf_workers,
+            )
+        return self._pdf_runner
+
+    def _fallback_init_kwargs(self) -> dict[str, Any]:
+        kwargs = dict(self._init_kwargs)
+        if not self._owns_ocr and kwargs.get("ocr") is not None:
+            kwargs["ocr"] = None
+        return kwargs
+
     async def __aenter__(self) -> Self:
-        self._closed = False
-        self._entered = True
-        if self._ocr is not None:
-            await self._stack.enter_async_context(self._ocr.agent)
-        return self
+        async with self._enter_lock:
+            self._check_open()
+            if self._entered:
+                return self
+            if self._ocr is not None:
+                await self._stack.enter_async_context(self._ocr.agent)
+            self._entered = True
+            return self
 
     async def __aexit__(self, *exc: Any) -> None:
         await self.close()
@@ -151,18 +187,30 @@ class AsyncClient:
         self._scrapers.clear()
         self._setup_done.clear()
         self._setup_locks.clear()
+        pdf_runner = self._pdf_runner
+        self._pdf_runner = None
         errors: list[Exception] = []
-        if clients:
-            results = await asyncio.gather(
-                *(client.close() for client in clients), return_exceptions=True
-            )
-            errors.extend(r for r in results if isinstance(r, Exception))
         try:
-            await self._stack.aclose()
-        except Exception as exc:
-            errors.append(exc)
-        self._entered = False
-        self._closed = True
+            if clients:
+                results = await asyncio.gather(
+                    *(client.close() for client in clients), return_exceptions=True
+                )
+                errors.extend(r for r in results if isinstance(r, Exception))
+        finally:
+            try:
+                await self._stack.aclose()
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                if pdf_runner is not None:
+                    try:
+                        pdf_runner.shutdown(wait=False)
+                    except Exception as exc:
+                        errors.append(exc)
+                if self._owns_ocr:
+                    self._ocr = None
+                self._entered = False
+                self._closed = True
         if len(errors) == 1:
             raise errors[0]
         if errors:
@@ -174,7 +222,11 @@ class AsyncClient:
 
     def _effective_workers(self, spec: ScraperSpec) -> int:
         count = self.workers if self.workers is not None else spec.workers
-        return min(count, 4) if self.low_memory else count
+        if self.low_memory:
+            count = min(count, 4)
+        if spec.needs_proxy and self._proxy_config() is None:
+            count = min(count, 16)
+        return count
 
     def _effective_rps(self, spec: ScraperSpec) -> float:
         if self.rps is None:
@@ -207,11 +259,14 @@ class AsyncClient:
             max_retries=spec.max_retries,
             proxy_service=ProxyService(proxy_cfg) if proxy_cfg else None,
             verify_ssl=verify_ssl,
+            legacy_tls_ciphers=spec.legacy_tls_ciphers,
             disable_cookies=spec.disable_cookies,
             pause_on_403=spec.pause_on_403,
             max_connections=max(100, workers),
             max_connections_per_host=max(16, workers),
             image_cache=ImageCache(max_bytes=self.image_cache_mb * 1024 * 1024),
+            url_validator=self.url_validator,
+            block_private_ips=self.block_private_ips,
         )
         self._http_clients[spec.code] = http
         return http
@@ -263,28 +318,41 @@ class AsyncClient:
         need_ocr: bool = False,
     ) -> BaseScraper:
         scraper = self._scrapers.get(spec.code)
-        if scraper is None:
-            ocr = await self._ensure_ocr(spec) if need_ocr else None
-            scraper = self._build_scraper(spec, years=spec.years, ocr=ocr)
-            self._scrapers[spec.code] = scraper
-        elif need_ocr and scraper.ocr is None:
-            scraper.ocr = await self._ensure_ocr(spec)
-        if ensure_setup and spec.code not in self._setup_done:
-            lock = self._setup_locks.setdefault(spec.code, asyncio.Lock())
-            async with lock:
-                if spec.code not in self._setup_done:
-                    await scraper.setup()
-                    self._setup_done.add(spec.code)
-        return scraper
+        needs_ocr_attach = (
+            need_ocr
+            and spec.needs_ocr
+            and (scraper is None or scraper.ocr is None)
+            and (self._ocr is not None or bool(self._ocr_model))
+        )
+        needs_setup_now = ensure_setup and spec.code not in self._setup_done
+        if scraper is not None and not needs_ocr_attach and not needs_setup_now:
+            return scraper
+        lock = self._setup_locks.setdefault(spec.code, asyncio.Lock())
+        async with lock:
+            scraper = self._scrapers.get(spec.code)
+            if scraper is None:
+                ocr = await self._ensure_ocr(spec) if need_ocr else None
+                scraper = self._build_scraper(spec, years=spec.years, ocr=ocr)
+                self._scrapers[spec.code] = scraper
+            elif need_ocr and scraper.ocr is None:
+                scraper.ocr = await self._ensure_ocr(spec)
+            if ensure_setup and spec.code not in self._setup_done:
+                await scraper.setup()
+                self._setup_done.add(spec.code)
+            return scraper
 
     def _bind_ref(self, source: SourceInput, raw: Mapping[str, Any]) -> NormRef:
         client_ref = weakref.ref(self)
-        fallback_kwargs = dict(self._init_kwargs)
+        fallback_kwargs = self._fallback_init_kwargs()
 
         async def _async_fetch(ref: NormRef) -> Document:
             live = client_ref()
             if live is not None and not live._closed:
-                return await live.fetch(ref)
+                try:
+                    return await live.fetch(ref)
+                except RuntimeError as exc:
+                    if str(exc) != "Client is closed":
+                        raise
             async with AsyncClient(**fallback_kwargs) as temp:
                 return await temp.fetch(ref)
 
@@ -303,14 +371,18 @@ class AsyncClient:
         self, source: SourceInput, query: Query, items: Sequence[NormRef]
     ) -> SearchResults:
         client_ref = weakref.ref(self)
-        fallback_kwargs = dict(self._init_kwargs)
+        fallback_kwargs = self._fallback_init_kwargs()
 
         async def _async_fetch_many(
             refs: Sequence[NormRef], concurrency: int | None
         ) -> list[Document]:
             live = client_ref()
             if live is not None and not live._closed:
-                return await live.fetch_many(refs, concurrency=concurrency)
+                try:
+                    return await live.fetch_many(refs, concurrency=concurrency)
+                except RuntimeError as exc:
+                    if str(exc) != "Client is closed":
+                        raise
             async with AsyncClient(**fallback_kwargs) as temp:
                 return await temp.fetch_many(refs, concurrency=concurrency)
 
@@ -344,20 +416,22 @@ class AsyncClient:
         if inspect.isawaitable(outcome):
             await outcome
 
-    async def list_refs(
+    async def _iter_list_refs(
         self,
         source: SourceInput,
         *,
         year: int | None = None,
         years: int | range | None = None,
         types: Sequence[str] | None = None,
-    ) -> AsyncIterator[NormRef]:
-        """Stream typed document references from *source* without downloading full texts."""
+    ) -> AsyncIterator[tuple[Source, dict[str, Any]]]:
+        self._check_open()
         effective_years = normalize_year_filter(year, years)
         spec = get_spec(source)
+        target_years = Query(years=effective_years).year_range(spec.years)
+        wanted_types = _normalize_types(types)
+        if wanted_types is not None and not wanted_types:
+            return
         scraper = await self._get_scraper(spec, ensure_setup=True)
-        target_years = _normalize_years(effective_years, spec.years)
-        wanted_types = {normalize_search_text(t) for t in types} if types else None
         uses_list_type = (
             type(scraper).list_documents is BaseScraper.list_documents
             and isinstance(scraper.types, dict)
@@ -381,7 +455,9 @@ class AsyncClient:
                                 ref.setdefault("year", cur_year)
                             if scraper.yearless and ref.get("year") not in target_years:
                                 continue
-                            yield self._bind_ref(spec.code, ref)
+                            if isinstance(ref.get("title"), str):
+                                ref["title"] = clean_title(ref["title"])
+                            yield spec.code, ref
                     except Exception as exc:
                         await self._dispatch_search_error(
                             {"year": cur_year, "type": type_name}, exc
@@ -400,11 +476,27 @@ class AsyncClient:
                             not in wanted_types
                         ):
                             continue
-                        yield self._bind_ref(spec.code, ref)
+                        if isinstance(ref.get("title"), str):
+                            ref["title"] = clean_title(ref["title"])
+                        yield spec.code, ref
                 except Exception as exc:
                     await self._dispatch_search_error({"year": cur_year}, exc)
 
-    async def search_refs(
+    async def list_refs(
+        self,
+        source: SourceInput,
+        *,
+        year: int | None = None,
+        years: int | range | None = None,
+        types: Sequence[str] | None = None,
+    ) -> AsyncIterator[NormRef]:
+        """Stream typed document references from *source* without downloading full texts."""
+        async for code, ref in self._iter_list_refs(
+            source, year=year, years=years, types=types
+        ):
+            yield self._bind_ref(code, ref)
+
+    async def _iter_search_refs(
         self,
         source: SourceInput,
         *,
@@ -416,8 +508,8 @@ class AsyncClient:
         situation: str | None = None,
         limit: int | None = 20,
         strict_native: bool = False,
-    ) -> AsyncIterator[NormRef]:
-        """Stream typed ``NormRef`` objects matching a query (for large/unbounded searches)."""
+    ) -> AsyncIterator[tuple[Source, DocRef]]:
+        self._check_open()
         effective_years = normalize_year_filter(year, years)
         spec = get_spec(source)
         query = Query(
@@ -433,6 +525,8 @@ class AsyncClient:
                 f"{spec.name} does not natively support {query!r} "
                 f"(capabilities={spec.capabilities!r})"
             )
+        if query.limit == 0:
+            return
         # Native search_refs() overrides (Camara, SAPL, SP, MG, PR) query portals
         # directly without setup() (e.g. skipping SAPL's assuntonorma preload).
         # Scrapers using BaseScraper.search_refs() delegate to list_documents() /
@@ -444,7 +538,73 @@ class AsyncClient:
             strict_native=strict_native,
             on_error=self._dispatch_search_error if self.on_error is not None else None,
         ):
-            yield self._bind_ref(spec.code, ref)
+            yield spec.code, ref
+
+    async def search_refs(
+        self,
+        source: SourceInput,
+        *,
+        year: int | None = None,
+        years: int | range | None = None,
+        number: str | int | None = None,
+        type: str | None = None,
+        text: str | None = None,
+        situation: str | None = None,
+        limit: int | None = 20,
+        strict_native: bool = False,
+    ) -> AsyncIterator[NormRef]:
+        """Stream typed ``NormRef`` objects matching a query (for large/unbounded searches)."""
+        async for code, ref in self._iter_search_refs(
+            source,
+            year=year,
+            years=years,
+            number=number,
+            type=type,
+            text=text,
+            situation=situation,
+            limit=limit,
+            strict_native=strict_native,
+        ):
+            yield self._bind_ref(code, ref)
+
+    async def _search_raw(
+        self,
+        source: SourceInput,
+        *,
+        year: int | None = None,
+        years: int | range | None = None,
+        number: str | int | None = None,
+        type: str | None = None,
+        text: str | None = None,
+        situation: str | None = None,
+        limit: int | None = 20,
+        strict_native: bool = False,
+    ) -> tuple[Source, Query, list[DocRef]]:
+        self._check_open()
+        effective_years = normalize_year_filter(year, years)
+        spec = get_spec(source)
+        query = Query(
+            years=effective_years,
+            number=number,
+            type=type,
+            text=text,
+            situation=situation,
+            limit=limit,
+        )
+        raw_items = [
+            ref
+            async for _, ref in self._iter_search_refs(
+                source,
+                years=effective_years,
+                number=query.number,
+                type=query.type,
+                text=query.text,
+                situation=query.situation,
+                limit=query.limit,
+                strict_native=strict_native,
+            )
+        ]
+        return spec.code, query, raw_items
 
     async def search(
         self,
@@ -460,30 +620,19 @@ class AsyncClient:
         strict_native: bool = False,
     ) -> SearchResults:
         """Search *source* and return typed ``SearchResults[NormRef]`` bound to this client."""
-        effective_years = normalize_year_filter(year, years)
-        spec = get_spec(source)
-        query = Query(
-            years=effective_years,
+        code, query, raw_items = await self._search_raw(
+            source,
+            year=year,
+            years=years,
             number=number,
             type=type,
             text=text,
             situation=situation,
             limit=limit,
+            strict_native=strict_native,
         )
-        items = [
-            ref
-            async for ref in self.search_refs(
-                source,
-                years=effective_years,
-                number=query.number,
-                type=type,
-                text=text,
-                situation=situation,
-                limit=limit,
-                strict_native=strict_native,
-            )
-        ]
-        return self._bind_results(spec.code, query, items)
+        items = [self._bind_ref(code, ref) for ref in raw_items]
+        return self._bind_results(code, query, items)
 
     async def get(
         self,
@@ -498,23 +647,24 @@ class AsyncClient:
         strict_native: bool = False,
     ) -> Document:
         """Search *source*, pick the best matching norm, fetch and return its ``Document``."""
+        self._check_open()
         effective_years = normalize_year_filter(year, years)
-        probe_query = Query(
+        base_query = Query(
             years=effective_years,
             number=number,
             type=type,
             text=text,
             situation=situation,
-            limit=10 if number is not None else 1,
         )
-        search_limit = 10 if probe_query.number is not None else 1
+        search_limit = 10 if base_query.number is not None else 1
+        probe_query = replace(base_query, limit=search_limit)
         results = await self.search(
             source,
             years=effective_years,
             number=probe_query.number,
-            type=type,
-            text=text,
-            situation=situation,
+            type=probe_query.type,
+            text=probe_query.text,
+            situation=probe_query.situation,
             limit=search_limit,
             strict_native=strict_native,
         )
@@ -531,6 +681,7 @@ class AsyncClient:
 
     async def fetch_ref(self, source: SourceInput, ref: DocRef | NormRef) -> Document:
         """Fetch and convert a single document reference, reusing cached scraper setup."""
+        self._check_open()
         spec = get_spec(source)
         scraper = await self._get_scraper(
             spec,
@@ -540,7 +691,11 @@ class AsyncClient:
         payload = ref.raw_payload() if isinstance(ref, NormRef) else dict(ref)
         if "document_url" not in payload and "url" in payload:
             payload["document_url"] = payload["url"]
-        doc = await scraper.fetch(payload)
+        token = active_pdf_runner.set(self._ensure_pdf_runner())
+        try:
+            doc = await scraper.fetch(payload)
+        finally:
+            active_pdf_runner.reset(token)
         if doc is None:
             raise ValueError("Fetch produced no document")
         if self.low_memory:
@@ -554,7 +709,10 @@ class AsyncClient:
         concurrency: int | None = None,
     ) -> list[Document]:
         """Concurrently fetch multiple ``NormRef`` objects preserving input order."""
-        if concurrency is not None and concurrency < 1:
+        self._check_open()
+        if concurrency is not None and (
+            isinstance(concurrency, bool) or concurrency < 1
+        ):
             raise ValueError("concurrency must be positive")
         if not refs:
             return []
@@ -577,12 +735,11 @@ class AsyncClient:
 
         async def _fetch_one(idx: int, ref: NormRef) -> None:
             s_sem = _source_sem(ref.source)
-            if global_sem is not None:
-                async with global_sem:
-                    async with s_sem:
+            async with s_sem:
+                if global_sem is not None:
+                    async with global_sem:
                         docs[idx] = await self.fetch(ref)
-            else:
-                async with s_sem:
+                else:
                     docs[idx] = await self.fetch(ref)
 
         try:
@@ -595,6 +752,38 @@ class AsyncClient:
             raise
 
         return [doc for doc in docs if doc is not None]
+
+    async def _prepare_run_scraper(
+        self,
+        source: SourceInput,
+        *,
+        year: int | None,
+        years: int | range | None,
+        types: Sequence[str] | None,
+        limit: int | None,
+        store: DocumentSink | None,
+        overwrite: bool,
+    ) -> tuple[BaseScraper, bool, bool]:
+        self._check_open()
+        _validate_limit(limit)
+        if isinstance(types, str):
+            raise TypeError("types must be a sequence of strings, not a single str")
+        effective_years = normalize_year_filter(year, years)
+        spec = get_spec(source)
+        target_years = Query(years=effective_years).year_range(spec.years)
+        ocr = await self._ensure_ocr(spec)
+        scraper = self._build_scraper(
+            spec,
+            years=target_years,
+            store=store,
+            overwrite=overwrite,
+            ocr=ocr,
+        )
+        # Manage lifecycle only for unopened built-in Store instances; pre-opened Stores
+        # and caller-supplied custom DocumentSinks remain owned by the caller.
+        owns_store = isinstance(store, Store) and store._connection is None
+        drop_raw = self.low_memory and store is None
+        return scraper, owns_store, drop_raw
 
     @asynccontextmanager
     async def scrape(
@@ -609,32 +798,30 @@ class AsyncClient:
         overwrite: bool = False,
     ) -> AsyncIterator[AsyncIterator[Document]]:
         """Stream validated ``Document`` objects with zero disk writes unless *store* is passed."""
-        effective_years = normalize_year_filter(year, years)
-        spec = get_spec(source)
-        target_years = _normalize_years(effective_years, spec.years)
-        ocr = await self._ensure_ocr(spec)
-        scraper = self._build_scraper(
-            spec,
-            years=target_years,
+        scraper, owns_store, drop_raw = await self._prepare_run_scraper(
+            source,
+            year=year,
+            years=years,
+            types=types,
+            limit=limit,
             store=store,
             overwrite=overwrite,
-            ocr=ocr,
         )
-        # If the caller passed an unopened sink (e.g. Store(path)), manage its lifecycle;
-        # if already open (Store._connection is not None), leave ownership to the caller.
-        owns_store = store is not None and getattr(store, "_connection", None) is None
-        drop_raw = self.low_memory and store is None
-        async with AsyncExitStack() as stack:
-            if owns_store:
-                assert store is not None
-                await stack.enter_async_context(store)
-            async with scraper.stream(
-                types=types,
-                limit=limit,
-                drop_raw=drop_raw,
-                run_setup=True,
-            ) as docs:
-                yield docs
+        token = active_pdf_runner.set(self._ensure_pdf_runner())
+        try:
+            async with AsyncExitStack() as stack:
+                if owns_store:
+                    assert store is not None
+                    await stack.enter_async_context(store)
+                async with scraper.stream(
+                    types=types,
+                    limit=limit,
+                    drop_raw=drop_raw,
+                    run_setup=True,
+                ) as docs:
+                    yield docs
+        finally:
+            active_pdf_runner.reset(token)
 
     async def run(
         self,
@@ -648,39 +835,59 @@ class AsyncClient:
         overwrite: bool = False,
     ) -> RunResult:
         """Run a scrape to completion (persisting into *store* if provided) and return ``RunResult``."""
-        effective_years = normalize_year_filter(year, years)
-        spec = get_spec(source)
-        target_years = _normalize_years(effective_years, spec.years)
-        ocr = await self._ensure_ocr(spec)
-        scraper = self._build_scraper(
-            spec,
-            years=target_years,
+        scraper, owns_store, drop_raw = await self._prepare_run_scraper(
+            source,
+            year=year,
+            years=years,
+            types=types,
+            limit=limit,
             store=store,
             overwrite=overwrite,
-            ocr=ocr,
         )
-        owns_store = store is not None and getattr(store, "_connection", None) is None
-        drop_raw = self.low_memory and store is None
-        async with AsyncExitStack() as stack:
-            if owns_store:
-                assert store is not None
-                await stack.enter_async_context(store)
-            if types is None and limit is None:
-                return await scraper.run()
-            async with scraper.stream(
-                types=types,
-                limit=limit,
-                drop_raw=drop_raw,
-                run_setup=True,
-            ) as docs:
-                async for _ in docs:
-                    pass
-            return scraper._result
+        token = active_pdf_runner.set(self._ensure_pdf_runner())
+        try:
+            async with AsyncExitStack() as stack:
+                if owns_store:
+                    assert store is not None
+                    await stack.enter_async_context(store)
+                if types is None and limit is None:
+                    return await scraper.run()
+                async with scraper.stream(
+                    types=types,
+                    limit=limit,
+                    drop_raw=drop_raw,
+                    run_setup=True,
+                ) as docs:
+                    try:
+                        async for _ in docs:
+                            pass
+                    except Exception as exc:
+                        await scraper.error({}, exc)
+                return scraper._result
+        finally:
+            active_pdf_runner.reset(token)
 
 
 def _close_sync_client_resources(
     async_client: AsyncClient, loop_thread: _LoopThread
 ) -> None:
+    if loop_thread.is_on_loop_thread():
+        loop = loop_thread._loop
+        if loop is not None and not loop.is_closed():
+
+            async def _shutdown_on_loop() -> None:
+                try:
+                    await async_client.close()
+                finally:
+                    loop_thread.close()
+
+            try:
+                loop.create_task(_shutdown_on_loop())
+                return
+            except RuntimeError:
+                pass
+        loop_thread.close()
+        return
     try:
         if loop_thread.is_running:
             try:
@@ -709,6 +916,8 @@ class Client:
         pdf_workers: int | None = None,
         image_cache_mb: int = 16,
         on_error: Callable[[ErrorRecord], Awaitable[None] | None] | None = None,
+        url_validator: Callable[[str], None] | None = None,
+        block_private_ips: bool = False,
     ) -> None:
         self._async_client = AsyncClient(
             ocr=ocr,
@@ -723,9 +932,12 @@ class Client:
             pdf_workers=pdf_workers,
             image_cache_mb=image_cache_mb,
             on_error=on_error,
+            url_validator=url_validator,
+            block_private_ips=block_private_ips,
         )
         self._init_kwargs = dict(self._async_client._init_kwargs)
         self._loop_thread = _LoopThread()
+        self._active_streams: weakref.WeakSet[_BridgeStream[Any]] = weakref.WeakSet()
         self._closed = False
         self._finalizer = weakref.finalize(
             self,
@@ -778,6 +990,14 @@ class Client:
     def on_error(self) -> Callable[[ErrorRecord], Awaitable[None] | None] | None:
         return self._async_client.on_error
 
+    @property
+    def url_validator(self) -> Callable[[str], None] | None:
+        return self._async_client.url_validator
+
+    @property
+    def block_private_ips(self) -> bool:
+        return self._async_client.block_private_ips
+
     def __enter__(self) -> Self:
         if self._closed:
             raise RuntimeError("Client is closed")
@@ -791,6 +1011,10 @@ class Client:
         if self._closed:
             return
         self._closed = True
+        streams = list(self._active_streams)
+        self._active_streams.clear()
+        for stream in streams:
+            stream._close_with_error(RuntimeError("Client is closed"))
         self._finalizer()
 
     async def _ensure_async_entered(self) -> None:
@@ -807,14 +1031,18 @@ class Client:
 
         return self._loop_thread.submit(_wrapped())
 
-    def _rebind_ref(self, ref: NormRef) -> NormRef:
+    def _bind_ref(self, source: SourceInput, raw: Mapping[str, Any]) -> NormRef:
         client_ref = weakref.ref(self)
-        fallback_kwargs = dict(self._init_kwargs)
+        fallback_kwargs = self._async_client._fallback_init_kwargs()
 
         def _sync_fetch(target: NormRef) -> Document:
             live = client_ref()
             if live is not None and not live._closed:
-                return live.fetch(target)
+                try:
+                    return live.fetch(target)
+                except RuntimeError as exc:
+                    if str(exc) != "Client is closed":
+                        raise
             with Client(**fallback_kwargs) as temp:
                 return temp.fetch(target)
 
@@ -823,19 +1051,29 @@ class Client:
             async with AsyncClient(**fallback_kwargs) as temp:
                 return await temp.fetch(target)
 
-        return replace(ref, _sync_fetch=_sync_fetch, _async_fetch=_async_fetch)
+        return NormRef.from_raw(
+            source,
+            raw,
+            sync_fetch=_sync_fetch,
+            async_fetch=_async_fetch,
+        )
 
-    def _rebind_results(self, results: SearchResults) -> SearchResults:
+    def _bind_results(
+        self, source: SourceInput, query: Query, items: Sequence[NormRef]
+    ) -> SearchResults:
         client_ref = weakref.ref(self)
-        fallback_kwargs = dict(self._init_kwargs)
-        rebound_items = tuple(self._rebind_ref(ref) for ref in results.items)
+        fallback_kwargs = self._async_client._fallback_init_kwargs()
 
         def _sync_fetch_many(
             refs: Sequence[NormRef], concurrency: int | None
         ) -> list[Document]:
             live = client_ref()
             if live is not None and not live._closed:
-                return live.fetch_many(refs, concurrency=concurrency)
+                try:
+                    return live.fetch_many(refs, concurrency=concurrency)
+                except RuntimeError as exc:
+                    if str(exc) != "Client is closed":
+                        raise
             with Client(**fallback_kwargs) as temp:
                 return temp.fetch_many(refs, concurrency=concurrency)
 
@@ -846,9 +1084,9 @@ class Client:
                 return await temp.fetch_many(refs, concurrency=concurrency)
 
         return SearchResults(
-            source=results.source,
-            query=results.query,
-            items=rebound_items,
+            source=source,
+            query=query,
+            items=tuple(items),
             _sync_fetch_many=_sync_fetch_many,
             _async_fetch_many=_async_fetch_many,
         )
@@ -897,8 +1135,8 @@ class Client:
         strict_native: bool = False,
     ) -> SearchResults:
         """Search *source* and return typed ``SearchResults[NormRef]`` bound to this client."""
-        results = self._run_coro(
-            lambda: self._async_client.search(
+        code, query, raw_items = self._run_coro(
+            lambda: self._async_client._search_raw(
                 source,
                 year=year,
                 years=years,
@@ -910,7 +1148,8 @@ class Client:
                 strict_native=strict_native,
             )
         )
-        return self._rebind_results(results)
+        items = tuple(self._bind_ref(code, ref) for ref in raw_items)
+        return self._bind_results(code, query, items)
 
     def fetch(self, ref: NormRef) -> Document:
         """Fetch and convert a typed ``NormRef`` using ``ref.source``."""
@@ -938,26 +1177,84 @@ class Client:
         year: int | None = None,
         years: int | range | None = None,
         types: Sequence[str] | None = None,
-    ) -> Iterator[NormRef]:
+    ) -> _BridgeStream[NormRef]:
         """Stream typed ``NormRef`` objects from *source* without downloading full texts."""
         if self._closed:
             raise RuntimeError("Client is closed")
         effective_years = normalize_year_filter(year, years)
         spec = get_spec(source)
+        _normalize_types(types)
         maxsize = max(16, self._async_client._effective_workers(spec) * 2)
 
-        async def _rebound_gen() -> AsyncIterator[NormRef]:
-            async for ref in self._async_client.list_refs(
+        async def _bound_gen() -> AsyncIterator[NormRef]:
+            async for code, ref in self._async_client._iter_list_refs(
                 source, years=effective_years, types=types
             ):
-                yield self._rebind_ref(ref)
+                yield self._bind_ref(code, ref)
 
-        return _BridgeStream(
+        stream = _BridgeStream(
             self._loop_thread,
-            lambda: aclosing(_rebound_gen()),
+            lambda: aclosing(_bound_gen()),
             maxsize=maxsize,
             before_enter=self._ensure_async_entered,
         )
+        self._active_streams.add(stream)
+        return stream
+
+    def search_refs(
+        self,
+        source: SourceInput,
+        *,
+        year: int | None = None,
+        years: int | range | None = None,
+        number: str | int | None = None,
+        type: str | None = None,
+        text: str | None = None,
+        situation: str | None = None,
+        limit: int | None = 20,
+        strict_native: bool = False,
+    ) -> _BridgeStream[NormRef]:
+        """Stream typed ``NormRef`` objects matching a query (for large/unbounded searches)."""
+        if self._closed:
+            raise RuntimeError("Client is closed")
+        effective_years = normalize_year_filter(year, years)
+        spec = get_spec(source)
+        query = Query(
+            years=effective_years,
+            number=number,
+            type=type,
+            text=text,
+            situation=situation,
+            limit=limit,
+        )
+        if strict_native and not spec.capabilities.supports_query(query):
+            raise UnsupportedQueryError(
+                f"{spec.name} does not natively support {query!r} "
+                f"(capabilities={spec.capabilities!r})"
+            )
+        maxsize = max(16, self._async_client._effective_workers(spec) * 2)
+
+        async def _bound_gen() -> AsyncIterator[NormRef]:
+            async for code, ref in self._async_client._iter_search_refs(
+                source,
+                years=effective_years,
+                number=query.number,
+                type=query.type,
+                text=query.text,
+                situation=query.situation,
+                limit=query.limit,
+                strict_native=strict_native,
+            ):
+                yield self._bind_ref(code, ref)
+
+        stream = _BridgeStream(
+            self._loop_thread,
+            lambda: aclosing(_bound_gen()),
+            maxsize=maxsize,
+            before_enter=self._ensure_async_entered,
+        )
+        self._active_streams.add(stream)
+        return stream
 
     def _open_scrape_stream(
         self,
@@ -973,11 +1270,14 @@ class Client:
     ) -> DocumentStream:
         if self._closed:
             raise RuntimeError("Client is closed")
+        _validate_limit(limit)
+        if isinstance(types, str):
+            raise TypeError("types must be a sequence of strings, not a single str")
         effective_years = normalize_year_filter(year, years)
         spec = get_spec(source)
         maxsize = max(16, self._async_client._effective_workers(spec) * 2)
         on_close = self.close if owns_client else None
-        return DocumentStream(
+        stream = DocumentStream(
             self._loop_thread,
             lambda: self._async_client.scrape(
                 source,
@@ -991,6 +1291,8 @@ class Client:
             before_enter=self._ensure_async_entered,
             on_close=on_close,
         )
+        self._active_streams.add(stream)
+        return stream
 
     def scrape(
         self,
@@ -1107,6 +1409,9 @@ def scrape(
 ) -> DocumentStream:
     """Synchronously stream validated ``Document`` objects from *source*."""
     # Validate eagerly so invalid args fail before allocating a Client or thread.
+    _validate_limit(limit)
+    if isinstance(types, str):
+        raise TypeError("types must be a sequence of strings, not a single str")
     effective_years = normalize_year_filter(year, years)
     get_spec(source)
     client = Client(**client_kwargs)

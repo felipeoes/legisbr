@@ -11,10 +11,11 @@ import math
 import time
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager
+from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 from legisbr.core.convert import (
     bytes_to_markdown,
@@ -38,6 +39,10 @@ from legisbr.core.query import (
 from legisbr.core.sink import DocumentSink, ErrorRecord, NullSink
 
 logger = logging.getLogger(__name__)
+
+_search_error_handler: ContextVar[
+    Callable[[DocRef, Exception], Awaitable[None]] | None
+] = ContextVar("_search_error_handler", default=None)
 
 DEFAULT_VALID_SITUATION = "Não consta revogação expressa"
 DEFAULT_INVALID_SITUATION = "Revogada"
@@ -184,6 +189,7 @@ class BaseScraper:
     types: ClassVar[dict | list] = {}
     situations: ClassVar[dict | list] = {}
     yearless: ClassVar[bool] = False
+    parallel_types: ClassVar[bool] = False
     capabilities: ClassVar[SearchCapabilities] = SearchCapabilities()
 
     def __init__(
@@ -233,12 +239,81 @@ class BaseScraper:
     async def setup(self) -> None:
         pass
 
+    async def _list_types_parallel(
+        self,
+        year: int | None,
+        type_items: Sequence[tuple[str, Any]],
+    ) -> AsyncIterator[DocRef]:
+        """Run ``list_type`` concurrently across types into a bounded queue (PEP 789-safe)."""
+        queue: asyncio.Queue[DocRef | _StreamDone | _StreamError] = asyncio.Queue(
+            maxsize=max(64, self.workers * 4)
+        )
+        closing = False
+
+        def _drain() -> None:
+            while True:
+                try:
+                    queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    return
+
+        async def _run_type(name: str, value: Any) -> None:
+            sent_error = False
+            try:
+                try:
+                    async with aclosing(self.list_type(year, name, value)) as refs:
+                        async for ref in refs:
+                            await queue.put(ref)
+                except Exception as exc:
+                    await self.error({"year": year, "type": name}, exc)
+            except asyncio.CancelledError:
+                raise
+            except BaseException as exc:
+                if not closing:
+                    sent_error = True
+                    await queue.put(_StreamError(exc))
+            finally:
+                if not closing and not sent_error:
+                    await queue.put(_STREAM_DONE)
+
+        tasks = [
+            asyncio.create_task(_run_type(name, value)) for name, value in type_items
+        ]
+        try:
+            remaining = len(tasks)
+            while remaining > 0:
+                item = await queue.get()
+                if isinstance(item, _StreamDone):
+                    remaining -= 1
+                    continue
+                if isinstance(item, _StreamError):
+                    raise item.exc
+                yield item
+        finally:
+            closing = True
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            _drain()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            _drain()
+
     async def list_documents(self, year: int | None) -> AsyncIterator[DocRef]:
         """List each type separately so one failing type doesn't stop the others."""
-        for name, value in self.types.items():
-            try:
-                async for ref in self.list_type(year, name, value):
+        if not self.types:
+            return
+        type_items = list(self.types.items())
+        if self.parallel_types and len(type_items) > 1:
+            async with aclosing(self._list_types_parallel(year, type_items)) as refs:
+                async for ref in refs:
                     yield ref
+            return
+        for name, value in type_items:
+            try:
+                async with aclosing(self.list_type(year, name, value)) as refs:
+                    async for ref in refs:
+                        yield ref
             except Exception as exc:
                 await self.error({"year": year, "type": name}, exc)
 
@@ -291,7 +366,7 @@ class BaseScraper:
         )
         selected_types: list[tuple[str, Any]] | None = None
         if uses_list_type:
-            if query.type is not None:
+            if query.type is not None and self.capabilities.native_type:
                 matched = match_type_entry(self.types, query.type)
                 if matched is None:
                     return
@@ -299,51 +374,90 @@ class BaseScraper:
             else:
                 selected_types = list(self.types.items())
 
+        async def _on_search_error(err_ref: DocRef, exc: Exception) -> None:
+            await self._report_search_error(err_ref, exc, on_error)
+
         yielded = 0
-        for year in years:
-            if selected_types is not None:
-                for type_name, type_value in selected_types:
+        token: Token[Callable[[DocRef, Exception], Awaitable[None]] | None] | None = (
+            None
+        )
+        try:
+            for year in years:
+                if selected_types is not None:
+                    for type_name, type_value in selected_types:
+                        try:
+                            token = _search_error_handler.set(_on_search_error)
+                            async with aclosing(
+                                self.list_type(year, type_name, type_value)
+                            ) as refs:
+                                async for raw_ref in refs:
+                                    _search_error_handler.reset(token)
+                                    token = None
+                                    ref = dict(raw_ref)
+                                    if year is not None:
+                                        ref.setdefault("year", year)
+                                    if isinstance(ref.get("title"), str):
+                                        ref["title"] = clean_title(ref["title"])
+                                    if matches_query(ref, query):
+                                        yield ref
+                                        yielded += 1
+                                        if (
+                                            query.limit is not None
+                                            and yielded >= query.limit
+                                        ):
+                                            return
+                                    token = _search_error_handler.set(_on_search_error)
+                        except Exception as exc:
+                            if token is not None:
+                                _search_error_handler.reset(token)
+                                token = None
+                            await self._report_search_error(
+                                {"year": year, "type": type_name}, exc, on_error
+                            )
+                        finally:
+                            if token is not None:
+                                _search_error_handler.reset(token)
+                                token = None
+                else:
                     try:
-                        async for raw_ref in self.list_type(
-                            year, type_name, type_value
-                        ):
-                            ref = dict(raw_ref)
-                            if year is not None:
-                                ref.setdefault("year", year)
-                            if isinstance(ref.get("title"), str):
-                                ref["title"] = clean_title(ref["title"])
-                            if not matches_query(ref, query):
-                                continue
-                            yield ref
-                            yielded += 1
-                            if query.limit is not None and yielded >= query.limit:
-                                return
+                        token = _search_error_handler.set(_on_search_error)
+                        async with aclosing(self.list_documents(year)) as refs:
+                            async for raw_ref in refs:
+                                _search_error_handler.reset(token)
+                                token = None
+                                ref = dict(raw_ref)
+                                if year is not None:
+                                    ref.setdefault("year", year)
+                                if isinstance(ref.get("title"), str):
+                                    ref["title"] = clean_title(ref["title"])
+                                if matches_query(ref, query):
+                                    yield ref
+                                    yielded += 1
+                                    if (
+                                        query.limit is not None
+                                        and yielded >= query.limit
+                                    ):
+                                        return
+                                token = _search_error_handler.set(_on_search_error)
                     except Exception as exc:
-                        await self._report_search_error(
-                            {"year": year, "type": type_name}, exc, on_error
-                        )
-            else:
-                try:
-                    async for raw_ref in self.list_documents(year):
-                        ref = dict(raw_ref)
-                        if year is not None:
-                            ref.setdefault("year", year)
-                        if isinstance(ref.get("title"), str):
-                            ref["title"] = clean_title(ref["title"])
-                        if not matches_query(ref, query):
-                            continue
-                        yield ref
-                        yielded += 1
-                        if query.limit is not None and yielded >= query.limit:
-                            return
-                except Exception as exc:
-                    await self._report_search_error({"year": year}, exc, on_error)
+                        if token is not None:
+                            _search_error_handler.reset(token)
+                            token = None
+                        await self._report_search_error({"year": year}, exc, on_error)
+                    finally:
+                        if token is not None:
+                            _search_error_handler.reset(token)
+                            token = None
+        finally:
+            if token is not None:
+                _search_error_handler.reset(token)
 
     async def error(self, ref: DocRef, exc: Exception) -> None:
         self._result.errors += 1
-        message = str(exc)
+        message = str(exc) or type(exc).__name__
         if exc.__cause__ is not None:
-            message += f" (caused by {type(exc.__cause__).__name__}: {exc.__cause__})"
+            cause_msg = str(exc.__cause__) or type(exc.__cause__).__name__
+            message += f" (caused by {type(exc.__cause__).__name__}: {cause_msg})"
         record = ErrorRecord(
             message=message,
             run_id=self._run_id,
@@ -354,7 +468,8 @@ class BaseScraper:
             url=str(ref.get("document_url", "") or ""),
         )
         await self.store.record_error(record)
-        logger.error(f"{self.name}: {ref.get('title', 'listing')}: {message}")
+        if not (isinstance(self.store, NullSink) and self.store.on_error is None):
+            logger.error(f"{self.name}: {ref.get('title', 'listing')}: {message}")
 
     async def _load_existing_keys(self) -> set[bytes]:
         if self.overwrite:
@@ -372,7 +487,9 @@ class BaseScraper:
             "http": dict(self.http.stats),
         }
 
-    async def run(self) -> RunResult:
+    async def run(self, *, types: Sequence[str] | None = None) -> RunResult:
+        if isinstance(types, str):
+            raise TypeError("types must be a sequence of strings, not a single str")
         self._result = RunResult()
         started = time.perf_counter()
         self._run_id = await self.store.start_run(self.name)
@@ -381,7 +498,7 @@ class BaseScraper:
         try:
             await self.setup()
             # Overwrite re-scrapes everything; each save replaces the old row.
-            await self._scrape(await self._load_existing_keys())
+            await self._scrape(await self._load_existing_keys(), types=types)
         except Exception as exc:
             await self.error({}, exc)
         finally:
@@ -415,98 +532,140 @@ class BaseScraper:
         self._run_id = await self.store.start_run(self.name)
         scope = f"{self.name}:{self._run_id}"
         token = usage_scope.set(scope)
+        bg_task: asyncio.Task[None] | None = None
+        closing = False
+        effective_workers = (
+            min(self.workers, max(1, limit))
+            if limit is not None and limit > 0
+            else self.workers
+        )
         output: asyncio.Queue[
             tuple[Document, str, str, float] | _StreamDone | _StreamError
-        ] = asyncio.Queue(maxsize=max(1, self.workers * 2))
-        keys: set[bytes] = set()
+        ] = asyncio.Queue(maxsize=max(1, effective_workers * 2))
 
-        async def _background() -> None:
-            try:
-                if limit == 0:
-                    await output.put(_STREAM_DONE)
-                    return
-                if run_setup:
-                    await self.setup()
-                if not self.overwrite:
-                    async for ref_url, ref_title in self.store.iter_keys():
-                        keys.add(_resume_digest(ref_url, ref_title))
-                await self._scrape(keys, types=types, output=output)
-                await output.put(_STREAM_DONE)
-            except asyncio.CancelledError:
-                raise
-            except BaseException as exc:
-                await output.put(_StreamError(exc))
-
-        bg_task = asyncio.create_task(_background())
-        save_to_store = not isinstance(self.store, NullSink)
-
-        async def _iter_docs() -> AsyncIterator[Document]:
-            yielded = 0
+        def _drain_output() -> None:
             while True:
-                item = await output.get()
-                if isinstance(item, _StreamDone):
-                    return
-                if isinstance(item, _StreamError):
-                    raise item.exc
-                doc, ref_url, ref_title, elapsed = item
-                if save_to_store:
-                    await self.store.save(doc, ref_url=ref_url, ref_title=ref_title)
-                elif drop_raw:
-                    doc.raw = None
-                self._result.docs += 1
-                self._result.fetch_histogram.observe(elapsed)
-                yield doc
-                yielded += 1
-                if limit is not None and yielded >= limit:
+                try:
+                    output.get_nowait()
+                except asyncio.QueueEmpty:
                     return
 
         try:
+            keys: set[bytes] = set()
+
+            async def _background() -> None:
+                try:
+                    if limit == 0:
+                        if not closing:
+                            await output.put(_STREAM_DONE)
+                        return
+                    if run_setup:
+                        await self.setup()
+                    if not self.overwrite:
+                        async for ref_url, ref_title in self.store.iter_keys():
+                            keys.add(_resume_digest(ref_url, ref_title))
+                    await self._scrape(
+                        keys,
+                        types=types,
+                        output=output,
+                        workers=effective_workers,
+                    )
+                    if not closing:
+                        await output.put(_STREAM_DONE)
+                except asyncio.CancelledError:
+                    raise
+                except BaseException as exc:
+                    if not closing:
+                        await output.put(_StreamError(exc))
+
+            bg_task = asyncio.create_task(_background())
+            save_to_store = not isinstance(self.store, NullSink)
+
+            async def _iter_docs() -> AsyncIterator[Document]:
+                yielded = 0
+                while True:
+                    item = await output.get()
+                    if isinstance(item, _StreamDone):
+                        return
+                    if isinstance(item, _StreamError):
+                        raise item.exc
+                    doc, ref_url, ref_title, elapsed = item
+                    if save_to_store:
+                        await self.store.save(doc, ref_url=ref_url, ref_title=ref_title)
+                    elif drop_raw:
+                        doc.raw = None
+                    self._result.docs += 1
+                    self._result.fetch_histogram.observe(elapsed)
+                    yield doc
+                    yielded += 1
+                    if limit is not None and yielded >= limit:
+                        return
+
             yield _iter_docs()
         finally:
-            if not bg_task.done():
-                bg_task.cancel()
+            closing = True
+            _drain_output()
             try:
-                await bg_task
-            except asyncio.CancelledError:
-                pass
-            self._result.seconds = time.perf_counter() - started
-            try:
-                await self.store.finish_run(
-                    self._run_id,
-                    self._result.docs,
-                    self._result.errors,
-                    self.ocr.usage_for(scope) if self.ocr else {},
-                    self._run_stats(),
-                )
+                if bg_task is not None:
+                    if not bg_task.done():
+                        bg_task.cancel()
+                    try:
+                        await bg_task
+                    except asyncio.CancelledError:
+                        pass
             finally:
-                usage_scope.reset(token)
+                _drain_output()
+                self._result.seconds = time.perf_counter() - started
+                try:
+                    await self.store.finish_run(
+                        self._run_id,
+                        self._result.docs,
+                        self._result.errors,
+                        self.ocr.usage_for(scope) if self.ocr else {},
+                        self._run_stats(),
+                    )
+                finally:
+                    usage_scope.reset(token)
 
     async def _iter_year_refs(
         self, year: int | None, types: Sequence[str] | None
     ) -> AsyncIterator[DocRef]:
         if types is None:
-            async for ref in self.list_documents(year):
-                yield ref
+            async with aclosing(self.list_documents(year)) as refs:
+                async for ref in refs:
+                    yield ref
             return
         wanted = {normalize_search_text(t) for t in types}
+        if not wanted:
+            return
         uses_list_type = (
             type(self).list_documents is BaseScraper.list_documents
             and isinstance(self.types, dict)
             and bool(self.types)
         )
         if uses_list_type:
-            for name, value in self.types.items():
-                if normalize_search_text(name) not in wanted:
-                    continue
-                try:
-                    async for ref in self.list_type(year, name, value):
+            selected = [
+                (name, value)
+                for name, value in self.types.items()
+                if normalize_search_text(name) in wanted
+            ]
+            if self.parallel_types and len(selected) > 1:
+                async with aclosing(self._list_types_parallel(year, selected)) as refs:
+                    async for ref in refs:
                         yield ref
+                return
+            for name, value in selected:
+                try:
+                    async with aclosing(self.list_type(year, name, value)) as refs:
+                        async for ref in refs:
+                            yield ref
                 except Exception as exc:
                     await self.error({"year": year, "type": name}, exc)
             return
-        async for ref in self.list_documents(year):
-            if normalize_search_text(str(ref.get("type") or "")) in wanted:
-                yield ref
+        async with aclosing(self.list_documents(year)) as refs:
+            async for ref in refs:
+                if normalize_search_text(str(ref.get("type") or "")) in wanted:
+                    yield ref
 
     async def _scrape(
         self,
@@ -517,41 +676,71 @@ class BaseScraper:
             tuple[Document, str, str, float] | _StreamDone | _StreamError
         ]
         | None = None,
+        workers: int | None = None,
     ) -> None:
-        queue: asyncio.Queue[DocRef | None] = asyncio.Queue(maxsize=self.workers * 2)
+        worker_count = self.workers if workers is None else workers
+        queue_maxsize = (
+            max(256, worker_count * 8) if worker_count > 4 else worker_count * 2
+        )
+        queue: asyncio.Queue[tuple[DocRef, bytes] | None] = asyncio.Queue(
+            maxsize=queue_maxsize
+        )
         pending: set[bytes] = set()
         started = time.perf_counter()
 
         async def produce() -> None:
+            put_wait = 0.0
             # One queue for all years, so workers never wait at a year boundary.
             for year in [None] if self.yearless else self.years:
                 try:
-                    async for ref in self._iter_year_refs(year, types):
-                        ref = dict(ref)
-                        ref.setdefault("year", year)
-                        if ref["year"] is None:
-                            await self.error(ref, ValueError("Listing row has no year"))
-                            continue
-                        if self.yearless and ref["year"] not in self.years:
-                            continue
-                        ref["title"] = clean_title(ref["title"])
-                        digest = _resume_digest(ref["document_url"], ref["title"])
-                        if digest in keys or digest in pending:
-                            self._result.skipped += 1
-                            continue
-                        pending.add(digest)
-                        self._result.listed += 1
-                        await queue.put(ref)
+                    async with aclosing(self._iter_year_refs(year, types)) as refs:
+                        async for ref in refs:
+                            ref = dict(ref)
+                            ref.setdefault("year", year)
+                            if ref["year"] is None:
+                                await self.error(
+                                    ref, ValueError("Listing row has no year")
+                                )
+                                continue
+                            if self.yearless and ref["year"] not in self.years:
+                                continue
+                            raw_title = ref.get("title")
+                            if not isinstance(raw_title, str) or not clean_title(
+                                raw_title
+                            ):
+                                await self.error(
+                                    ref, ValueError("Listing row has no title")
+                                )
+                                continue
+                            raw_url = ref.get("document_url")
+                            if not isinstance(raw_url, str) or not raw_url.strip():
+                                await self.error(
+                                    ref, ValueError("Listing row has no document_url")
+                                )
+                                continue
+                            ref["title"] = clean_title(raw_title)
+                            ref["document_url"] = raw_url.strip()
+                            digest = _resume_digest(ref["document_url"], ref["title"])
+                            if digest in keys or digest in pending:
+                                self._result.skipped += 1
+                                continue
+                            pending.add(digest)
+                            self._result.listed += 1
+                            put_started = time.perf_counter()
+                            await queue.put((ref, digest))
+                            put_wait += time.perf_counter() - put_started
                 except Exception as exc:
                     await self.error({"year": year}, exc)
-            self._result.listing_seconds = time.perf_counter() - started
-            for _ in range(self.workers):
+            self._result.listing_seconds = max(
+                0.0, time.perf_counter() - started - put_wait
+            )
+            for _ in range(worker_count):
                 await queue.put(None)
 
         async def consume() -> None:
-            while (ref := (await queue.get())) is not None:
+            while (item := (await queue.get())) is not None:
+                ref, digest = item
                 ref_url, ref_title = ref["document_url"], ref["title"]
-                digest = _resume_digest(ref_url, ref_title)
                 fetch_started = time.perf_counter()
                 try:
                     doc = await self.fetch(dict(ref))
@@ -575,7 +764,7 @@ class BaseScraper:
 
         async with asyncio.TaskGroup() as group:
             group.create_task(produce())
-            for _ in range(self.workers):
+            for _ in range(worker_count):
                 group.create_task(consume())
 
     async def paginate(
@@ -611,7 +800,12 @@ class BaseScraper:
                     refs = await task
                 except Exception as exc:
                     pending.popleft()
-                    await self.error({"title": f"listing page {page}"}, exc)
+                    error_ref = {"title": f"listing page {page}"}
+                    search_handler = _search_error_handler.get()
+                    if search_handler is not None:
+                        await search_handler(error_ref, exc)
+                    else:
+                        await self.error(error_ref, exc)
                     _fill_window()
                     continue
                 pending.popleft()
@@ -630,12 +824,14 @@ class BaseScraper:
         response = await self.http.request(url)
         sniffed = sniff_extension(response.content)
         declared = detect_extension(response.content_type, response.filename)
-        if (declared == ".pdf" or url.lower().endswith(".pdf")) and sniffed != ".pdf":
+        if (
+            declared == ".pdf" or urlsplit(url).path.lower().endswith(".pdf")
+        ) and sniffed != ".pdf":
             raise ValueError(f"Expected PDF from {url}")
         ext = sniffed or declared
         markdown = await bytes_to_markdown(
             response.content,
-            response.headers.get("Content-Type", response.content_type),
+            response._get_header("content-type") or response.content_type,
             url,
             self.http,
             self.ocr,
@@ -655,9 +851,10 @@ class BaseScraper:
     async def fetch_pdf(self, ref: DocRef) -> Document:
         url = urljoin(self.base_url, ref.get("_pdf_link") or ref["document_url"])
         markdown, raw, ext = await self.download(url)
+        cleaned_ref = {k: v for k, v in ref.items() if not k.startswith("_")}
         return Document(
             **{
-                **ref,
+                **cleaned_ref,
                 "document_url": url,
                 "text_markdown": markdown,
                 "raw": raw,
@@ -669,9 +866,10 @@ class BaseScraper:
         self, ref: DocRef, html: str, url: str, raw: bytes, raw_ext: str = ".html"
     ) -> Document:
         """Build a Document from page HTML and raw HTTP body bytes."""
+        cleaned_ref = {k: v for k, v in ref.items() if not k.startswith("_")}
         return Document(
             **{
-                **ref,
+                **cleaned_ref,
                 "document_url": url,
                 "text_markdown": await self.markdown(html=html, base_url=url),
                 "raw": raw,

@@ -86,6 +86,23 @@ CREATE VIRTUAL TABLE IF NOT EXISTS documents_fts USING fts5(
 """
 
 _FTS_BATCH_SIZE = 1000
+_PARQUET_MAX_BATCH_BYTES = 64 * 1024 * 1024
+
+_NON_SYNTAX_SQLITE_CODES: frozenset[int] = frozenset(
+    {
+        sqlite3.SQLITE_BUSY,
+        sqlite3.SQLITE_LOCKED,
+        sqlite3.SQLITE_IOERR,
+    }
+)
+_FTS_SYNTAX_ERROR_MARKERS: tuple[str, ...] = (
+    "fts5: syntax error",
+    "syntax error",
+    "no such column",
+    "unterminated string",
+    "malformed match expression",
+    "unknown special query",
+)
 
 # Raw files this store wrote: <year>/docs/<sha256><ext>, relative to the archive.
 _OWNED_RAW_RE = re.compile(r"\d+/docs/[0-9a-f]{64}\.[a-zA-Z0-9]+")
@@ -158,6 +175,16 @@ def _quote_fts_terms(query: str) -> str:
     return " ".join('"' + token.replace('"', '""') + '"' for token in tokens)
 
 
+def _is_fts_syntax_error(exc: sqlite3.OperationalError) -> bool:
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code is not None and (code & 0xFF) in _NON_SYNTAX_SQLITE_CODES:
+        return False
+    msg = str(exc).lower()
+    if "locked" in msg or "busy" in msg or "i/o error" in msg or "no such table" in msg:
+        return False
+    return any(marker in msg for marker in _FTS_SYNTAX_ERROR_MARKERS)
+
+
 def _search_connection(
     connection: sqlite3.Connection,
     query: str,
@@ -169,6 +196,7 @@ def _search_connection(
     limit: int = 20,
     check_fts: bool = True,
 ) -> list[SearchHit]:
+    query = query.replace("\x00", "")
     if limit <= 0 or not query.strip():
         return []
     if check_fts:
@@ -205,7 +233,9 @@ def _search_connection(
 
     try:
         rows = connection.execute(sql, (query, *filter_params, limit)).fetchall()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
+        if not _is_fts_syntax_error(exc):
+            raise
         escaped = _quote_fts_terms(query)
         if not escaped or escaped == query:
             raise
@@ -282,7 +312,8 @@ class Store:
     def _rebuild_fts_sync(connection: sqlite3.Connection) -> int:
         _check_fts5_available(connection)
         indexed = 0
-        with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        try:
             connection.execute("DROP TABLE IF EXISTS documents_fts")
             connection.execute(_CREATE_FTS_SQL)
             reader = connection.execute(
@@ -311,6 +342,10 @@ class Store:
                 "INSERT INTO meta(key, value) VALUES ('fts_enabled', '1') "
                 "ON CONFLICT(key) DO UPDATE SET value='1'"
             )
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
         return indexed
 
     def _open(self) -> None:
@@ -759,30 +794,6 @@ class Store:
             ]
         )
 
-    def _export_json_target(
-        self, target: Path, fmt: str, sql: str, params: tuple[Any, ...]
-    ) -> int:
-        return _export_json_target(
-            self.connection, target, fmt, sql, params, default_source=self.source
-        )
-
-    def _export_parquet(
-        self,
-        out_dir: Path,
-        *,
-        single_file: bool,
-        year: int | None = None,
-        batch_size: int = 2000,
-    ) -> int:
-        return _export_parquet_connection(
-            self.connection,
-            out_dir,
-            default_source=self.source,
-            single_file=single_file,
-            year=year,
-            batch_size=batch_size,
-        )
-
     async def export(
         self,
         out_dir: str | Path,
@@ -835,36 +846,80 @@ class Store:
                 if not isinstance(rows, list):
                     raise ValueError(f"Expected a JSON array of documents in {path}")
                 with self.connection:
-                    for row in rows:
-                        row = dict(row)
-                        ref_url = row.pop("ref_url", None)
-                        ref_title = row.pop("ref_title", None)
-                        row_source = row.pop("source", None)
-                        try:
-                            doc = Document.model_validate(row)
-                        except ValidationError as exc:
+                    for raw_row in rows:
+                        if not isinstance(raw_row, dict):
                             rejected += 1
                             self.connection.execute(
                                 "INSERT INTO errors(year, type, situation, title, url, message) "
                                 "VALUES (?, ?, ?, ?, ?, ?)",
                                 (
-                                    row.get("year"),
-                                    row.get("type"),
-                                    row.get("situation"),
-                                    row.get("title"),
-                                    row.get("document_url"),
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    f"import {path}: expected JSON object, got {type(raw_row).__name__}",
+                                ),
+                            )
+                            continue
+                        row = dict(raw_row)
+                        ref_url = row.pop("ref_url", None)
+                        ref_title = row.pop("ref_title", None)
+                        row_source = row.pop("source", None)
+                        row.pop("raw", None)
+                        row.pop("raw_ext", None)
+                        try:
+                            doc = Document.model_validate(row)
+                        except ValidationError as exc:
+                            rejected += 1
+                            raw_year = row.get("year")
+                            safe_year = (
+                                raw_year
+                                if isinstance(raw_year, int)
+                                and not isinstance(raw_year, bool)
+                                else None
+                            )
+                            self.connection.execute(
+                                "INSERT INTO errors(year, type, situation, title, url, message) "
+                                "VALUES (?, ?, ?, ?, ?, ?)",
+                                (
+                                    safe_year,
+                                    str(row["type"])
+                                    if row.get("type") is not None
+                                    else None,
+                                    str(row["situation"])
+                                    if row.get("situation") is not None
+                                    else None,
+                                    str(row["title"])
+                                    if row.get("title") is not None
+                                    else None,
+                                    str(row["document_url"])
+                                    if row.get("document_url") is not None
+                                    else None,
                                     f"import {path}: {exc}",
                                 ),
                             )
                             continue
+                        safe_ref_url = (
+                            ref_url
+                            if isinstance(ref_url, str) and ref_url
+                            else doc.document_url
+                        )
+                        safe_ref_title = (
+                            clean_title(ref_title)
+                            if isinstance(ref_title, str) and ref_title.strip()
+                            else doc.title
+                        )
+                        raw_file_path = row.get("file_path")
+                        safe_file_path = (
+                            raw_file_path if isinstance(raw_file_path, str) else None
+                        )
                         self._insert(
                             doc,
-                            ref_url or doc.document_url,
-                            clean_title(ref_title) if ref_title else doc.title,
-                            row.get("file_path"),
-                            source=(
-                                str(row_source) if row_source is not None else None
-                            ),
+                            safe_ref_url,
+                            safe_ref_title,
+                            safe_file_path,
+                            source=(str(row_source) if row_source else None),
                         )
                         imported += 1
             return imported, rejected
@@ -898,7 +953,8 @@ def _export_json_target(
             first = True
             for row in connection.execute(sql, params):
                 data = dict(row)
-                extra = json.loads(data.pop("extra"))
+                raw_extra = data.pop("extra", None)
+                extra = json.loads(raw_extra) if raw_extra else {}
                 if not data.get("source"):
                     if default_source:
                         data["source"] = default_source
@@ -1029,31 +1085,54 @@ def _export_parquet_connection(
         try:
             with pq.ParquetWriter(temporary, schema, compression="zstd") as writer:
                 cursor = connection.execute(sql, params)
-                while True:
-                    rows = cursor.fetchmany(batch_size)
-                    if not rows:
-                        break
+                pending: list[sqlite3.Row] = []
+                pending_bytes = 0
+
+                def flush() -> None:
+                    nonlocal written, pending_bytes
+                    if not pending:
+                        return
                     columns = {
-                        "id": [int(r["id"]) for r in rows],
-                        "source": [str(r["source"] or default_source) for r in rows],
-                        "ref_url": [str(r["ref_url"]) for r in rows],
-                        "ref_title": [str(r["ref_title"]) for r in rows],
-                        "document_url": [str(r["document_url"]) for r in rows],
-                        "title": [str(r["title"]) for r in rows],
-                        "year": [int(r["year"]) for r in rows],
-                        "type": [str(r["type"]) for r in rows],
-                        "situation": [str(r["situation"]) for r in rows],
-                        "summary": [str(r["summary"] or "") for r in rows],
-                        "text_markdown": [str(r["text_markdown"]) for r in rows],
+                        "id": [int(r["id"]) for r in pending],
+                        "source": [str(r["source"] or default_source) for r in pending],
+                        "ref_url": [str(r["ref_url"]) for r in pending],
+                        "ref_title": [str(r["ref_title"]) for r in pending],
+                        "document_url": [str(r["document_url"]) for r in pending],
+                        "title": [str(r["title"]) for r in pending],
+                        "year": [int(r["year"]) for r in pending],
+                        "type": [str(r["type"]) for r in pending],
+                        "situation": [str(r["situation"]) for r in pending],
+                        "summary": [str(r["summary"] or "") for r in pending],
+                        "text_markdown": [str(r["text_markdown"]) for r in pending],
                         "file_path": [
                             None if r["file_path"] is None else str(r["file_path"])
-                            for r in rows
+                            for r in pending
                         ],
-                        "extra_json": [str(r["extra"] or "{}") for r in rows],
+                        "extra_json": [str(r["extra"] or "{}") for r in pending],
                     }
                     batch = pa.RecordBatch.from_pydict(columns, schema=schema)
                     writer.write_batch(batch)
-                    written += len(rows)
+                    written += len(pending)
+                    pending.clear()
+                    pending_bytes = 0
+
+                for row in cursor:
+                    text_bytes = len(str(row["text_markdown"]).encode("utf-8"))
+                    extra_bytes = len(str(row["extra"] or "{}").encode("utf-8"))
+                    row_bytes = max(text_bytes, extra_bytes)
+                    if pending and (
+                        len(pending) >= batch_size
+                        or pending_bytes + row_bytes > _PARQUET_MAX_BATCH_BYTES
+                    ):
+                        flush()
+                    pending.append(row)
+                    pending_bytes += row_bytes
+                    if (
+                        len(pending) >= batch_size
+                        or pending_bytes >= _PARQUET_MAX_BATCH_BYTES
+                    ):
+                        flush()
+                flush()
             os.replace(temporary, target)
         finally:
             temporary.unlink(missing_ok=True)
@@ -1104,20 +1183,17 @@ def _export_parquet_connection(
     return total
 
 
-def export_archive(
-    source_or_db: Store | str | Path,
+def _export_archive_with_count(
+    source_or_db: Store | SourceInput | Path,
     out: str | Path,
     *,
     fmt: str | None = None,
     single_file: bool | None = None,
     year: int | None = None,
     batch_size: int = 2000,
-) -> Path:
-    """Synchronously export a SQLite legislation archive to Parquet, JSONL, or JSON.
-
-    Automatically infers *fmt* from ``.parquet`` / ``.jsonl`` / ``.json`` suffixes on *out*
-    and sets ``single_file=True`` when *out* has a known file extension.
-    """
+    data_dir: str | Path = "outputs/legislation",
+    default_source: str = "",
+) -> tuple[Path, int]:
     if batch_size < 1:
         raise ValueError("batch_size must be positive")
 
@@ -1129,6 +1205,10 @@ def export_archive(
         resolved_fmt = fmt.lower()
         if resolved_fmt not in {"json", "jsonl", "parquet"}:
             raise ValueError("Export format must be json, jsonl, or parquet")
+        if inferred_fmt is not None and inferred_fmt != resolved_fmt:
+            raise ValueError(
+                f"Output path suffix {out_path.suffix!r} conflicts with format {resolved_fmt!r}"
+            )
 
     resolved_single = (inferred_fmt is not None) if single_file is None else single_file
     if resolved_single:
@@ -1142,17 +1222,17 @@ def export_archive(
 
     borrowed_conn: sqlite3.Connection | None = None
     owned_conn: sqlite3.Connection | None = None
-    default_source = ""
+    resolved_source = default_source
 
     if isinstance(source_or_db, Store):
-        default_source = source_or_db.source
-        if source_or_db._connection is not None:
+        resolved_source = source_or_db.source or resolved_source
+        if source_or_db.path == ":memory:":
+            if source_or_db._connection is None:
+                raise RuntimeError("In-memory Store must be open to export")
             borrowed_conn = source_or_db._connection
         else:
-            if source_or_db.path == ":memory:":
-                raise RuntimeError("In-memory Store must be open to export")
             db_path = Path(source_or_db.path)
-            if not db_path.exists():
+            if not db_path.is_file():
                 raise FileNotFoundError(db_path)
             from legisbr.core.archive import _open_readonly
 
@@ -1164,25 +1244,23 @@ def export_archive(
         elif candidate.is_file():
             db_path = candidate
         elif isinstance(source_or_db, str):
-            from legisbr.registry import get_spec
-
             try:
                 spec = get_spec(source_or_db)
             except ValueError as exc:
                 raise FileNotFoundError(candidate) from exc
-            db_path = spec.database_path(Path("outputs/legislation"))
-            default_source = spec.name
+            db_path = spec.database_path(Path(data_dir))
+            resolved_source = resolved_source or spec.name
             if not db_path.is_file():
                 raise FileNotFoundError(db_path)
         else:
             raise FileNotFoundError(candidate)
 
         if (
-            not default_source
+            not resolved_source
             and db_path.name == "documents.db"
             and db_path.parent.name
         ):
-            default_source = db_path.parent.name
+            resolved_source = db_path.parent.name
         from legisbr.core.archive import _open_readonly
 
         owned_conn, _ = _open_readonly(db_path)
@@ -1191,20 +1269,20 @@ def export_archive(
     assert conn is not None
     try:
         if resolved_fmt == "parquet":
-            _export_parquet_connection(
+            count = _export_parquet_connection(
                 conn,
                 out_path,
-                default_source=default_source,
+                default_source=resolved_source,
                 single_file=resolved_single,
                 year=year,
                 batch_size=batch_size,
             )
         else:
-            _export_json_connection(
+            count = _export_json_connection(
                 conn,
                 out_path,
                 resolved_fmt,
-                default_source=default_source,
+                default_source=resolved_source,
                 single_file=resolved_single,
                 year=year,
             )
@@ -1212,4 +1290,31 @@ def export_archive(
         if owned_conn is not None:
             owned_conn.close()
 
+    return result_path, count
+
+
+def export_archive(
+    source_or_db: Store | SourceInput | Path,
+    out: str | Path,
+    *,
+    fmt: str | None = None,
+    single_file: bool | None = None,
+    year: int | None = None,
+    batch_size: int = 2000,
+    data_dir: str | Path = "outputs/legislation",
+) -> Path:
+    """Synchronously export a SQLite legislation archive to Parquet, JSONL, or JSON.
+
+    Automatically infers *fmt* from ``.parquet`` / ``.jsonl`` / ``.json`` suffixes on *out*
+    and sets ``single_file=True`` when *out* has a known file extension.
+    """
+    result_path, _ = _export_archive_with_count(
+        source_or_db,
+        out,
+        fmt=fmt,
+        single_file=single_file,
+        year=year,
+        batch_size=batch_size,
+        data_dir=data_dir,
+    )
     return result_path
