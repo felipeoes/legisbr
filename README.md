@@ -224,35 +224,35 @@ For remote HTTP clients, pass `--transport streamable-http --host 127.0.0.1 --po
 
 | Code | Archive Name | Scope | Start | PDF | OCR | Native Search | Notes |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `federal` | `LEGISLACAO_FEDERAL` | Federal | 1808 | Yes | No | year, type, number, text, situation | 100 rps; Câmara dos Deputados portal (alias: `Camara`) |
+| `federal` | `LEGISLACAO_FEDERAL` | Federal | 1808 | Yes | No | year, type, number, text, situation | 100 rps, 48 workers; Câmara dos Deputados portal (alias: `Camara`) |
 | `conama` | `CONAMA` | Environment | 1984 | Yes | Yes | year | — |
-| `icmbio` | `ICMBIO` | Environment | 2016 | Yes | No | client filter | cookies disabled |
+| `icmbio` | `ICMBIO` | Environment | 2011 | Yes | No | client filter | `gov.br/icmbio` archive supplement, cookies disabled |
 | `ac` | `ACRE` | State | 1963 | No | No | fast catalog | `insecure_tls` (missing intermediate CA) |
-| `al` | `ALAGOAS` | State | 1942 | Yes | Yes | year | 5 rps |
+| `al` | `ALAGOAS` | State | 1942 | Yes | Yes | year, type, number | 60 rps, 64 workers |
 | `am` | `AMAZONAS` | State | 1956 | No | No | year, type | 50 rps |
 | `ap` | `AMAPA` | State | 1991 | No | No | year, type | `--year` filters bill filing year |
-| `ba` | `BAHIA` | State | 1891 | No | No | year | 1 rps, `insecure_tls` (legacy TLS 1.2 RSA) |
-| `ce` | `CEARA` | State | 1968 | No | Yes | heavy setup (no strict native) | prefetches catalog in `setup()` |
-| `df` | `DISTRITO_FEDERAL` | State | 1922 | Yes | Yes | year | 100 rps, 100 workers |
-| `es` | `ESPIRITO_SANTO` | State | 1958 | Yes | Yes | year | 50 rps |
-| `go` | `GOIAS` | State | 1887 | Yes | Yes | year | 100 rps |
+| `ba` | `BAHIA` | State | 1891 | No | No | year | 4 rps, 4 workers, strict TLS (`legacy_tls_ciphers`) |
+| `ce` | `CEARA` | State | 1968 | No | Yes | year, type | 40 rps, 32 workers |
+| `df` | `DISTRITO_FEDERAL` | State | 1922 | Yes | Yes | year | 100 rps, 48 workers, cookies disabled |
+| `es` | `ESPIRITO_SANTO` | State | 1947 | Yes | Yes | year, type, number, text, situation | 50 rps, 48 workers; ALES + Conslegis SEG hybrid |
+| `go` | `GOIAS` | State | 1887 | Yes | Yes | year | 100 rps, 48 workers |
 | `ma` | `MARANHAO` | State | 1906 | Yes | Yes | year, type | — |
-| `mg` | `MINAS_GERAIS` | State | 1831 | Yes | Yes | year, type, number, text | — |
-| `ms` | `MATO_GROSSO_DO_SUL` | State | 1979 | No | No | year, type | — |
-| `mt` | `MATO_GROSSO` | State | 2017 | No | Yes | year | 5 rps |
-| `pa` | `PARA` | State | 1990 | Yes | Yes | year, type | 5 rps |
-| `pb` | `PARAIBA` | State | 1924 | Yes | Yes | year, type, number, text (SAPL) | 1 rps, 2 workers |
-| `pe` | `PERNAMBUCO` | State | 1835 | No | No | year | — |
+| `mg` | `MINAS_GERAIS` | State | 1831 | Yes | Yes | year, type, number, text | 30 rps, 24 workers; ALMG Dados Abertos CSV |
+| `ms` | `MATO_GROSSO_DO_SUL` | State | 1979 | No | No | year, type | 50 rps, 48 workers |
+| `mt` | `MATO_GROSSO` | State | 1979 | No | No | year | 1.8 rps, 4 workers |
+| `pa` | `PARA` | State | 1990 | Yes | Yes | year, type | 15 rps, 6 workers |
+| `pb` | `PARAIBA` | State | 1924 | Yes | Yes | year, type, number, text (SAPL) | 10 rps, 16 workers |
+| `pe` | `PERNAMBUCO` | State | 1835 | No | No | year, type | 80 rps, 64 workers, cookies disabled |
 | `pi` | `PIAUI` | State | 1922 | Yes | Yes | year, type, number, text (SAPL) | — |
-| `pr` | `PARANA` | State | 2025 | No | No | year, type, number, direct ID | 0.3 rps, 35m 403-pause, optional `[proxy]` |
-| `rj` | `RIO_DE_JANEIRO` | State | 1891 | No | No | type (yearless) | 300s request timeout, 3 retries |
+| `pr` | `PARANA` | State | 1947 | Yes | Yes | year, type, number, text, direct ID | ALEP + DIOE (2023+) hybrid; Casa Civil fallback @ 0.3 rps, 35m 403-pause, optional `[proxy]` |
+| `rj` | `RIO_DE_JANEIRO` | State | 1891 | No | No | year, type | 45 rps, 32 workers, 300s timeout, 3 retries |
 | `rn` | `RIO_GRANDE_DO_NORTE` | State | 1971 | Yes | Yes | year | — |
-| `ro` | `RONDONIA` | State | 1981 | Yes | Yes | year, type | — |
+| `ro` | `RONDONIA` | State | 1981 | Yes | Yes | year, type | 20 rps, 32 workers; 404 `.docx`/`.doc` fallback |
 | `rr` | `RORAIMA` | State | 1991 | Yes | Yes | year, type, number, text (SAPL) | — |
-| `rs` | `RIO_GRANDE_DO_SUL` | State | 1830 | Yes | Yes | year | — |
-| `sc` | `SANTA_CATARINA` | State | 1946 | No | No | year, type | — |
-| `se` | `SERGIPE` | State | 1940 | Yes | Yes | year, type | — |
-| `sp` | `SAO_PAULO` | State | 1835 | Yes | Yes | year, type, number, situation | — |
+| `rs` | `RIO_GRANDE_DO_SUL` | State | 1830 | Yes | Yes | year | 25 rps, 10 workers, cookies disabled |
+| `sc` | `SANTA_CATARINA` | State | 1946 | No | No | year, type | 25 rps, 24 workers |
+| `se` | `SERGIPE` | State | 1940 | Yes | Yes | year, type, number | 25 rps, 16 workers |
+| `sp` | `SAO_PAULO` | State | 1835 | Yes | Yes | year, type, number, situation | 35 rps, 32 workers |
 | `to` | `TOCANTINS` | State | 1989 | Yes | Yes | year, type | — |
 
 </details>
@@ -271,9 +271,9 @@ Library code never auto-loads `.env` or mutates `os.environ`. The CLI loads `Set
 | `SPECIFIC_LEGISLATION_SAVE_DIR` | Optional override root for CONAMA / ICMBio | `SAVE_DIR` |
 | `LOG_DIR` | Optional directory for per-scraper CLI log files | Empty (stderr only) |
 | `LLM_MODEL` | PydanticAI model string or comma-separated fallback list (requires `legisbr[ocr]`) | Empty (OCR disabled) |
-| `LLM_PDF_INPUT` | Send sliced PDF batches instead of 150 DPI rendered PNG pages | `false` |
+| `LLM_PDF_INPUT` | Send sliced PDF batches instead of 120 DPI rendered JPEG pages | `false` |
 | `LLM_BATCH_SIZE` | Pages per OCR request | `5` |
-| `LLM_CONCURRENCY` | Maximum concurrent OCR batches per scraper process | `8` |
+| `LLM_CONCURRENCY` | Maximum concurrent OCR batches per scraper process | `24` |
 | `PDF_WORKERS` | Worker processes for PDF extraction (`0` forces thread mode) | `min(8, CPUs)` |
 | `PROXY_FILE_PATH` | Optional newline-separated proxy list for Paraná (`legisbr[proxy]`) | Empty |
 | `PROXY_ENDPOINT` | Optional proxy-list HTTP endpoint for Paraná (`legisbr[proxy]`) | Empty |
