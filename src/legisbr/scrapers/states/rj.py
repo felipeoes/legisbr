@@ -23,65 +23,285 @@ from legisbr.core.scraper import DEFAULT_VALID_SITUATION, BaseScraper
 
 TYPES = {
     "Constituição Estadual": "Constituição Estadual",
-    # ALERJ's DecretoInt view lists legislative decrees ("Texto do Decreto Legislativo").
-    "Decreto Legislativo": {"view_name": "DecretoInt", "page_id": 50},
-    "Emenda Constitucional": {"view_name": "EmendaInt", "page_id": 51},
-    "Lei Complementar": {"view_name": "LeiCompInt", "page_id": 52},
-    "Lei Ordinária": {"view_name": "LeiOrdInt", "page_id": 53},
-    "Resolução": {"view_name": "ResolucaoInt", "page_id": 54},
+    # ALERJ's DecretoInt / DecretoAnoInt views list legislative decrees ("Texto do Decreto Legislativo").
+    "Decreto Legislativo": {
+        "view_name": "DecretoInt",
+        "ano_view": "DecretoAnoInt",
+        "int_view_unid": "1103082e25d77b2203256500004ddfd5",
+        "page_id": 50,
+    },
+    "Emenda Constitucional": {
+        "view_name": "EmendaInt",
+        "ano_view": "EmendaAnoInt",
+        "int_view_unid": "c1eb7d14b66cd425032565000049f541",
+        "page_id": 51,
+    },
+    "Lei Complementar": {
+        "view_name": "LeiCompInt",
+        "ano_view": "LeiCompAnoInt",
+        "int_view_unid": "a99e317a9cfec383032568620071f5d2",
+        "page_id": 52,
+    },
+    "Lei Ordinária": {
+        "view_name": "LeiOrdInt",
+        "ano_view": "LeiOrdAnoInt",
+        "int_view_unid": "c8aa0900025feef6032564ec0060dfff",
+        "page_id": 53,
+    },
+    "Resolução": {
+        "view_name": "ResolucaoInt",
+        "ano_view": "ResolucaoAnoInt",
+        "int_view_unid": "803720d56d09c0e70325663200757b59",
+        "page_id": 54,
+    },
 }
 SITUATIONS = {}
 
 
 class RJAlerjScraper(BaseScraper):
-    """Webscraper for Alesp (Assembleia Legislativa do Rio de Janeiro) website (https://www.alerj.rj.gov.br/)
+    """Webscraper for ALERJ (Assembleia Legislativa do Rio de Janeiro) website (https://www.alerj.rj.gov.br/)
 
     Year start (earliest on source): 1891
 
-    Example search request: http://alerjln1.alerj.rj.gov.br/contlei.nsf/DecretoAnoInt?OpenForm&Start=1&Count=300
+    Example search request: http://alerjln1.alerj.rj.gov.br/contlei.nsf/DecretoAnoInt?OpenForm&Start=1&Count=1000
 
-    Observation: Only valid norms are published on the Alerj website (the invalid ones are archived and available only on another search engine that is not working currently), so we don't need to check for validity
+    Uses ALERJ's ``*AnoInt`` year-categorized Lotus Domino views for O(1) per-year
+    lookups while canonicalizing emitted ``document_url`` values to each type's
+    ``*Int`` view UNID so existing archives resume cleanly without duplicates.
     """
 
     types = TYPES
     situations = SITUATIONS
     name = "RIO_DE_JANEIRO"
-    yearless = True
+    yearless = False
+    parallel_types = True
     base_url = "http://alerjln1.alerj.rj.gov.br/contlei.nsf"
-    capabilities = SearchCapabilities(native_year=False, native_type=True)
+    capabilities = SearchCapabilities(native_year=True, native_type=True)
+
+    _EXPAND_POS_RE = re.compile(r"(?:^|[?&])Expand=([\d.]+)", re.IGNORECASE)
+    _ALT_YEAR_RE = re.compile(r"\b(\d{1,4})\b")
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
-        self.params = {"OpenForm": "", "Start": 1, "Count": 500}
+        self.params = {"OpenForm": "", "Start": 1, "Count": 1000}
         self.lotus_base_url = "https://www3.alerj.rj.gov.br/lotus_notes/default.asp"
+        self._year_pos_cache: dict[str, dict[int, list[str]]] = {}
+        self._year_map_locks: dict[str, asyncio.Lock] = {}
+
+    async def setup(self) -> None:
+        """Reset lazy year-category index cache (zero HTTP requests)."""
+        self._year_pos_cache = {}
+
+    def _get_year_map_lock(self, norm_type: str) -> asyncio.Lock:
+        lock = self._year_map_locks.get(norm_type)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._year_map_locks[norm_type] = lock
+        return lock
 
     def _format_search_url(self, norm_type_id: dict[str, Any], start: int = 1) -> str:
-        """Format url for search request"""
+        """Format url for search request."""
         inner_path = f"/contlei.nsf/{norm_type_id['view_name']}?OpenForm&Count={self.params['Count']}&Start={start}"
         encoded_path = base64.b64encode(inner_path.encode("utf-8")).decode("ascii")
         params = {"id": norm_type_id["page_id"], "url": encoded_path}
         return f"{self.lotus_base_url}?{urllib.parse.urlencode(params)}"
+
+    def _format_ano_index_url(self, spec: dict[str, Any], start: int = 1) -> str:
+        """Format URL for a collapsed ``*AnoInt`` year-category index."""
+        ano_view = spec.get("ano_view", spec["view_name"])
+        index_count = max(1000, int(self.params["Count"]))
+        inner_path = (
+            f"/contlei.nsf/{ano_view}?OpenForm&Count={index_count}&Start={start}"
+        )
+        return self._build_wrapped_data_role_url(spec["page_id"], inner_path)
+
+    def _format_ano_expand_url(
+        self, spec: dict[str, Any], pos: str, start_offset: int = 1
+    ) -> str:
+        """Format URL for an expanded ``*AnoInt`` year category page."""
+        ano_view = spec.get("ano_view", spec["view_name"])
+        inner_path = (
+            f"/contlei.nsf/{ano_view}?OpenForm"
+            f"&Start={pos}.{start_offset}&Count={self.params['Count']}&Expand={pos}"
+        )
+        return self._build_wrapped_data_role_url(spec["page_id"], inner_path)
 
     def _build_wrapped_data_role_url(self, page_id: int, data_role: str) -> str:
         encoded_path = base64.b64encode(data_role.encode("utf-8")).decode("ascii")
         params = {"id": page_id, "url": encoded_path}
         return f"{self.lotus_base_url}?{urllib.parse.urlencode(params)}"
 
-    def _get_docs_html_links(
-        self, norm_type: str, page_id: int, soup: BeautifulSoup, year: int
-    ) -> tuple[list[dict[str, Any]], list[int]]:
-        """Get documents html links from soup object."""
+    @staticmethod
+    def _parse_category_year(label: str) -> int | None:
+        """Parse a Domino ``*AnoInt`` category label into a 4-digit year.
+
+        Handles standard 4-digit years (including pre-1970 years like ``1968``)
+        and 1- or 2-digit Domino typos such as ``7`` (2007) or ``95`` (1995).
+        """
+        cleaned = label.strip()
+        if re.fullmatch(r"\d{4}", cleaned):
+            year = int(cleaned)
+            return year if year > 0 else None
+        if re.fullmatch(r"\d{1,2}", cleaned):
+            short_year = int(cleaned)
+            if short_year <= 0:
+                return None
+            return 2000 + short_year if short_year < 50 else 1900 + short_year
+        return None
+
+    @classmethod
+    def _parse_ano_index_page(cls, soup: BeautifulSoup) -> dict[int, list[str]]:
+        """Parse collapsed ``*AnoInt`` category rows into ``{year: [expand_pos, ...]}``."""
+        year_map: dict[int, list[str]] = {}
+        for tr in soup.find_all("tr"):
+            if tr.find("tr") is not None:
+                continue
+            link = tr.find("a", attrs={"data-role": True}) or tr.find("a", href=True)
+            if not isinstance(link, Tag):
+                continue
+            role = str(link.get("data-role") or link.get("href") or "")
+            match = cls._EXPAND_POS_RE.search(role)
+            if not match:
+                continue
+            label = tr.get_text(" ", strip=True)
+            if not label:
+                img = link.find("img", alt=True)
+                if isinstance(img, Tag):
+                    alt_match = cls._ALT_YEAR_RE.search(str(img.get("alt") or ""))
+                    if alt_match:
+                        label = alt_match.group(1)
+            cat_year = cls._parse_category_year(label)
+            if cat_year is None:
+                continue
+            pos = match.group(1)
+            positions = year_map.setdefault(cat_year, [])
+            if pos not in positions:
+                positions.append(pos)
+        return year_map
+
+    async def _load_year_map(
+        self, norm_type: str, spec: dict[str, Any]
+    ) -> dict[int, list[str]]:
+        cached = self._year_pos_cache.get(norm_type)
+        if cached is not None:
+            return cached
+        async with self._get_year_map_lock(norm_type):
+            cached = self._year_pos_cache.get(norm_type)
+            if cached is not None:
+                return cached
+            soup = (await self.http.request(self._format_ano_index_url(spec))).soup()
+            year_map = self._parse_ano_index_page(soup)
+            if soup.find("table") is None or not year_map:
+                raise ValueError(
+                    f"Malformed RJ listing page for {norm_type}: no year categories found"
+                )
+            self._year_pos_cache[norm_type] = year_map
+            return year_map
+
+    def _parse_ano_expanded_page(
+        self,
+        norm_type: str,
+        spec: dict[str, Any],
+        soup: BeautifulSoup,
+        cat_year: int,
+        target_pos: str,
+    ) -> tuple[list[dict[str, Any]], bool, int]:
+        """Parse an expanded ``*AnoInt`` category page.
+
+        Returns ``(docs, hit_next_category, raw_doc_rows)``. Uses the category
+        header ``cat_year`` for ``title``, ``date``, and ``year`` so Domino
+        row-date typos still match the category year cleanly, and canonicalizes
+        every ``document_url`` to the type's canonical ``*Int`` view UNID.
+        """
+        docs: list[dict[str, Any]] = []
+        hit_next_category = False
+        raw_doc_rows = 0
+        page_id: int = spec["page_id"]
+        int_view_unid: str | None = spec.get("int_view_unid")
+
+        for tr in soup.find_all("tr"):
+            if tr.find("tr") is not None:
+                continue
+            links = tr.find_all("a", attrs={"data-role": True}) or tr.find_all(
+                "a", href=True
+            )
+            doc_link: Tag | None = None
+            other_category = False
+            for a in links:
+                if not isinstance(a, Tag):
+                    continue
+                role = str(a.get("data-role") or a.get("href") or "")
+                if "OpenDocument" in role:
+                    doc_link = a
+                    break
+                match = self._EXPAND_POS_RE.search(role)
+                if match and match.group(1) != target_pos:
+                    other_category = True
+            if doc_link is None:
+                if other_category:
+                    hit_next_category = True
+                    break
+                continue
+
+            raw_doc_rows += 1
+            tds = tr.find_all("td")
+            if len(tds) < 5:
+                continue
+            raw_role = str(
+                doc_link.get("data-role") or doc_link.get("href") or ""
+            ).strip()
+            if not raw_role:
+                continue
+            unid = raw_role.split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1]
+            if not unid:
+                continue
+            canonical_role = (
+                f"/contlei.nsf/{int_view_unid}/{unid}?OpenDocument"
+                if int_view_unid
+                else raw_role
+            )
+            wrapped_url = self._build_wrapped_data_role_url(page_id, canonical_role)
+            document_url = urllib.parse.urljoin(self.base_url, canonical_role).split(
+                "?", 1
+            )[0]
+            number = doc_link.get_text(strip=True) or tds[1].get_text(strip=True)
+            author = tds[3].get_text(strip=True)
+            summary = tds[4].get_text(strip=True)
+            docs.append(
+                {
+                    "title": f"{norm_type} {number}/{cat_year}",
+                    "date": str(cat_year),
+                    "author": author,
+                    "summary": summary,
+                    "_html_link": wrapped_url,
+                    "_unid": unid,
+                    "document_url": document_url,
+                    "type": norm_type,
+                    "year": cat_year,
+                    "situation": DEFAULT_VALID_SITUATION,
+                }
+            )
+        return (docs, hit_next_category, raw_doc_rows)
+
+    def _parse_listing_page(
+        self, norm_type: str, page_id: int, soup: BeautifulSoup, year: int | None
+    ) -> tuple[list[dict[str, Any]], list[int], int]:
+        """Parse listing rows and return ``(docs, parsed_years, raw_candidate_rows)``."""
         html_links = []
         page_years = []
+        raw_row_count = 0
         for tr in soup.find_all("tr"):
             tds = tr.find_all("td")
             if len(tds) not in {4, 6}:
                 continue
             link_tag = tds[0].find("a", attrs={"data-role": True}) or tds[0].find("a")
+            year_text = tds[1].get_text(strip=True)
+            if link_tag or year_text.isdigit():
+                raw_row_count += 1
             if not link_tag:
                 continue
             try:
-                row_year = int(tds[1].get_text(strip=True))
+                row_year = int(year_text)
             except ValueError:
                 continue
             page_years.append(row_year)
@@ -109,6 +329,15 @@ class RJAlerjScraper(BaseScraper):
                     "document_url": document_url.replace("?OpenDocument", ""),
                 }
             )
+        return (html_links, page_years, raw_row_count)
+
+    def _get_docs_html_links(
+        self, norm_type: str, page_id: int, soup: BeautifulSoup, year: int | None
+    ) -> tuple[list[dict[str, Any]], list[int]]:
+        """Get documents html links from soup object."""
+        html_links, page_years, _ = self._parse_listing_page(
+            norm_type, page_id, soup, year
+        )
         return (html_links, page_years)
 
     _FOOTER_SECTION_LABELS = frozenset(
@@ -189,10 +418,15 @@ class RJAlerjScraper(BaseScraper):
         strip_html_chrome(content_root)
         clean_norm_soup(content_root)
         for text_node in list(content_root.strings):
-            if not text_node.strip():
+            if text_node.decomposed or not text_node.strip():
                 continue
             parent = text_node.parent
-            if parent and parent.name in {"div", "font", "span"}:
+            if (
+                parent
+                and parent is not content_root
+                and not parent.decomposed
+                and parent.name in {"div", "font", "span"}
+            ):
                 lowered = text_node.strip().lower()
                 if lowered.startswith("clique aqui caso você tenha dificuldade"):
                     parent.decompose()
@@ -526,13 +760,15 @@ class RJAlerjScraper(BaseScraper):
         self._remove_summary_element(content_root, doc_info.get("summary", ""))
         html_string = str(content_root)
         full_html = wrap_html(html_string)
-        text_markdown = (await self.markdown(html=full_html)).strip()
+        text_markdown = (
+            await self.markdown(html=full_html, base_url=doc_html_link)
+        ).strip()
         text_markdown = self._clean_extracted_markdown(text_markdown)
         valid, reason = valid_markdown(text_markdown)
         if not valid:
             raise ValueError(f"Invalid markdown: {reason}")
         result = {
-            **doc_info,
+            **{k: v for k, v in doc_info.items() if not k.startswith("_")},
             "year": year,
             "situation": situation,
             "text_markdown": text_markdown,
@@ -544,10 +780,9 @@ class RJAlerjScraper(BaseScraper):
 
     def _build_constitution_section_url(self, data_role: str) -> str:
         """Builds the URL for a section of the constitution."""
-        base_url = "http://www3.alerj.rj.gov.br/lotus_notes/default.asp"
         encoded_path = base64.b64encode(data_role.encode("utf-8")).decode("ascii")
         query_params = {"id": 73, "url": encoded_path}
-        return f"{base_url}?{urllib.parse.urlencode(query_params)}"
+        return f"{self.lotus_base_url}?{urllib.parse.urlencode(query_params)}"
 
     def _clean_constitution_section_soup(self, soup: BeautifulSoup) -> None:
         """Cleans the BeautifulSoup object of a constitution section."""
@@ -555,13 +790,23 @@ class RJAlerjScraper(BaseScraper):
             div_to_remove.decompose()
         for div_to_remove in soup.find_all("div", id="barraBotoes"):
             div_to_remove.decompose()
-        for tag_to_remove in soup.find_all(
-            string=re.compile("Texto do Título|Texto do Capítulo|Texto da Seção")
+        for tag_to_remove in list(
+            soup.find_all(
+                string=re.compile("Texto do Título|Texto do Capítulo|Texto da Seção")
+            )
         ):
+            if tag_to_remove.decomposed:
+                continue
             parent = tag_to_remove.parent
-            if parent and (not parent.decomposed):
+            if (
+                parent
+                and parent is not soup
+                and not parent.decomposed
+                and parent.name not in {"body", "html"}
+                and parent.get("id") != "divConteudo"
+            ):
                 parent.decompose()
-        for img_to_remove in soup.find_all("img"):
+        for img_to_remove in soup.select('img[src*="/icons/"]'):
             img_to_remove.decompose()
 
     async def _fetch_constitution_section(self, a_link: Tag) -> str | None:
@@ -578,35 +823,65 @@ class RJAlerjScraper(BaseScraper):
 
     async def list_type(
         self, year: int | None, norm_type: str, spec: Any
-    ) -> AsyncIterator[dict]:
+    ) -> AsyncIterator[dict[str, Any]]:
         if norm_type == "Constituição Estadual":
-            yield {
-                "year": 1989,
-                "type": norm_type,
-                "title": "Constituição Estadual do Rio de Janeiro",
-                "document_url": "http://www3.alerj.rj.gov.br/lotus_notes/default.asp?id=73&url=L2NvbnN0ZXN0Lm5zZi9JbmRpY2VJbnQ/T3BlbkZvcm0mU3RhcnQ9MSZDb3VudD0zMDA=",
-                "situation": DEFAULT_VALID_SITUATION,
-                "constitution": True,
-            }
-            return
-        start = 1
-        while True:
-            soup = (
-                await self.http.request(self._format_search_url(spec, start))
-            ).soup()
-            refs, years = self._get_docs_html_links(
-                norm_type, spec["page_id"], soup, None
-            )
-            for ref in refs:
+            if year is None or year == 1989:
                 yield {
-                    **ref,
+                    "year": 1989,
                     "type": norm_type,
-                    "year": int(ref["date"]),
+                    "title": "Constituição Estadual do Rio de Janeiro",
+                    "document_url": (
+                        f"{self.lotus_base_url}"
+                        "?id=73&url=L2NvbnN0ZXN0Lm5zZi9JbmRpY2VJbnQ/T3BlbkZvcm0mU3RhcnQ9MSZDb3VudD0zMDA="
+                    ),
                     "situation": DEFAULT_VALID_SITUATION,
+                    "constitution": True,
                 }
-            if not years or len(years) < self.params["Count"]:
-                break
-            start += self.params["Count"]
+            return
+
+        year_map = await self._load_year_map(norm_type, spec)
+        target_years = (
+            list(year_map) if year is None else ([year] if year in year_map else [])
+        )
+        if not target_years:
+            return
+
+        count = int(self.params["Count"])
+        for cat_year in target_years:
+            seen_unids: set[str] = set()
+            for pos in year_map[cat_year]:
+                start_offset = 1
+                while True:
+                    soup = (
+                        await self.http.request(
+                            self._format_ano_expand_url(spec, pos, start_offset)
+                        )
+                    ).soup()
+                    if soup.find("table") is None:
+                        raise ValueError(
+                            f"Malformed RJ expanded listing page for {norm_type} ({cat_year})"
+                        )
+                    docs, hit_next_category, raw_doc_rows = (
+                        self._parse_ano_expanded_page(
+                            norm_type, spec, soup, cat_year, pos
+                        )
+                    )
+                    new_in_page = 0
+                    for doc in docs:
+                        unid = doc.pop("_unid")
+                        if unid in seen_unids:
+                            continue
+                        seen_unids.add(unid)
+                        new_in_page += 1
+                        yield doc
+                    if (
+                        hit_next_category
+                        or raw_doc_rows == 0
+                        or new_in_page == 0
+                        or raw_doc_rows < count
+                    ):
+                        break
+                    start_offset += raw_doc_rows
 
     async def fetch_constitution(self, ref: dict) -> Document:
         soup = (await self.http.request(ref["document_url"])).soup()

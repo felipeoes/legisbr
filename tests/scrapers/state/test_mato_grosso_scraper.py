@@ -381,3 +381,142 @@ class TestFetch:
         assert doc.publication == "Promulgação de lei: DOEAL/MT de 04/06/2018"
         assert doc.subject == "Homenagem Cívica"
         assert doc.tags == "Título, Cidadão"
+
+    async def test_fetch_guards_missing_li_uses_compilado_base_url_and_document_url_fallback(
+        self,
+    ):
+        from legisbr.core.http import HttpError
+
+        scraper = _make_scraper()
+        compilado = (
+            '<html><body><turbo-frame id="norma">'
+            "<p>RESOLUÇÃO Nº 5.458, DE 2018.</p>"
+            "<p>Art. 1º Fica concedido o Título de Cidadão Mato-grossense com imagem anexa.</p>"
+            '<p><img src="img/brasao.png"/></p>'
+            "</turbo-frame></body></html>"
+        ).encode()
+        # Labels outside <li> must not crash with AttributeError.
+        ficha = (
+            "<html><body><div>"
+            "<strong>Autor:</strong> Orfanato"
+            "<strong>Publicação:</strong> DOE"
+            "<strong>Data da promulgação:</strong> 01/01/2018"
+            "<strong>Assunto:</strong> Geral"
+            "<strong>Tags:</strong> Tag1"
+            "<strong>Situação:</strong> Vigente"
+            "</div></body></html>"
+        )
+        requested_urls: list[str] = []
+
+        async def request(url: str, **_):
+            requested_urls.append(url)
+            if "/compilado?" in url:
+                return make_mock_response(compilado)
+            if "/ficha-tecnica?" in url:
+                return make_mock_response(ficha)
+            raise HttpError(url, 404, "Not Found")
+
+        scraper.http.request = AsyncMock(side_effect=request)
+        norm = (
+            "/norma-juridica/urn:lex:br;mato.grosso:estadual:resolucao:2018-05-30;5458"
+        )
+        # No norm_link key -> fallback to document_url.
+        doc = await scraper.fetch(
+            {
+                "year": 2018,
+                "type": "Resolução",
+                "title": "Resolução - 5458/2018",
+                "summary": "",
+                "situation": "Não consta revogação expressa",
+                "document_url": f"https://www.al.mt.gov.br{norm}",
+            }
+        )
+        assert doc.author == ""
+        assert doc.situation == "Não consta revogação expressa"
+        assert f"https://www.al.mt.gov.br{norm}/img/brasao.png" in requested_urls
+
+    async def test_token_fetched_once_per_form_and_explicit_capabilities(self):
+        from legisbr.core.query import SearchCapabilities
+
+        assert "capabilities" in MTAlmtScraper.__dict__
+        assert MTAlmtScraper.capabilities == SearchCapabilities(native_year=True)
+
+        scraper = _make_scraper()
+        scraper.token = None
+        empty_results = "<html><body><p>Total de registros: 0</p></body></html>"
+        token_requests: list[str] = []
+        all_requests: list[str] = []
+
+        async def request(url: str, **_):
+            all_requests.append(url)
+            if "?" not in url:
+                token_requests.append(url)
+                return make_mock_response("<html><body><form></form></body></html>")
+            return make_mock_response(empty_results)
+
+        scraper.http.request = AsyncMock(side_effect=request)
+        assert [r async for r in scraper.list_documents(2020)] == []
+        assert len(all_requests) == 1
+        assert [r async for r in scraper.list_documents(2021)] == []
+        assert len(all_requests) == 2
+        assert [r async for r in scraper.list_documents(1975)] == []
+        assert [r async for r in scraper.list_documents(1976)] == []
+        assert token_requests == [
+            "https://www.al.mt.gov.br/norma-juridica/pesquisa-historica",
+        ]
+        assert len(all_requests) == 5
+
+    async def test_fetch_cancels_sibling_and_unwraps_exception_on_endpoint_error(self):
+        import asyncio
+
+        from legisbr.core.http import HttpError
+
+        # 1. ficha failure immediately cancels in-flight compilado request and raises unwrapped HttpError.
+        scraper = _make_scraper()
+        compilado_started = asyncio.Event()
+        compilado_cancelled = False
+
+        async def request_ficha_fails(url: str, **_):
+            nonlocal compilado_cancelled
+            if "/compilado?" in url:
+                compilado_started.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    compilado_cancelled = True
+                    raise
+            await asyncio.wait_for(compilado_started.wait(), timeout=2.0)
+            raise HttpError(url, 500, "ficha unavailable")
+
+        scraper.http.request = AsyncMock(side_effect=request_ficha_fails)
+        with pytest.raises(HttpError) as exc_info:
+            await scraper.fetch(_make_doc_info())
+        assert type(exc_info.value) is HttpError
+        assert exc_info.value.status == 500
+        assert compilado_cancelled is True
+
+        # 2. compilado failure immediately cancels in-flight ficha request and preserves __cause__.
+        scraper2 = _make_scraper()
+        ficha_started = asyncio.Event()
+        ficha_cancelled = False
+        root_cause = TimeoutError("read timed out")
+
+        async def request_compilado_fails(url: str, **_):
+            nonlocal ficha_cancelled
+            if "/ficha-tecnica?" in url:
+                ficha_started.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    ficha_cancelled = True
+                    raise
+            await asyncio.wait_for(ficha_started.wait(), timeout=2.0)
+            raise HttpError(url, 504, "gateway timeout") from root_cause
+
+        scraper2.http.request = AsyncMock(side_effect=request_compilado_fails)
+        with pytest.raises(HttpError) as exc_info2:
+            await scraper2.fetch(_make_doc_info())
+        assert type(exc_info2.value) is HttpError
+        assert exc_info2.value.status == 504
+        assert exc_info2.value.__cause__ is root_cause
+        assert ficha_cancelled is True

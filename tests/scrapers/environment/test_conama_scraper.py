@@ -411,3 +411,74 @@ async def test_fetch_pdf_forwards_pdf_executor_and_pdf_workers(monkeypatch):
     assert doc is not None
     assert fake_b2m.await_args.kwargs["pdf_executor"] == "thread"
     assert fake_b2m.await_args.kwargs["pdf_workers"] == 3
+
+
+class TestConamaRegressions:
+    async def test_list_documents_computes_situation_maps_summary_and_casts_total(self):
+        from conftest import make_mock_json_response
+
+        from legisbr.core.scraper import (
+            DEFAULT_INVALID_SITUATION,
+            DEFAULT_VALID_SITUATION,
+        )
+
+        scraper = _make_scraper()
+        rows = [
+            _sample_row(
+                aid=1,
+                numero="10",
+                status="Revogada pela Resolução 500",
+                descricao="Ementa 1",
+            ),
+            _sample_row(aid=2, numero="11", status="Vigente", descricao="Ementa 2"),
+        ]
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_json_response({"data": {"rows": rows, "total": "2"}})
+        )
+        refs = [r async for r in scraper.list_documents(2020)]
+        assert len(refs) == 2
+        assert refs[0]["situation"] == DEFAULT_INVALID_SITUATION
+        assert refs[0]["summary"] == "Ementa 1"
+        assert refs[1]["situation"] == DEFAULT_VALID_SITUATION
+        assert refs[1]["summary"] == "Ementa 2"
+
+    async def test_fetch_reads_year_falls_back_to_document_url_and_sniffs_extension(
+        self, monkeypatch
+    ):
+        import io
+        import zipfile
+
+        from legisbr.scrapers.environment import conama as conama_mod
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("word/document.xml", "<w:document/>")
+        docx_bytes = buf.getvalue()
+
+        scraper = _make_scraper()
+        doc_url = "https://conama.mma.gov.br/?option=com_sisconama&task=arquivo.download&id=99"
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_response(
+                docx_bytes, content_type="application/octet-stream"
+            )
+        )
+        fake_b2m = AsyncMock(
+            return_value="Art. 1º " + "Resolução CONAMA com texto válido. " * 10
+        )
+        monkeypatch.setattr(conama_mod, "bytes_to_markdown", fake_b2m)
+
+        doc = await scraper.fetch(
+            {
+                "year": 2024,
+                "numero": "500",
+                "nomeato": "Resolução",
+                "descricao": "Dispõe sobre licenciamento.",
+                "document_url": doc_url,
+            }
+        )
+        assert doc is not None
+        assert doc.year == 2024
+        assert doc.document_url == doc_url
+        assert doc.raw_ext == ".docx"
+        assert fake_b2m.await_args.args[1] == "application/octet-stream"
+        assert fake_b2m.await_args.args[2] == doc_url

@@ -30,7 +30,7 @@ class AcreLegisScraper(BaseScraper):
 
     name = "ACRE"
     yearless = True
-    year_regex = re.compile("\\d{4}")
+    year_regex = re.compile(r"\b((?:19|20)\d{2})\b")
     types = TYPES
     situations = SITUATIONS
     base_url = "https://legis.ac.gov.br/principal"
@@ -44,23 +44,31 @@ class AcreLegisScraper(BaseScraper):
         """Get documents html links from soup object.
         Returns a list of dicts with keys 'title', 'year', 'summary' and '_html_link'
         """
-        trs = (
-            soup.find("div", id=norm_type_id)
-            .find("table")
-            .find_all("tr", {"class": "visaoQuadrosTr"})
-        )
+        container = soup.find("div", id=norm_type_id)
+        if container is None:
+            raise ValueError(f"Missing Acre listing container div#{norm_type_id}")
+        table = container.find("table")
+        if table is None:
+            raise ValueError(f"Missing Acre listing table inside div#{norm_type_id}")
+        trs = table.find_all("tr", {"class": "visaoQuadrosTr"})
         html_links = []
         for tr in trs:
-            a = tr.find("a")
+            a = tr.find("a", href=True)
+            if a is None:
+                continue
+            href = a.get("href")
+            if not isinstance(href, str) or not href.strip():
+                continue
             title = a.text.strip()
-            html_link = a["href"]
-            raw_summary = tr.find("td").find_next("td").text
+            html_link = href.strip()
+            tds = tr.find_all("td", recursive=False)
+            raw_summary = tds[1].text if len(tds) > 1 else ""
             raw_summary = re.sub(
                 r"^\s*Ementa\s*(?::\s*|\r?\n\s*)", "", raw_summary, flags=re.IGNORECASE
             )
             summary = " ".join(raw_summary.split())
-            m = self.year_regex.search(title.split(",")[-1])
-            year = m.group() if m else None
+            matches = re.findall(r"\b((?:19|20)\d{2})\b", title.split(",")[-1])
+            year = matches[-1] if matches else None
             html_links.append(
                 {
                     "title": title,
@@ -85,10 +93,23 @@ class AcreLegisScraper(BaseScraper):
         if topo:
             topo.decompose()
         first_table = html_tag.find("table")
-        if first_table:
-            first_td = first_table.find("td")
-            if first_td and (not first_td.get_text(strip=True)):
+        if first_table and not first_table.find("img"):
+            if not first_table.get_text(strip=True):
                 first_table.decompose()
+            else:
+                rows = first_table.find_all("tr")
+                if len(rows) == 1:
+                    cells = rows[0].find_all(["td", "th"], recursive=False)
+                    if (
+                        len(cells) == 2
+                        and not cells[0].get_text(strip=True)
+                        and not re.search(
+                            r"\bart\.?\s*\d",
+                            cells[1].get_text(" ", strip=True),
+                            re.IGNORECASE,
+                        )
+                    ):
+                        first_table.decompose()
         for bq in list(html_tag.find_all("blockquote")):
             style = str(bq.get("style") or "").lower()
             if "clear" in style:

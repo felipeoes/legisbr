@@ -106,6 +106,12 @@ class TestClassAttributes(ScraperClassTests):
     SCRAPER_CLS = MSAlemsScraper
     STATE_NAME = "Mato Grosso do Sul"
 
+    def test_parallel_types_enabled_without_overriding_list_documents(self):
+        from legisbr.core.scraper import BaseScraper
+
+        assert MSAlemsScraper.parallel_types is True
+        assert MSAlemsScraper.list_documents is BaseScraper.list_documents
+
 
 class TestViewEntriesUrl:
     def test_basic_url_structure(self):
@@ -333,3 +339,47 @@ class TestFetchDominoCleaning:
         # Leading Domino <hr> stripped even though <head> had >50 chars; body <hr> preserved.
         assert not doc.text_markdown.lstrip().startswith("---")
         assert "---" in doc.text_markdown
+
+    @pytest.mark.asyncio
+    async def test_file_link_with_non_icon_image_preserves_image_and_document_url_fallback(
+        self,
+    ):
+        from bs4 import BeautifulSoup
+
+        html = (
+            "<html><body>"
+            "<p>DECRETO Nº 13.442, DE 5 DE JUNHO DE 2012.</p>"
+            "<p>Art. 1º Fica aprovado o mapa anexo da área ambiental estadual.</p>"
+            '<a href="/appls/legislacao/secoge/govato.nsf/0/abc/$FILE/mapa.png">'
+            '<img src="/appls/legislacao/secoge/govato.nsf/0/abc/$FILE/mapa.png" alt="Mapa"/>'
+            "</a>"
+            "</body></html>"
+        )
+        soup = BeautifulSoup(html, "lxml")
+        MSAlemsScraper._strip_domino_chrome(soup.body)
+        imgs = soup.body.find_all("img")
+        assert len(imgs) == 1
+        assert imgs[0]["src"].endswith("/$FILE/mapa.png")
+
+        # Fallback to document_url when _html_link is absent.
+        scraper = _make_scraper()
+        url = "https://aacpdappls.net.ms.gov.br/appls/legislacao/secoge/govato.nsf/0/abc?OpenDocument"
+        simple_html = (
+            "<html><body>"
+            "<p>DECRETO Nº 13.442, DE 5 DE JUNHO DE 2012.</p>"
+            "<p>Art. 1º Fica instituída a política estadual de gestão documental no Estado.</p>"
+            "</body></html>"
+        )
+        scraper.http.request = AsyncMock(return_value=make_mock_response(simple_html))
+        doc = await scraper.fetch(
+            {
+                "year": 2012,
+                "type": "Decreto",
+                "title": "DECRETO Nº 13.442, DE 5 DE JUNHO DE 2012.",
+                "summary": "",
+                "situation": "Não consta",
+                "document_url": url,
+            }
+        )
+        assert doc.document_url == url
+        assert "política estadual" in doc.text_markdown

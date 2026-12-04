@@ -6,6 +6,7 @@ from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 from bs4 import BeautifulSoup
 
 from legisbr.core.document import Document
+from legisbr.core.query import SearchCapabilities
 from legisbr.core.scraper import DEFAULT_VALID_SITUATION, BaseScraper
 
 TYPES = {
@@ -45,6 +46,7 @@ class RNAlrnScraper(BaseScraper):
     situations = SITUATIONS
     name = "RIO_GRANDE_DO_NORTE"
     base_url = "https://www.al.rn.leg.br"
+    capabilities = SearchCapabilities(native_year=True)
 
     def _format_search_url(self, year: int, page: int) -> str:
         """Build year-based search URL."""
@@ -81,9 +83,13 @@ class RNAlrnScraper(BaseScraper):
         if nav is None:
             return 1
         return max(
-            int(page)
-            for link in nav.find_all("a", href=True)
-            for page in parse_qs(urlsplit(str(link["href"])).query).get("page", [])
+            (
+                int(page)
+                for link in nav.find_all("a", href=True)
+                for page in parse_qs(urlsplit(str(link["href"])).query).get("page", [])
+                if page.isdigit()
+            ),
+            default=1,
         )
 
     async def _get_docs_links(
@@ -95,21 +101,21 @@ class RNAlrnScraper(BaseScraper):
         """
         if soup is None:
             response = await self.http.request(url)
-            soup = BeautifulSoup(response.content, "lxml")
+            soup = response.soup()
         docs = []
         table = soup.find("table", class_="table table-sm table-striped")
         if not table:
             raise ValueError(f"No results table at {url}")
         for item in table.find_all("tr"):
             tds = item.find_all("td")
-            if len(tds) == 0:
+            if len(tds) < 2:
                 continue
             th = item.find("th")
             if not th:
                 continue
             title = th.text.strip()
             year = int(tds[0].text.strip())
-            pdf_link_tag = tds[1].find("a")
+            pdf_link_tag = tds[1].find("a", href=True)
             if not pdf_link_tag:
                 continue
             pdf_link = pdf_link_tag["href"]
@@ -121,7 +127,10 @@ class RNAlrnScraper(BaseScraper):
     async def fetch(self, doc_info: dict) -> Document | None:
         """Get document data from given document dict."""
         # Norms without a file link to the bare folder, which answers 403 on every retry.
-        if doc_info["_pdf_link"].rstrip("/").endswith("/storage/legislacao"):
+        pdf_url = str(doc_info.get("_pdf_link") or doc_info.get("document_url") or "")
+        if not pdf_url:
+            raise ValueError("Missing RN document URL")
+        if pdf_url.rstrip("/").endswith("/storage/legislacao"):
             raise ValueError("RN lists this norm without a file")
         return await self.fetch_pdf(doc_info)
 

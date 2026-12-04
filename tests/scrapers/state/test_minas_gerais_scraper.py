@@ -375,3 +375,506 @@ async def test_almg_link_followed_by_compartilhar_preserves_intervening_articles
     assert "Art. 2º Este artigo intermediário deve ser preservado" in doc.text_markdown
     assert "Art. 3º O órgão deverá Compartilhar" in doc.text_markdown
     assert "BtnCompartilhar" not in doc.text_markdown
+
+
+class TestMGRegressions:
+    async def test_convert_mg_content_passes_document_page_url_as_base_url(self):
+        scraper = _make_scraper()
+        captured: list[str | None] = []
+        orig_md = scraper.markdown
+
+        async def spy_md(*, html: str, base_url: str | None = None) -> str:
+            captured.append(base_url)
+            return await orig_md(html=html, base_url=base_url)
+
+        scraper.markdown = spy_md  # type: ignore[method-assign]
+        text_url = (
+            "https://www.almg.gov.br/legislacao-mineira/texto/LEI/123/2024/original"
+        )
+        span = BeautifulSoup(
+            f'<span class="textNorma"><p>{"Art. 1º Texto da lei mineira. " * 10}</p></span>',
+            "lxml",
+        ).find("span")
+        await scraper._convert_mg_content(
+            span,
+            text_url,
+            b"raw",
+            "Lei nº 123",
+            {
+                "title": "Lei nº 123",
+                "type": "Lei",
+                "situation": DEFAULT_VALID_SITUATION,
+            },
+            2024,
+        )
+        assert captured == [text_url]
+
+    async def test_fetch_raises_when_text_norma_missing_even_without_error_and_supports_document_url_fallback(
+        self,
+    ):
+        import pytest
+
+        scraper = _make_scraper()
+        detail = str(
+            _make_detail_soup(
+                text_links=[("Texto original", "/legislacao-mineira/texto/LEI/1/2024/")]
+            )
+        )
+        scraper.http.request = AsyncMock(return_value=make_mock_response(detail))
+        scraper._resolve_mg_text_page = AsyncMock(return_value=("", None, None, ""))
+        with pytest.raises(ValueError, match="Failed to fetch document text page"):
+            await scraper.fetch(
+                {
+                    "year": 2024,
+                    "type": "Lei",
+                    "title": "Lei nº 1",
+                    "document_url": "https://www.almg.gov.br/legislacao-mineira/LEI/1/2024/",
+                }
+            )
+        scraper.http.request.assert_awaited_once_with(
+            "https://www.almg.gov.br/legislacao-mineira/LEI/1/2024/"
+        )
+
+    async def test_search_refs_supports_lei_constitucional_decreto_codes_and_number_normalization(
+        self,
+    ):
+        from urllib.parse import parse_qs, urlsplit
+
+        from legisbr.core.query import Query
+
+        scraper = _make_scraper()
+        lc_html = """
+        <html><body>
+          <p>1 artigo encontrado</p>
+          <article>
+            <a href="/legislacao-mineira/LCO/1/1947/">Lei Constitucional nº 1, de 1947 (Revogada)</a>
+            Dispõe sobre matéria constitucional.
+          </article>
+        </body></html>
+        """
+        scraper.http.request = AsyncMock(return_value=make_mock_response(lc_html))
+        refs = [
+            r
+            async for r in scraper.search_refs(
+                Query(years=1947, type="Lei Constitucional"), strict_native=True
+            )
+        ]
+        assert len(refs) == 1
+        assert refs[0]["type"] == "Lei Constitucional"
+        assert refs[0]["situation"] == "Revogada"
+
+        # Decreto must cover DEC, DNE, DSN and normalize dotted number
+        dne_html = """
+        <html><body>
+          <p>1 artigo encontrado</p>
+          <article>
+            <a href="/legislacao-mineira/DNE/1234/2022/">Decreto com Numeração Especial nº 1.234, de 30/12/2022</a>
+            Ementa DNE.
+          </article>
+        </body></html>
+        """
+        empty_html = "<html><body><p>0 artigos encontrados</p></body></html>"
+
+        async def fake_dec_req(url: str, **_kw):
+            qs = parse_qs(urlsplit(url).query, keep_blank_values=True)
+            assert qs["num"] == ["1234"]
+            if qs.get("tipo") == ["DNE"]:
+                return make_mock_response(dne_html)
+            return make_mock_response(empty_html)
+
+        scraper.http.request = AsyncMock(side_effect=fake_dec_req)
+        dec_refs = [
+            r
+            async for r in scraper.search_refs(
+                Query(years=2022, type="Decreto", number="1.234"), strict_native=True
+            )
+        ]
+        assert len(dec_refs) == 1
+        assert dec_refs[0]["type"] == "Decreto"
+
+    async def test_list_documents_infers_title_situation_and_infer_year_prefers_url(
+        self,
+    ):
+        scraper = _make_scraper()
+        csv_body = (
+            '"Tipo","Numero","Ano","Complemento","DataAtualizacao","DataLegislacao",'
+            '"Ementa","Resumo","Origem","Fonte","Observacao","AssuntoGeral",'
+            '"LinkTextoOriginal","LinkTextoAtualizado","Situacao","NormaBasica","Indexacao"\n'
+            '"LEI","2024","1998","","01/01/1999","10/03/1998","Ementa.","Resumo lei.",'
+            '"EXECUTIVO","Minas Gerais - 11/03/1998","","Geral",'
+            '"https://dadosabertos.almg.gov.br/ws/legislacao/normas/LEI/2024/1998/original",'
+            '"","REVOGADA","","Indexacao lei"\n'
+        )
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_response(csv_body, content_type="text/csv")
+        )
+        refs = [r async for r in scraper.list_documents(1998)]
+        assert len(refs) == 1
+        assert refs[0]["situation"] == "Revogada"
+        assert refs[0]["title"].endswith("(Revogada)")
+
+        assert (
+            scraper._infer_title_situation("Lei nº 2.024, de 1998 (Revogada)")
+            == "Revogada"
+        )
+        assert (
+            scraper._infer_year(
+                {
+                    "title": "Lei nº 2024, altera Lei de 2025",
+                    "_html_link": "/legislacao-mineira/LEI/2024/1998/",
+                }
+            )
+            == 1998
+        )
+
+    def test_slice_main_html_handles_case_attrs_and_fallback(self):
+        from legisbr.scrapers.states.mg import _slice_main_html
+
+        wrapped = (
+            "<html><head><style>.textNorma{}</style></head><body><header>nav</header>"
+            '<MAIN id="conteudo"><p>inside</p></MAIN ><footer>foot</footer></body></html>'
+        )
+        assert _slice_main_html(wrapped) == '<MAIN id="conteudo"><p>inside</p></MAIN >'
+        no_main = "<html><body><p>no main tag</p></body></html>"
+        assert _slice_main_html(no_main) == no_main
+        unclosed = "<html><body><main><p>unclosed</p></body></html>"
+        assert _slice_main_html(unclosed) == unclosed
+
+    async def test_fetch_slices_main_and_indexes_labels_in_single_pass(
+        self, monkeypatch
+    ):
+        import legisbr.scrapers.states.mg as mg_mod
+
+        scraper = _make_scraper()
+        detail_inner = str(
+            _make_detail_soup(
+                text_links=[
+                    ("Texto atualizado", "/legislacao-mineira/texto/LEI/7/2024/")
+                ],
+                origin_text="Legislativo",
+                situation="Revogada",
+                publication="Minas Gerais - 02/01/2024",
+                tags="Meio Ambiente",
+                subject="Licenciamento",
+            ).body
+        )
+        detail_html = (
+            "<html><body>"
+            "<header><span>Fonte</span>Wrong header<a href='/wrong'>Texto atualizado</a></header>"
+            f"<main>{detail_inner}</main>"
+            "<footer><span>Origem</span>Wrong footer</footer>"
+            "</body></html>"
+        )
+        text_inner = str(_make_text_soup("Art. 1º Texto dentro do main. " * 20).body)
+        text_html = (
+            "<html><head><style>.textNorma { color: red; }</style></head><body>"
+            "<nav>giant nav chrome</nav>"
+            f"<main>{text_inner}</main>"
+            "<footer>footer chrome</footer>"
+            "</body></html>"
+        )
+        detail_url = "https://www.almg.gov.br/legislacao-mineira/LEI/7/2024/"
+        text_url = "https://www.almg.gov.br/legislacao-mineira/texto/LEI/7/2024/"
+        pages = {
+            detail_url: make_mock_response(detail_html),
+            text_url: make_mock_response(text_html),
+        }
+        scraper.http.request = AsyncMock(side_effect=lambda url, **_: pages[url])
+
+        bs_calls: list[str] = []
+        orig_bs = mg_mod.BeautifulSoup
+
+        def tracking_bs(markup, *args, **kwargs):
+            bs_calls.append(str(markup))
+            return orig_bs(markup, *args, **kwargs)
+
+        monkeypatch.setattr(mg_mod, "BeautifulSoup", tracking_bs)
+        doc = await scraper.fetch(
+            {
+                "year": 2024,
+                "type": "Lei",
+                "title": "Lei nº 7, de 02/01/2024",
+                "summary": "",
+                "situation": DEFAULT_VALID_SITUATION,
+                "document_url": detail_url,
+                "_html_link": "/legislacao-mineira/LEI/7/2024/",
+            }
+        )
+        # Only 2 BeautifulSoup parses total (detail <main> + text <main>); zero 3rd parse!
+        assert len(bs_calls) == 2
+        assert "giant nav chrome" not in bs_calls[1]
+        assert "Wrong header" not in bs_calls[0]
+        assert doc.origin == "Legislativo"
+        assert doc.situation == "Revogada"
+        assert doc.publication == "Minas Gerais - 02/01/2024"
+        assert doc.tags == "Meio Ambiente"
+        assert doc.subject == "Licenciamento"
+        assert "Texto dentro do main." in doc.text_markdown
+
+    def test_prepare_text_norma_detaches_span_so_direct_mediaserver_anchor_keeps_text(
+        self,
+    ):
+        scraper = _make_scraper()
+        soup = BeautifulSoup(
+            '<html><body><div class="outer"><span class="textNorma">'
+            "<p>Art. 1º Texto da lei mineira preservado.</p>"
+            '<a href="https://mediaserver.almg.gov.br/acervo/1.pdf">PDF</a>'
+            "</span></div></body></html>",
+            "lxml",
+        )
+        span = soup.find("span", class_="textNorma")
+        html_string, plain_text, pdf_links = scraper._prepare_text_norma_html(
+            span, "https://www.almg.gov.br/legislacao-mineira/texto/LEI/1/2024/"
+        )
+        assert pdf_links == ["https://mediaserver.almg.gov.br/acervo/1.pdf"]
+        assert "Art. 1º Texto da lei mineira preservado." in plain_text
+        assert "Art. 1º Texto da lei mineira preservado." in html_string
+        assert "mediaserver" not in html_string
+
+
+_CSV_HEADER = (
+    '"Tipo","Numero","Ano","Complemento","DataAtualizacao","DataLegislacao",'
+    '"Ementa","Resumo","Origem","Fonte","Observacao","AssuntoGeral",'
+    '"LinkTextoOriginal","LinkTextoAtualizado","Situacao","NormaBasica","Indexacao"'
+)
+
+
+def _csv_row(**fields: str) -> str:
+    cols = [
+        "Tipo",
+        "Numero",
+        "Ano",
+        "Complemento",
+        "DataAtualizacao",
+        "DataLegislacao",
+        "Ementa",
+        "Resumo",
+        "Origem",
+        "Fonte",
+        "Observacao",
+        "AssuntoGeral",
+        "LinkTextoOriginal",
+        "LinkTextoAtualizado",
+        "Situacao",
+        "NormaBasica",
+        "Indexacao",
+    ]
+    values = [fields.get(col, "").replace('"', '""') for col in cols]
+    return ",".join(f'"{v}"' for v in values)
+
+
+class TestMGCsvListingAndDirectFetch:
+    async def test_csv_listing_maps_all_extra_type_codes_situations_metadata_and_urls(
+        self,
+    ):
+        scraper = _make_scraper()
+        rows = [
+            _csv_row(
+                Tipo="LEI",
+                Numero="24678",
+                Ano="2024",
+                Complemento="A",
+                DataLegislacao="15/01/2024",
+                Ementa="Dispõe sobre meio ambiente.",
+                Resumo="Meio ambiente, proteção",
+                Origem="EXECUTIVO",
+                Fonte='Publicação - <a href="https://diario.mg.gov.br/1">Minas Gerais Diário do Executivo</a> - 16/01/2024',
+                AssuntoGeral="Meio Ambiente",
+                LinkTextoOriginal="https://dadosabertos.almg.gov.br/ws/orig",
+                LinkTextoAtualizado="https://dadosabertos.almg.gov.br/ws/atual",
+                Situacao="VIGENTE",
+                Indexacao="MEIO AMBIENTE. LICENCIAMENTO.",
+            ),
+            _csv_row(
+                Tipo="DCE",
+                Numero="2800",
+                Ano="2024",
+                DataLegislacao="05/02/2024",
+                Ementa="Deliberação da Mesa.",
+                Origem="LEGISLATIVO",
+                Fonte="Diário do Legislativo",
+                LinkTextoOriginal="https://dadosabertos.almg.gov.br/ws/orig-dce",
+                Situacao="EFEITOS CESSADOS",
+            ),
+            _csv_row(
+                Tipo="PTC",
+                Numero="10",
+                Ano="2024",
+                DataLegislacao="10/03/2024",
+                Ementa="Portaria conjunta.",
+                Origem="TRIBUNAL DE CONTAS",
+                LinkTextoOriginal="https://dadosabertos.almg.gov.br/ws/orig-ptc",
+                Situacao="REVOGADA",
+            ),
+            _csv_row(
+                Tipo="DNP",
+                Numero="5",
+                Ano="2024",
+                DataLegislacao="12/03/2024",
+                Ementa="Decisão normativa.",
+                LinkTextoOriginal="https://dadosabertos.almg.gov.br/ws/orig-dnp",
+                Situacao="DECLARADA INCONSTITUCIONAL",
+            ),
+            _csv_row(
+                Tipo="PSN",
+                Numero="2",
+                Ano="2024",
+                DataLegislacao="13/03/2024",
+                Ementa="Portaria sem número.",
+                LinkTextoOriginal="https://dadosabertos.almg.gov.br/ws/orig-psn",
+                Situacao="TORNADA SEM EFEITO",
+            ),
+            _csv_row(
+                Tipo="DCJ",
+                Numero="9",
+                Ano="2024",
+                DataLegislacao="14/03/2024",
+                Ementa="Decisão judicial.",
+                LinkTextoAtualizado="https://dadosabertos.almg.gov.br/ws/atual-dcj",
+                Situacao="VIGENTE",
+            ),
+            _csv_row(
+                Tipo="CON",
+                Numero="1989",
+                Ano="1989",
+                DataLegislacao="21/09/1989",
+                Ementa="Constituição do Estado.",
+                LinkTextoAtualizado="https://dadosabertos.almg.gov.br/ws/atual-con",
+                Situacao="VIGENTE",
+            ),
+            _csv_row(
+                Tipo="ADT",
+                Numero="1989",
+                Ano="1989",
+                DataLegislacao="21/09/1989",
+                Ementa="ADCT.",
+                LinkTextoOriginal="https://dadosabertos.almg.gov.br/ws/orig-adt",
+                Situacao="VIGENTE",
+            ),
+            # Both links empty -> must be skipped!
+            _csv_row(
+                Tipo="DEC",
+                Numero="999",
+                Ano="2024",
+                DataLegislacao="20/03/2024",
+                Ementa="Norma sem texto.",
+                LinkTextoOriginal="",
+                LinkTextoAtualizado="",
+                Situacao="VIGENTE",
+            ),
+        ]
+        csv_text = "\ufeff" + "\n".join([_CSV_HEADER, *rows]) + "\n"
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_response(csv_text, content_type="text/csv")
+        )
+
+        refs = [r async for r in scraper.list_documents(2024)]
+        scraper.http.request.assert_awaited_once_with(
+            "https://dadosabertos.almg.gov.br/arquivo/legislacao-mineira/download?ano=2024"
+        )
+        # 8 valid rows; row with both LinkTextoOriginal & LinkTextoAtualizado empty skipped.
+        assert len(refs) == 8
+
+        # Row 0: Complemento AFTER Ano, atualizado variant, HTML stripped from Fonte, metadata populated
+        r0 = refs[0]
+        assert r0["type"] == "Lei"
+        assert (
+            r0["document_url"]
+            == "https://www.almg.gov.br/legislacao-mineira/texto/LEI/24678/2024/A/atualizado"
+        )
+        assert r0["title"] == "Lei nº 24.678-A, de 15/01/2024"
+        assert r0["situation"] == DEFAULT_VALID_SITUATION
+        assert r0["summary"] == "Dispõe sobre meio ambiente."
+        assert r0["tags"] == "Meio ambiente, proteção"
+        assert r0["indexation"] == "MEIO AMBIENTE. LICENCIAMENTO."
+        assert r0["subject"] == "Meio Ambiente"
+        assert r0["origin"] == "Executivo"
+        assert (
+            r0["publication"]
+            == "Publicação - Minas Gerais Diário do Executivo - 16/01/2024"
+        )
+        assert "<a" not in r0["publication"]
+        assert r0["date"] == "15/01/2024"
+        assert r0["_from_csv"] is True
+
+        # Check all 5 extra type codes + CON + ADT + all 5 Situacao mappings
+        assert [r["type"] for r in refs[1:]] == [
+            "Deliberação",
+            "Portaria",
+            "Decisão",
+            "Portaria",
+            "Decisão",
+            "Constituição Estadual",
+            "Ato das Disposições Constitucionais Transitórias",
+        ]
+        assert [r["situation"] for r in refs[1:6]] == [
+            "Efeitos cessados",
+            "Revogada",
+            "Declarada inconstitucional",
+            "Tornada sem efeito",
+            DEFAULT_VALID_SITUATION,
+        ]
+        assert (
+            refs[1]["title"] == "Deliberação nº 2.800, de 05/02/2024 (Efeitos cessados)"
+        )
+        assert (
+            refs[1]["document_url"]
+            == "https://www.almg.gov.br/legislacao-mineira/texto/DCE/2800/2024/original"
+        )
+        assert refs[2]["origin"] == "Tribunal de Contas"
+        assert (
+            refs[5]["document_url"]
+            == "https://www.almg.gov.br/legislacao-mineira/texto/DCJ/9/2024/atualizado"
+        )
+
+    async def test_fetch_from_csv_ref_uses_single_http_request(self):
+        scraper = _make_scraper()
+        text_url = (
+            "https://www.almg.gov.br/legislacao-mineira/texto/LEI/24678/2024/atualizado"
+        )
+        text_body = str(
+            _make_text_soup("Art. 1º Texto direto do CSV ALMG. " * 20)
+        ).encode()
+        scraper.http.request = AsyncMock(return_value=make_mock_response(text_body))
+
+        doc = await scraper.fetch(
+            {
+                "year": 2024,
+                "type": "Lei",
+                "title": "Lei nº 24.678, de 15/01/2024",
+                "summary": "Ementa CSV.",
+                "situation": DEFAULT_VALID_SITUATION,
+                "origin": "Executivo",
+                "publication": "Minas Gerais - 16/01/2024",
+                "tags": "Meio Ambiente",
+                "subject": "Licenciamento",
+                "indexation": "MEIO AMBIENTE.",
+                "date": "15/01/2024",
+                "document_url": text_url,
+                "_direct_text_url": text_url,
+                "_from_csv": True,
+            }
+        )
+        # Exactly 1 HTTP request (no detail page fetch!).
+        scraper.http.request.assert_awaited_once_with(text_url)
+        assert doc is not None
+        assert doc.document_url == text_url
+        assert "Texto direto do CSV ALMG" in doc.text_markdown
+        assert doc.origin == "Executivo"
+        assert doc.publication == "Minas Gerais - 16/01/2024"
+        assert doc.tags == "Meio Ambiente"
+        assert doc.subject == "Licenciamento"
+        assert doc.indexation == "MEIO AMBIENTE."
+        assert doc.date == "15/01/2024"
+        assert "_from_csv" not in doc.model_dump()
+        assert "_direct_text_url" not in doc.model_dump()
+
+    async def test_csv_malformed_response_raises_value_error(self):
+        import pytest
+
+        scraper = _make_scraper()
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_response("<html><body>Erro 500</body></html>")
+        )
+        with pytest.raises(ValueError, match="Malformed ALMG CSV"):
+            [r async for r in scraper.list_documents(2024)]

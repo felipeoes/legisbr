@@ -3,22 +3,30 @@
 Scrapes the ALESC legislation system at ``leis.alesc.sc.gov.br``.
 The site is a NextJS app with server-rendered HTML.
 
-Search: GET ``/legislativo?ano={year}&page={page}`` (legislative acts)
-        GET ``/executivo?ano={year}&page={page}`` (executive decrees)
+Search: GET ``/legislativo?ano={year}&page={page}&pageSize=50`` (legislative acts)
+        GET ``/executivo?ano={year}&page={page}&pageSize=50`` (executive decrees)
 Document: GET ``/ato-normativo/{path}/{id}`` returns full HTML content.
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import replace
 from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup
 
-from legisbr.core.convert import strip_html_chrome
-from legisbr.core.document import Document
-from legisbr.core.query import SearchCapabilities
+from legisbr.core.convert import calc_pages, strip_html_chrome
+from legisbr.core.document import DocRef, Document, clean_title
+from legisbr.core.query import (
+    Query,
+    SearchCapabilities,
+    UnsupportedQueryError,
+    match_type_entry,
+    matches_query,
+    normalize_search_text,
+)
 from legisbr.core.scraper import (
     DEFAULT_INVALID_SITUATION,
     DEFAULT_VALID_SITUATION,
@@ -50,8 +58,27 @@ TYPES = {
     "Legislativo": "legislativo",
     "Executivo": "executivo",
 }
+_NORM_TYPE_BRANCHES: dict[str, tuple[str, ...]] = {
+    "decreto": ("Executivo",),
+    "decreto-lei": ("Executivo",),
+    "instrucao normativa": ("Executivo",),
+    "medida provisoria": ("Executivo",),
+    "orientacao normativa": ("Executivo",),
+    "provimento": ("Executivo",),
+    "portaria": ("Executivo", "Legislativo"),
+    "resolucao": ("Executivo", "Legislativo"),
+    "lei": ("Legislativo",),
+    "lei complementar": ("Legislativo",),
+    "emenda constitucional": ("Legislativo",),
+    "ato da mesa": ("Legislativo",),
+    "decreto legislativo": ("Legislativo",),
+}
 SITUATIONS: list[str] = []
 _CONSTITUTION_YEAR = 1989
+_PAGE_SIZE = 50
+_RE_TOTAL_RESULTS = re.compile(
+    r"Exibindo\s+\d+\s*-\s*\d+\s+de\s+(\d[\d.]*)", re.IGNORECASE
+)
 
 
 class SantaCatarinaScraper(BaseScraper):
@@ -147,6 +174,39 @@ class SantaCatarinaScraper(BaseScraper):
             doc_info, str(soup), document_url, response.content, ".html"
         )
 
+    def _listing_url(self, path: str, year: int, page: int) -> str:
+        return f"{self.base_url}/{path}?ano={year}&page={page}&pageSize={_PAGE_SIZE}&sort=data_desc"
+
+    @staticmethod
+    def _parse_listing_page(
+        soup: BeautifulSoup, page: int
+    ) -> tuple[list[tuple[str, str]], int | None]:
+        links = soup.select('.card-title a[href*="/ato-normativo/"]')
+        page_text = soup.get_text(" ", strip=True)
+        if not links and not any(
+            marker in page_text
+            for marker in (
+                "Resultados da Pesquisa",
+                "Exibindo ",
+                "Nenhum resultado encontrado",
+            )
+        ):
+            raise ValueError(f"Malformed SC listing page {page}")
+        items: list[tuple[str, str]] = []
+        for link in links:
+            href = link.get("href")
+            title = link.get_text(strip=True)
+            if not isinstance(href, str) or not href or not title:
+                continue
+            items.append((href, title))
+        total_match = _RE_TOTAL_RESULTS.search(page_text)
+        total = (
+            int(total_match.group(1).replace(".", ""))
+            if total_match is not None
+            else None
+        )
+        return (items, total)
+
     async def list_type(
         self, year: int, norm_type: str, path: str
     ) -> AsyncIterator[dict]:
@@ -166,29 +226,133 @@ class SantaCatarinaScraper(BaseScraper):
                     "constitution": True,
                 }
             return
-        seen = set()
-        page = 1
-        while True:
-            soup = (
-                await self.http.request(
-                    f"{self.base_url}/{path}?ano={year}&page={page}"
-                )
-            ).soup()
-            if "Resultados da Pesquisa" not in soup.get_text():
-                raise ValueError(f"Malformed SC listing page {page}")
-            links = soup.select('.card-title a[href*="/ato-normativo/"]')
-            new_links = [link for link in links if link.get("href") not in seen]
-            if not new_links:
-                break
-            for link in new_links:
-                seen.add(link["href"])
-                title = link.get_text(strip=True)
-                if title:
-                    yield {
+
+        first_soup = (await self.http.request(self._listing_url(path, year, 1))).soup()
+        first_items, total = self._parse_listing_page(first_soup, 1)
+        seen: set[str] = set()
+        emitted = 0
+        for href, title in first_items:
+            if href in seen:
+                continue
+            seen.add(href)
+            emitted += 1
+            yield {
+                "year": year,
+                "type": norm_type,
+                "title": title,
+                "document_url": urljoin(self.base_url, href),
+                "situation": DEFAULT_VALID_SITUATION,
+            }
+        if emitted == 0:
+            return
+
+        if total is not None:
+            total_pages = calc_pages(total, _PAGE_SIZE)
+            if total_pages <= 1:
+                return
+
+            async def fetch_page(page: int) -> list[DocRef]:
+                soup = (
+                    await self.http.request(self._listing_url(path, year, page))
+                ).soup()
+                items, _ = self._parse_listing_page(soup, page)
+                return [
+                    {
                         "year": year,
                         "type": norm_type,
                         "title": title,
-                        "document_url": urljoin(self.base_url, link["href"]),
+                        "document_url": urljoin(self.base_url, href),
                         "situation": DEFAULT_VALID_SITUATION,
+                        "_href": href,
                     }
+                    for href, title in items
+                ]
+
+            async for ref in self.paginate(fetch_page, total_pages, start=2):
+                href = ref.pop("_href")
+                if href in seen:
+                    continue
+                seen.add(href)
+                yield ref
+            return
+
+        page = 2
+        while True:
+            soup = (await self.http.request(self._listing_url(path, year, page))).soup()
+            items, _ = self._parse_listing_page(soup, page)
+            new_links: list[tuple[str, str]] = []
+            for href, title in items:
+                if href in seen:
+                    continue
+                seen.add(href)
+                new_links.append((href, title))
+            if not new_links:
+                break
+            for href, title in new_links:
+                yield {
+                    "year": year,
+                    "type": norm_type,
+                    "title": title,
+                    "document_url": urljoin(self.base_url, href),
+                    "situation": DEFAULT_VALID_SITUATION,
+                }
             page += 1
+
+    async def search_refs(
+        self,
+        query: Query,
+        *,
+        strict_native: bool = False,
+        on_error: Callable[[DocRef, Exception], Awaitable[None] | None] | None = None,
+    ) -> AsyncIterator[DocRef]:
+        """Support both portal branches (Legislativo/Executivo) and real norm types."""
+        if strict_native and not self.capabilities.supports_query(query):
+            raise UnsupportedQueryError(
+                f"{self.name} does not natively support {query!r} "
+                f"(capabilities={self.capabilities!r})"
+            )
+        if query.limit == 0:
+            return
+
+        is_branch_filter = False
+        selected_branches: list[tuple[str, str]]
+        if query.type is not None:
+            branch_match = match_type_entry(TYPES, query.type)
+            if branch_match is not None:
+                selected_branches = [branch_match]
+                is_branch_filter = branch_match[0] in {"Legislativo", "Executivo"}
+            else:
+                branch_names = _NORM_TYPE_BRANCHES.get(
+                    normalize_search_text(query.type)
+                )
+                if branch_names is None:
+                    return
+                selected_branches = [(name, TYPES[name]) for name in branch_names]
+        else:
+            selected_branches = list(TYPES.items())
+
+        check_query = replace(query, type=None) if is_branch_filter else query
+        yielded = 0
+        for year in query.year_range(self.years):
+            for branch_name, branch_path in selected_branches:
+                try:
+                    async for raw_ref in self.list_type(year, branch_name, branch_path):
+                        ref = dict(raw_ref)
+                        ref.setdefault("year", year)
+                        if isinstance(ref.get("title"), str):
+                            ref["title"] = clean_title(ref["title"])
+                            if not ref.get("constitution"):
+                                try:
+                                    ref["type"] = self._infer_type(ref["title"])
+                                except ValueError:
+                                    pass
+                        if not matches_query(ref, check_query):
+                            continue
+                        yield ref
+                        yielded += 1
+                        if query.limit is not None and yielded >= query.limit:
+                            return
+                except Exception as exc:
+                    await self._report_search_error(
+                        {"year": year, "type": branch_name}, exc, on_error
+                    )

@@ -15,10 +15,12 @@ from legisbr.core.convert import (
     detect_extension,
     infer_type_by_prefix,
     is_pdf,
+    sniff_extension,
     valid_markdown,
     wrap_html,
 )
 from legisbr.core.document import Document
+from legisbr.core.http import Response
 from legisbr.core.pdf import slice_pdf_pages
 from legisbr.core.scraper import DEFAULT_VALID_SITUATION, BaseScraper
 
@@ -138,8 +140,10 @@ class DFSinjScraper(BaseScraper):
     4. **diary PDF slice** (``BaixarArquivoDiario.aspx``) — for scanned/image PDFs.
     5. **generic html-to-markdown** from the ``/arquivo`` body.
 
-    For **PDF** documents: step 1 is skipped (the download URL would trigger a
-    binary PDF download, not an HTML page); starts from the text endpoint.
+    For **PDF** documents: steps 1 and 2 are skipped up front because
+    ``TextoArquivoNorma.aspx`` returns HTML wrappers rather than PDF bytes;
+    binary PDF from ``/arquivo`` and diary slices is preferred, falling back
+    to ``TextoArquivoNorma.aspx`` HTML only as a strict last resort.
 
     Raw content is saved as **HTML bytes** (``.html``) fetched directly via aiohttp.
 
@@ -452,7 +456,7 @@ class DFSinjScraper(BaseScraper):
         resolved_base_url = base_url or doc_info.get("document_url") or self.base_url
         self._remove_summary_element(norm_text_tag, doc_info.get("summary", ""))
         has_block_tags = norm_text_tag.find(self._BLOCK_TAGS) is not None
-        if has_block_tags:
+        if has_block_tags or norm_text_tag.find("img") is not None:
             cleaned_tag = clean_norm_soup(
                 norm_text_tag,
                 remove_disclaimers=True,
@@ -545,8 +549,7 @@ class DFSinjScraper(BaseScraper):
     async def _fetch_details_json(self, ch_norma: str) -> dict:
         details_url = self._build_details_url(self.base_url, ch_norma)
         result = await self.http.request(details_url)
-        body, _resp = (result.content, result)
-        html = body.decode("utf-8", errors="replace")
+        html = result.text
         match = re.search(
             "json_norma\\s*=\\s*(\\{.*?\\});\\s*var\\s+highlight", html, flags=re.DOTALL
         )
@@ -576,6 +579,8 @@ class DFSinjScraper(BaseScraper):
     async def _fetch_diary_pdf_fallback(
         self, doc: dict
     ) -> tuple[str, bytes, str, str] | None:
+        if doc.get("_has_fontes") is False:
+            return None
         ch_norma = str(doc.get("ch_norma") or "")
         if not ch_norma:
             return None
@@ -587,7 +592,9 @@ class DFSinjScraper(BaseScraper):
                 continue
             diary_url = self._build_diary_url(self.base_url, diary_file_id)
             result = await self.http.request(diary_url)
-            pdf_bytes, _resp = (result.content, result)
+            pdf_bytes = result.content
+            if not is_pdf(pdf_bytes, result.content_type):
+                continue
             page_numbers = self._parse_diary_pages(
                 str((source or {}).get("nr_pagina") or "")
             )
@@ -596,16 +603,16 @@ class DFSinjScraper(BaseScraper):
             )
             text_markdown = await bytes_to_markdown(
                 pdf_slice,
-                "",
-                self.base_url,
+                result.content_type or "application/pdf",
+                diary_url,
                 self.http,
                 self.ocr,
                 pdf_executor=self.pdf_executor,
                 pdf_workers=self.pdf_workers,
             )
             text_markdown = self._clean_pdf_fallback_text(text_markdown, doc)
-            valid, _ = valid_markdown(text_markdown)
-            if valid:
+            usable, _ = self._check_markdown(text_markdown)
+            if usable:
                 return (text_markdown, pdf_slice, ".pdf", diary_url)
         return None
 
@@ -627,6 +634,10 @@ class DFSinjScraper(BaseScraper):
             norm_type = (
                 item_info.get("nm_tipo_norma") or ""
             ).strip() or self._infer_norm_type(title)
+            try:
+                file_size = int(file_info.get("filesize") or 0)
+            except (TypeError, ValueError):
+                file_size = 0
             docs.append(
                 {
                     "title": title,
@@ -634,23 +645,33 @@ class DFSinjScraper(BaseScraper):
                     "date": item_info.get("dt_assinatura", ""),
                     "number": item_info.get("nr_norma", ""),
                     "type": norm_type,
-                    "situation": item_info.get("nm_situacao", "").strip(),
+                    "situation": (item_info.get("nm_situacao") or "").strip(),
                     "document_url": fallback_url,
                     "file_id": file_info.get("id_file") or "",
                     "file_name": file_info.get("filename") or "",
                     "file_mimetype": file_info.get("mimetype") or "",
                     "ch_norma": ch_norma,
+                    "_has_fontes": bool(item_info.get("fontes")),
+                    "_file_size": file_size,
                 }
             )
+        docs.sort(
+            key=lambda d: (
+                (0, -int(d.get("_file_size") or 0))
+                if str(d.get("file_name") or "").lower().endswith(".pdf")
+                else (1, 0)
+            )
+        )
         total = int(data["iTotalDisplayRecords"])
         return (docs, total)
 
     async def setup(self) -> None:
-        """Visit the SINJ main page to establish an ASP.NET session cookie.
+        """No-op: SINJ serves search and norm endpoints without a session cookie.
 
-        The SINJ datatable API returns empty results without a valid session.
+        Running cookieless avoids IIS's per-session ASP.NET write lock that
+        otherwise serializes concurrent fetches on a single ``ASP.NET_SessionId``.
         """
-        await self.http.request(f"{self.base_url}/")
+        return
 
     @classmethod
     def _check_markdown(cls, text_markdown: str) -> tuple[bool, str]:
@@ -709,8 +730,8 @@ class DFSinjScraper(BaseScraper):
         result = await self.http.request(download_url, ok_statuses=(404,))
         if result.status == 404:
             return _ATTEMPT_FAILED
-        body, _resp = (result.content, result)
-        soup = BeautifulSoup(body, "lxml")
+        body = result.content
+        soup = result.soup()
         self._check_maintenance(soup)
         text_markdown = await self._extract_html_markdown(
             soup, doc, base_url=download_url
@@ -725,7 +746,12 @@ class DFSinjScraper(BaseScraper):
         return Document(**doc)
 
     async def _try_text_endpoint(
-        self, doc: dict, text_url: str, html_doc_url: str, pdf_file: bool, file_id: str
+        self,
+        doc: dict,
+        text_url: str,
+        html_doc_url: str,
+        pdf_file: bool,
+        file_id: str,
     ) -> dict | None:
         """Attempt 2: fetch the compiled text endpoint.
 
@@ -739,13 +765,13 @@ class DFSinjScraper(BaseScraper):
         result = await self.http.request(text_url, ok_statuses=(404,))
         if result.status == 404:
             return _ATTEMPT_FAILED
-        body, _resp = (result.content, result)
+        body = result.content
         if pdf_file:
-            if not is_pdf(body, ""):
+            if not is_pdf(body, result.content_type):
                 return _ATTEMPT_FAILED
             text_markdown = await bytes_to_markdown(
                 body,
-                "",
+                result.content_type or "application/pdf",
                 text_url,
                 self.http,
                 self.ocr,
@@ -761,7 +787,7 @@ class DFSinjScraper(BaseScraper):
             doc["raw"] = body
             doc["raw_ext"] = ".pdf"
             return Document(**doc)
-        soup = BeautifulSoup(body, "lxml")
+        soup = result.soup()
         self._check_maintenance(soup)
         text_markdown = await self._extract_html_markdown(soup, doc, base_url=text_url)
         usable, _ = self._check_markdown(text_markdown)
@@ -784,7 +810,7 @@ class DFSinjScraper(BaseScraper):
         """Attempts 3b+4 (PDF): direct PDF conversion then diary fallback."""
         text_markdown = await bytes_to_markdown(
             body,
-            "",
+            content_type or "application/pdf",
             fallback_url,
             self.http,
             self.ocr,
@@ -797,7 +823,9 @@ class DFSinjScraper(BaseScraper):
             doc["text_markdown"] = text_markdown
             doc["document_url"] = fallback_url
             doc["raw"] = body
-            doc["raw_ext"] = detect_extension(content_type, filename)
+            doc["raw_ext"] = sniff_extension(body) or detect_extension(
+                content_type, filename
+            )
             return Document(**doc)
         diary_fallback = await self._fetch_diary_pdf_fallback(doc)
         if diary_fallback is not None:
@@ -816,9 +844,14 @@ class DFSinjScraper(BaseScraper):
         filename: str | None,
         content_type: str,
         fallback_url: str,
+        *,
+        soup: BeautifulSoup | None = None,
     ) -> dict | None:
         """Attempts 3–5 (HTML): HTML extraction, diary PDF, generic markdown."""
-        soup = BeautifulSoup(body, "lxml")
+        if soup is None:
+            soup = Response(
+                fallback_url, 200, {"Content-Type": content_type}, body
+            ).soup()
         self._check_maintenance(soup)
         text_markdown = await self._extract_html_markdown(
             soup, doc, base_url=fallback_url
@@ -840,7 +873,7 @@ class DFSinjScraper(BaseScraper):
             return Document(**doc)
         text_markdown = await bytes_to_markdown(
             body,
-            "",
+            content_type,
             fallback_url,
             self.http,
             self.ocr,
@@ -853,7 +886,27 @@ class DFSinjScraper(BaseScraper):
         doc["text_markdown"] = text_markdown
         doc["document_url"] = fallback_url
         doc["raw"] = body
-        doc["raw_ext"] = detect_extension(content_type, filename)
+        doc["raw_ext"] = sniff_extension(body) or detect_extension(
+            content_type, filename
+        )
+        return Document(**doc)
+
+    async def _try_text_html_last_resort(
+        self, doc: dict, text_url: str, response: Response
+    ) -> Document | None:
+        """Strict last-resort HTML extraction from TextoArquivoNorma when PDF paths fail."""
+        soup = response.soup()
+        if self._is_maintenance_soup(soup):
+            return None
+        text_markdown = await self._extract_html_markdown(soup, doc, base_url=text_url)
+        usable, _ = self._check_markdown(text_markdown)
+        if not usable:
+            return None
+        doc = dict(doc)
+        doc["text_markdown"] = text_markdown
+        doc["document_url"] = text_url
+        doc["raw"] = response.content
+        doc["raw_ext"] = ".html"
         return Document(**doc)
 
     async def fetch(self, doc_info: dict) -> Document | None:
@@ -867,7 +920,9 @@ class DFSinjScraper(BaseScraper):
           5. Generic markdown conversion from ``/arquivo`` body
 
         For **PDF** files (``file_name`` ends with ``.pdf``):
-          Attempt 1 is skipped; starts from the text endpoint.
+          Attempts 1 and 2 are skipped up front; binary PDF from ``/arquivo``
+          and diary slice is preferred, falling back to ``TextoArquivoNorma``
+          HTML only as a strict last resort when both binary paths fail.
         """
         doc, title, fallback_url, text_url, download_url, pdf_file, file_id = (
             self._resolve_doc_urls(doc_info)
@@ -877,21 +932,38 @@ class DFSinjScraper(BaseScraper):
             if result is not _ATTEMPT_FAILED:
                 return result
             html_doc_url = download_url or text_url
-            result = await self._try_text_endpoint(
-                doc, text_url, html_doc_url, pdf_file, file_id
-            )
-            if result is not _ATTEMPT_FAILED:
-                return result
-            fetch_result = await self.http.request(fallback_url)
-            body, resp = (fetch_result.content, fetch_result)
-            filename, content_type = (resp.filename, resp.content_type)
-            if is_pdf(body, content_type):
-                return await self._try_raw_pdf_path(
-                    doc, body, filename, content_type, fallback_url
+            if not pdf_file:
+                result = await self._try_text_endpoint(
+                    doc, text_url, html_doc_url, pdf_file, file_id
                 )
-            return await self._try_raw_html_path(
-                doc, body, filename, content_type, fallback_url
-            )
+                if result is not _ATTEMPT_FAILED:
+                    return result
+            try:
+                fetch_result = await self.http.request(fallback_url)
+                body, resp = (fetch_result.content, fetch_result)
+                filename, content_type = (resp.filename, resp.content_type)
+                if is_pdf(body, content_type):
+                    return await self._try_raw_pdf_path(
+                        doc, body, filename, content_type, fallback_url
+                    )
+                return await self._try_raw_html_path(
+                    doc, body, filename, content_type, fallback_url, soup=resp.soup()
+                )
+            except Exception:
+                if pdf_file and file_id and text_url:
+                    try:
+                        text_resp = await self.http.request(
+                            text_url, ok_statuses=(404,)
+                        )
+                    except Exception:
+                        text_resp = None
+                    if text_resp is not None and text_resp.status != 404:
+                        fallback_doc = await self._try_text_html_last_resort(
+                            doc, text_url, text_resp
+                        )
+                        if fallback_doc is not None:
+                            return fallback_doc
+                raise
         except Exception as exc:
             logger.error(f"Error getting document data for {fallback_url}: {exc}")
             raise ValueError(str(exc)) from exc

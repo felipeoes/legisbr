@@ -479,3 +479,131 @@ class TestFetchFormattingAndEmenta:
                 }
             )
         assert exc_info.value.__cause__ is root_exc
+
+
+class TestCamaraRegressions:
+    def test_alvara_and_all_types_urls_are_properly_encoded(self):
+        scraper = build_unit_scraper()
+        assert TYPES["Alvará"] == "Alvar%C3%A1"
+        for val in TYPES.values():
+            url = scraper._format_search_url("2024", val)
+            assert url.isascii(), f"Non-ASCII URL for {val!r}: {url}"
+            assert "%25" not in url, f"Double-encoded URL for {val!r}: {url}"
+
+    def test_extract_total_results_strips_thousands_dots(self):
+        soup = BeautifulSoup(
+            '<div class="busca-info__resultado busca-info__resultado--informado">Foram encontrados 1.234</div>',
+            "lxml",
+        )
+        assert CamaraDepScraper._extract_total_results(soup) == 1234
+
+    @pytest.mark.asyncio
+    async def test_collect_by_date_range_raises_when_sub_total_none(self):
+        from datetime import date
+
+        scraper = build_unit_scraper()
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_response("<html><body>Erro</body></html>")
+        )
+        with pytest.raises(ValueError, match="result count"):
+            await scraper._collect_by_date_range(
+                2020, "", date(2020, 1, 1), date(2020, 1, 31)
+            )
+
+    @pytest.mark.asyncio
+    async def test_relative_hrefs_resolved_and_document_url_fallback(self):
+        scraper = build_unit_scraper()
+        listing_soup = BeautifulSoup(
+            '<ul><li class="busca-resultados__item">'
+            '<h3 class="busca-resultados__cabecalho">'
+            '<a href="/legin/fed/lei/2020/lei-1.html">Lei nº 1</a>'
+            "</h3></li></ul>",
+            "lxml",
+        )
+        docs = scraper._parse_listing_page_documents(listing_soup)
+        assert (
+            docs[0]["metadata_url"]
+            == "https://www.camara.leg.br/legin/fed/lei/2020/lei-1.html"
+        )
+
+        export_soup = BeautifulSoup(
+            '<div id="impressaoPDF"><ul><li><a href="/legin/fed/lei/2020/lei-2.html">Lei nº 2</a></li></ul></div>',
+            "lxml",
+        )
+        edocs = scraper._parse_export_documents(export_soup)
+        assert (
+            edocs[0]["metadata_url"]
+            == "https://www.camara.leg.br/legin/fed/lei/2020/lei-2.html"
+        )
+
+        # Fallback to document_url in _get_document_text_link when metadata_url is omitted
+        meta_url = "https://www2.camara.leg.br/legin/fed/lei/2020/lei-1-norma.html"
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_response(
+                '<div class="sessao"><a href="lei-1-publicacaooriginal.html">Texto - Publicação Original</a></div>'
+            )
+        )
+        resolved = await scraper._get_document_text_link(
+            {"title": "Lei nº 1", "document_url": meta_url}, "Lei Ordinária"
+        )
+        scraper.http.request.assert_awaited_once_with(meta_url)
+        assert (
+            resolved["document_url"]
+            == "https://www2.camara.leg.br/legin/fed/lei/2020/lei-1-publicacaooriginal.html"
+        )
+
+    @pytest.mark.asyncio
+    async def test_search_refs_dedupes_normalizes_number_and_prefers_url_year(self):
+        from urllib.parse import parse_qs, urlsplit
+
+        from legisbr.core.query import Query
+
+        scraper = build_unit_scraper()
+        assert (
+            CamaraDepScraper._extract_year_from_ref(
+                {
+                    "title": "Lei nº 14.133, altera norma de 2024",
+                    "metadata_url": "https://www2.camara.leg.br/legin/fed/lei/2021/lei-14133.html",
+                }
+            )
+            == 2021
+        )
+
+        page1 = """
+        <html><body>
+          <div class="busca-info__resultado busca-info__resultado--informado">Mostrando 1-20 de 25</div>
+          <ul>
+            <li class="busca-resultados__item">
+              <h3 class="busca-resultados__cabecalho">
+                <a href="https://www2.camara.leg.br/legin/fed/lei/2021/lei-14133.html">Lei nº 14.133, de 2021</a>
+              </h3>
+            </li>
+          </ul>
+        </body></html>
+        """
+        page2 = """
+        <html><body>
+          <ul>
+            <li class="busca-resultados__item">
+              <h3 class="busca-resultados__cabecalho">
+                <a href="https://www2.camara.leg.br/legin/fed/lei/2021/lei-14133.html">Lei nº 14.133, de 2021</a>
+              </h3>
+            </li>
+          </ul>
+        </body></html>
+        """
+        scraper.http.request = AsyncMock(
+            side_effect=[make_mock_response(page1), make_mock_response(page2)]
+        )
+        refs = [
+            r
+            async for r in scraper.search_refs(
+                Query(years=2021, number="14.133", limit=10), strict_native=True
+            )
+        ]
+        assert len(refs) == 1
+        qs = parse_qs(
+            urlsplit(scraper.http.request.await_args_list[0].args[0]).query,
+            keep_blank_values=True,
+        )
+        assert qs["numero"] == ["14133"]

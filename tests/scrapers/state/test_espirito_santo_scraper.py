@@ -7,13 +7,16 @@ from unittest.mock import AsyncMock
 
 import pytest
 from bs4 import BeautifulSoup
-from conftest import make_mock_response, make_scraper
+from conftest import make_mock_json_response, make_mock_response, make_scraper
 from parser_assertions import (
     ScraperClassTests,
     SituationsConstantTests,
     TypesConstantTests,
 )
 
+from legisbr.core.http import HttpError
+from legisbr.core.query import Query, SearchCapabilities
+from legisbr.core.scraper import DEFAULT_INVALID_SITUATION, DEFAULT_VALID_SITUATION
 from legisbr.scrapers.states.es import (
     _AUTH_FOOTER_RE,
     _DISCLAIMER_RE,
@@ -23,6 +26,7 @@ from legisbr.scrapers.states.es import (
     VALID_SITUATIONS,
     ESAlesScraper,
     _clean_markdown,
+    _strip_decorative_crest_images,
 )
 
 _DIGITAL_SIGNATURE_RE = _AUTH_FOOTER_RE
@@ -53,20 +57,31 @@ def _make_listing_html(items: int = 2, has_next: bool = True) -> bytes:
 
 class TestTypesConstant(TypesConstantTests):
     TYPES = TYPES
-    EXPECTED_COUNT = 13
+    EXPECTED_COUNT = 15
     REQUIRED_KEYS = {
         "Lei Ordinária",
         "Lei Complementar",
         "Decreto Executivo",
         "Constituição Estadual",
+        "Decreto-R",
+        "Decreto-S",
     }
-    REQUIRE_INT_VALUES = True
+    REQUIRE_INT_VALUES = False
 
     def test_lei_ordinaria_id(self):
         assert TYPES["Lei Ordinária"] == 3
 
     def test_lei_complementar_id(self):
         assert TYPES["Lei Complementar"] == 4
+
+    def test_capabilities_declare_full_native_search(self):
+        assert ESAlesScraper.capabilities == SearchCapabilities(
+            native_year=True,
+            native_type=True,
+            native_number=True,
+            native_situation=True,
+            native_text=True,
+        )
 
 
 class TestSituationsConstant(SituationsConstantTests):
@@ -583,3 +598,548 @@ class TestFetchHtmlAndPdf:
         assert "Altera o limite entre" not in doc.text_markdown
         assert "não substitui" not in doc.text_markdown
         assert "data:image/jpeg;base64," in doc.text_markdown
+
+    @pytest.mark.asyncio
+    async def test_parse_docs_emits_type_and_handles_uppercase_docx_and_missing_href(
+        self,
+    ):
+        scraper = _make_scraper()
+        html = (
+            b'<html><body><div class="kt-portlet__body">'
+            b'<div class="kt-widget5__item">'
+            b'<a class="kt-widget5__title">Lei Ordin\xc3\xa1ria\n001/2010</a>'
+            b'<a class="btn btn-label-info" href="/doc.DOCX">DOCX</a>'
+            b"</div>"
+            b'<div class="kt-widget5__item">'
+            b'<a class="kt-widget5__title">Lei Ordin\xc3\xa1ria\n002/2010</a>'
+            b'<a class="btn btn-label-info">Sem href</a>'
+            b"</div>"
+            b'<div class="kt-widget5__item">'
+            b'<a class="kt-widget5__title">Lei Ordin\xc3\xa1ria\n003/2010</a>'
+            b'<a class="btn btn-label-info" href="/pdf/lei3.pdf">PDF</a>'
+            b"</div>"
+            b"</div></body></html>"
+        )
+        docs = scraper._parse_docs_from_soup(BeautifulSoup(html, "lxml"))
+        assert len(docs) == 1
+        assert docs[0]["type"] == "Lei Ordinária"
+        assert docs[0]["norm_type"] == "Lei Ordinária"
+
+    @pytest.mark.asyncio
+    async def test_list_documents_raises_on_pagination_cycle_and_missing_state_value(
+        self,
+    ):
+        scraper = _make_scraper()
+        repeating = make_mock_response(_make_listing_html(2, has_next=True))
+
+        async def route(url: str, **_kwargs):
+            if "conteudo.seg.es.gov.br" in url:
+                return make_mock_response("", status=404)
+            return repeating
+
+        scraper.http.request = AsyncMock(side_effect=route)
+        with pytest.raises(ValueError, match="Pagination did not advance"):
+            _ = [r async for r in scraper.list_documents(2010)]
+
+        # Missing value attribute on __VIEWSTATE should return None rather than KeyError
+        no_val = make_mock_response(
+            '<html><body><input id="__VIEWSTATE" /><input id="__EVENTVALIDATION" /></body></html>'
+        )
+        scraper.http.request = AsyncMock(return_value=no_val)
+        _, vs, ev = await scraper._fetch_state_page("https://example.org")
+        assert vs is None and ev is None
+
+    @pytest.mark.asyncio
+    async def test_fetch_falls_back_to_document_url_and_reads_type(self):
+        scraper = _make_scraper()
+        url = "https://www3.al.es.gov.br/Arquivo/Documents/legislacao/html/lei1.html"
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_response(
+                "<p>Art. 1º Texto da norma estadual capixaba com conteúdo válido para conversão.</p>"
+            )
+        )
+        doc = await scraper.fetch(
+            {
+                "year": 2024,
+                "title": "Lei Ordinária 1/2024",
+                "type": "Lei Ordinária",
+                "situation": "Em Vigor",
+                "summary": "",
+                "document_url": url,
+            }
+        )
+        assert doc is not None
+        assert doc.type == "Lei Ordinária"
+        assert doc.document_url == url
+
+    def test_strip_decorative_crest_images_ignores_vml_comments_strips_spacers_keeps_annex(
+        self,
+    ):
+        vml_comment = "<!--[if gte vml 1]>" + ("<v:shape/>" * 2500) + "<![endif]-->"
+        body_text = "Art. 1º " + (
+            "Disposição legal estadual com conteúdo relevante. " * 6
+        )
+        html = (
+            "<html><body>"
+            f"{vml_comment}"
+            '<p><img src="LEI1_arquivos/image001.jpg" width="82" height="99"/></p>'
+            f"<p>{body_text}</p>"
+            '<p><img src="LEI1_arquivos/spacer1.gif" width="1" height="1"/></p>'
+            '<p><img src="LEI1_arquivos/spacer3.gif" width="3" height="3"/></p>'
+            '<p><img src="LEI1_arquivos/diagram.png" width="60" height="60"/></p>'
+            '<p><img src="LEI1_arquivos/mapa.jpg" width="400" height="300"/></p>'
+            "</body></html>"
+        )
+        soup = BeautifulSoup(html, "lxml")
+        _strip_decorative_crest_images(soup)
+        remaining_srcs = [img.get("src") for img in soup.find_all("img")]
+        assert "LEI1_arquivos/image001.jpg" not in remaining_srcs
+        assert "LEI1_arquivos/spacer1.gif" not in remaining_srcs
+        assert "LEI1_arquivos/spacer3.gif" not in remaining_srcs
+        assert "LEI1_arquivos/diagram.png" in remaining_srcs
+        assert "LEI1_arquivos/mapa.jpg" in remaining_srcs
+
+
+def _make_conslegis_item(
+    num_year: str = "00005914/2025",
+    tipo: str = "DECRETO-R",
+    descricao: str = "Dispõe sobre organização administrativa estadual.",
+    links: list[dict] | None = None,
+    publicacao: str = "2025-01-06T00:00:00",
+    autoria: str | None = "Governador do Estado",
+) -> dict:
+    if links is None:
+        links = [
+            {
+                "texto": "Arquivo Original",
+                "uriDestino": f"https://conteudo.seg.es.gov.br/APINormas/AtoNormativo/{num_year.split('/')[0]}",
+            }
+        ]
+    return {
+        "numeroAnoAtoNormativo": num_year,
+        "tipoAtoNormativo": tipo,
+        "autoriaAtoNormativo": autoria,
+        "publicacao": publicacao,
+        "descricao": descricao,
+        "links": links,
+    }
+
+
+class TestConslegisHybrid:
+    async def test_list_documents_merges_ales_and_conslegis_zero_loss_without_duplicates(
+        self,
+    ):
+        scraper = _make_scraper()
+        ales_html = (
+            b"<html><body>"
+            b'<input type="hidden" id="__VIEWSTATE" value="vs1" />'
+            b'<input type="hidden" id="__EVENTVALIDATION" value="ev1" />'
+            b'<div class="kt-portlet__body">'
+            b'  <div class="kt-widget5__item">'
+            b'    <a class="kt-widget5__title">Lei Ordin\xc3\xa1ria\n12.001/2025</a>'
+            b'    <a class="kt-widget5__desc">Lei presente na ALES.</a>'
+            b'    <div class="kt-widget5__info"><span class="kt-font-info">10/01/2025</span><span class="kt-font-info">Em Vigor</span></div>'
+            b'    <a class="btn btn-label-info" href="/Arquivo/Documents/legislacao/html/LEI12001.html">Texto</a>'
+            b"  </div>"
+            b'  <div class="kt-widget5__item">'
+            b'    <a class="kt-widget5__title">Ato Administrativo\n005/2025</a>'
+            b'    <a class="kt-widget5__desc">Ato administrativo preservado.</a>'
+            b'    <div class="kt-widget5__info"><span class="kt-font-info">12/01/2025</span><span class="kt-font-info">Em Vigor</span></div>'
+            b'    <a class="btn btn-label-info" href="/Arquivo/Documents/legislacao/image/ato5.pdf">Texto</a>'
+            b"  </div>"
+            b"</div>"
+            b'<a id="ContentPlaceHolder1_lbNext" class="aspNetDisabled" href="#">Pr\xc3\xb3xima</a>'
+            b"</body></html>"
+        )
+
+        async def route(url: str, **kwargs):
+            if "www3.al.es.gov.br" in url:
+                return make_mock_response(ales_html)
+            assert url == "https://conteudo.seg.es.gov.br/APINormas/Buscar"
+            assert kwargs["ok_statuses"] == (400, 404)
+            tipo = kwargs["json"]["tipoAtoNormativo"]
+            if tipo == 1:
+                return make_mock_json_response(
+                    [
+                        _make_conslegis_item(
+                            "00005914/2025",
+                            "DECRETO-R",
+                            links=[
+                                {
+                                    "texto": "Arquivo Original",
+                                    "uriDestino": "https://conteudo.seg.es.gov.br/APINormas/AtoNormativo/100",
+                                },
+                                {
+                                    "texto": "Documento Revisado",
+                                    "uriDestino": "https://conteudo.seg.es.gov.br/APINormas/AtoNormativo/101",
+                                },
+                            ],
+                        )
+                    ]
+                )
+            if tipo == 2:
+                return make_mock_json_response(
+                    [
+                        _make_conslegis_item(
+                            "00000166/2025",
+                            "DECRETO-S",
+                            descricao="Abre crédito suplementar. *Revogada pelo Decreto-S nº 200/2025.",
+                        )
+                    ]
+                )
+            if tipo == 3:
+                return make_mock_json_response(
+                    [
+                        _make_conslegis_item(
+                            "00001109/2025",
+                            "LEI COMPLEMENTAR",
+                            descricao="LC faltante na ALES.",
+                        )
+                    ]
+                )
+            if tipo == 4:
+                return make_mock_response(
+                    '"Não foi encontrado ato normativo."',
+                    status=404,
+                    content_type="application/json",
+                )
+            if tipo == 5:
+                return make_mock_json_response(
+                    [
+                        # Duplicate of ALES Lei Ordinária 12.001/2025 -> must be skipped!
+                        _make_conslegis_item("00012001/2025", "LEI ORDINÁRIA"),
+                        # Missing from ALES -> must be yielded!
+                        _make_conslegis_item("00012099/2025", "LEI ORDINÁRIA"),
+                    ]
+                )
+            raise AssertionError(f"Unexpected Conslegis tipo: {tipo}")
+
+        scraper.http.request = AsyncMock(side_effect=route)
+        refs = [ref async for ref in scraper.list_documents(2025)]
+        assert len(refs) == 6
+        # Non-overlap Conslegis executive decrees (1, 2) yield BEFORE ALES so
+        # conteudo.seg.es.gov.br downloads overlap with ALES PDFs.
+        assert refs[0]["type"] == "Decreto-R"
+        assert refs[1]["type"] == "Decreto-S"
+        # ALES docs yield next
+        assert refs[2]["type"] == "Lei Ordinária"
+        assert "LEI12001.html" in refs[2]["document_url"]
+        assert refs[3]["type"] == "Ato Administrativo"
+        # Overlap Conslegis types (3, 4, 5) yield AFTER ALES with dedup intact
+        assert refs[4]["type"] == "Lei Complementar"
+        assert refs[5]["type"] == "Lei Ordinária"
+
+        # Conslegis Decreto-R prefers Documento Revisado link
+        dec_r = refs[0]
+        assert dec_r["_conslegis"] is True
+        assert dec_r["document_url"].endswith("/AtoNormativo/101")
+        assert dec_r["situation"] == DEFAULT_VALID_SITUATION
+
+        # Conslegis Decreto-S infers Revogada from *Revogada note
+        dec_s = refs[1]
+        assert dec_s["situation"] == DEFAULT_INVALID_SITUATION
+
+        # Missing LC 1109/2025 added, duplicate LO 12001/2025 skipped, missing LO 12099/2025 added
+        lc = refs[4]
+        assert "1109" in lc["title"]
+        lo_refs = [r for r in refs if r["type"] == "Lei Ordinária"]
+        assert len(lo_refs) == 2
+        assert any("12099" in r["title"] for r in lo_refs)
+
+    async def test_conslegis_1000_cap_splits_into_monthly_publicacao_windows(self):
+        scraper = _make_scraper()
+        windows_seen: list[tuple[str, str]] = []
+
+        async def route(url: str, **kwargs):
+            payload = kwargs["json"]
+            pub = payload.get("publicacao")
+            if pub is None:
+                return make_mock_response(
+                    '"A consulta retornou mais de 1.000 registros."',
+                    status=400,
+                    content_type="application/json",
+                )
+            windows_seen.append((pub["dataInicioBusca"], pub["dataFimBusca"]))
+            if pub["dataInicioBusca"] == "2024-01-01":
+                return make_mock_json_response(
+                    [_make_conslegis_item("00000001/2024", "DECRETO-S")]
+                )
+            if pub["dataInicioBusca"] == "2024-06-01":
+                return make_mock_json_response(
+                    [_make_conslegis_item("00000500/2024", "DECRETO-S")]
+                )
+            return make_mock_response(
+                '"Não foi encontrado ato normativo."',
+                status=404,
+                content_type="application/json",
+            )
+
+        scraper.http.request = AsyncMock(side_effect=route)
+        items = await scraper._fetch_conslegis_items(2, year=2024)
+        assert len(items) == 2
+        assert ("2024-01-01", "2024-01-31") in windows_seen
+        assert ("2024-02-01", "2024-02-29") in windows_seen
+        assert ("2024-12-01", "2024-12-31") in windows_seen
+
+    async def test_iter_year_refs_narrows_by_types_natively_skipping_unselected(self):
+        scraper = _make_scraper()
+        ales_urls: list[str] = []
+        conslegis_tipos: list[int] = []
+
+        async def route(url: str, **kwargs):
+            if "www3.al.es.gov.br" in url:
+                ales_urls.append(url)
+                return make_mock_response(_make_listing_html(1, has_next=False))
+            conslegis_tipos.append(kwargs["json"]["tipoAtoNormativo"])
+            if kwargs["json"]["tipoAtoNormativo"] == 1:
+                return make_mock_json_response(
+                    [_make_conslegis_item("00005914/2025", "DECRETO-R")]
+                )
+            if kwargs["json"]["tipoAtoNormativo"] == 5:
+                return make_mock_json_response(
+                    [
+                        # Duplicate of ALES Lei Ordinária 001/2010 -> skipped!
+                        _make_conslegis_item("00000001/2025", "LEI ORDINÁRIA"),
+                        # Missing from ALES -> yielded after ALES!
+                        _make_conslegis_item("00000099/2025", "LEI ORDINÁRIA"),
+                    ]
+                )
+            return make_mock_response("", status=404)
+
+        scraper.http.request = AsyncMock(side_effect=route)
+        refs = [
+            ref
+            async for ref in scraper._iter_year_refs(
+                2025, ["Lei Ordinária", "Decreto-R"]
+            )
+        ]
+        assert len(refs) == 3
+        # Non-overlap Decreto-R yields before ALES; overlap Conslegis yields after ALES with dedup.
+        assert refs[0]["type"] == "Decreto-R"
+        assert refs[1]["type"] == "Lei Ordinária"
+        assert refs[1]["document_url"].endswith("/pdf/lei1.pdf")
+        assert refs[2]["type"] == "Lei Ordinária"
+        assert "99" in refs[2]["title"]
+        # ALES was called ONLY with tipo=3 (never unfiltered or Ato Administrativo)
+        assert ales_urls
+        assert all("tipo=3" in u for u in ales_urls)
+        # Conslegis was called ONLY for Decreto-R (1) first, then Lei Ordinária (5) after ALES
+        assert conslegis_tipos == [1, 5]
+
+        # Conslegis-only filter hits ZERO ALES URLs
+        ales_urls.clear()
+        conslegis_tipos.clear()
+        refs2 = [ref async for ref in scraper._iter_year_refs(2025, ["Decreto-R"])]
+        assert len(refs2) == 1
+        assert ales_urls == []
+        assert conslegis_tipos == [1]
+
+    async def test_fetch_conslegis_pdf_via_fetch_pdf_and_cleans_markdown(self):
+        from test_pdf_pipeline import _make_digital_pdf
+
+        scraper = _make_scraper()
+        pdf_bytes = _make_digital_pdf(
+            "DECRETO-R N. 5914/2025 Art. 1 Dispoe sobre transferencia de funcao gratificada no Espirito Santo. "
+            * 5
+        )
+        url = "https://conteudo.seg.es.gov.br/APINormas/AtoNormativo/11860376"
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_response(pdf_bytes, content_type="application/pdf")
+        )
+        doc = await scraper.fetch(
+            {
+                "year": 2025,
+                "title": "Decreto-R nº 5914/2025",
+                "type": "Decreto-R",
+                "situation": DEFAULT_VALID_SITUATION,
+                "summary": "",
+                "document_url": url,
+                "_conslegis": True,
+            }
+        )
+        assert doc is not None
+        assert doc.raw == pdf_bytes
+        assert doc.raw_ext == ".pdf"
+        assert doc.document_url == url
+        assert "5914" in doc.text_markdown
+        assert "_conslegis" not in doc.model_dump()
+
+        # Also works without _conslegis flag when conteudo.seg.es.gov.br is in document_url
+        doc2 = await scraper.fetch(
+            {
+                "year": 2025,
+                "title": "Decreto-R nº 5914/2025",
+                "type": "Decreto-R",
+                "situation": DEFAULT_VALID_SITUATION,
+                "summary": "",
+                "document_url": url,
+            }
+        )
+        assert doc2 is not None and doc2.raw_ext == ".pdf"
+
+    async def test_search_refs_uses_native_ales_params_and_conslegis_deduplicated(
+        self,
+    ):
+        scraper = _make_scraper()
+        ales_html = (
+            b"<html><body>"
+            b'<input type="hidden" id="__VIEWSTATE" value="vs1" />'
+            b'<input type="hidden" id="__EVENTVALIDATION" value="ev1" />'
+            b'<div class="kt-portlet__body">'
+            b'  <div class="kt-widget5__item">'
+            b'    <a class="kt-widget5__title">Lei Ordin\xc3\xa1ria\n12.000/2024</a>'
+            b'    <a class="kt-widget5__desc">Disp\xc3\xb5e sobre educa\xc3\xa7\xc3\xa3o estadual.</a>'
+            b'    <div class="kt-widget5__info"><span class="kt-font-info">05/03/2024</span><span class="kt-font-info">Em Vigor</span></div>'
+            b'    <a class="btn btn-label-info" href="/Arquivo/Documents/legislacao/html/LEI12000.html">Texto</a>'
+            b"  </div>"
+            b"</div>"
+            b'<a id="ContentPlaceHolder1_lbNext" class="aspNetDisabled" href="#">Pr\xc3\xb3xima</a>'
+            b"</body></html>"
+        )
+        seen_ales_urls: list[str] = []
+        seen_conslegis_payloads: list[dict] = []
+
+        async def route(url: str, **kwargs):
+            if "www3.al.es.gov.br" in url:
+                seen_ales_urls.append(url)
+                return make_mock_response(ales_html)
+            seen_conslegis_payloads.append(kwargs["json"])
+            return make_mock_json_response(
+                [
+                    # Duplicate of ALES 12.000/2024 -> deduped!
+                    _make_conslegis_item(
+                        "00012000/2024",
+                        "LEI ORDINÁRIA",
+                        descricao="Dispõe sobre educação estadual.",
+                    ),
+                ]
+            )
+
+        scraper.http.request = AsyncMock(side_effect=route)
+        refs = [
+            ref
+            async for ref in scraper.search_refs(
+                Query(
+                    years=2024,
+                    type="Lei Ordinária",
+                    number="12.000",
+                    situation="Em Vigor",
+                    text="educação",
+                ),
+                strict_native=True,
+            )
+        ]
+        assert len(refs) == 1
+        assert "LEI12000.html" in refs[0]["document_url"]
+        assert len(seen_ales_urls) == 1
+        u = seen_ales_urls[0]
+        assert "ano=2024" in u
+        assert "tipo=3" in u
+        assert "numero=12000" in u
+        assert "situacao=2" in u
+        assert "termo=educa" in u
+        assert "interno=1" in u
+        assert seen_conslegis_payloads == [
+            {
+                "numeroAtoNormativo": 12000,
+                "anoAtoNormativo": 2024,
+                "tipoAtoNormativo": 5,
+                "publicacao": None,
+                "descricao": "educação",
+            }
+        ]
+
+    async def test_search_refs_conslegis_only_type_and_error_reporting(self):
+        scraper = _make_scraper()
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_json_response(
+                [
+                    _make_conslegis_item(
+                        "00005914/2025",
+                        "DECRETO-R",
+                        descricao="Dispõe sobre função gratificada.",
+                    )
+                ]
+            )
+        )
+        refs = [
+            ref
+            async for ref in scraper.search_refs(
+                Query(years=2025, type="Decreto-R", number="5914"),
+                strict_native=True,
+            )
+        ]
+        assert len(refs) == 1
+        assert refs[0]["type"] == "Decreto-R"
+        assert refs[0]["_conslegis"] is True
+        scraper.http.request.assert_awaited_once()
+
+        # Errors are routed to on_error without raising out of search_refs
+        scraper2 = _make_scraper()
+        scraper2.http.request = AsyncMock(
+            side_effect=HttpError(
+                "https://conteudo.seg.es.gov.br/APINormas/Buscar", 503, "down"
+            )
+        )
+        errors: list[Exception] = []
+        refs2 = [
+            ref
+            async for ref in scraper2.search_refs(
+                Query(years=2025, type="Decreto-R"),
+                strict_native=True,
+                on_error=lambda _r, exc: errors.append(exc),
+            )
+        ]
+        assert refs2 == []
+        assert len(errors) == 1
+        assert isinstance(errors[0], HttpError)
+
+    async def test_conslegis_non_cap_400_raises_and_run_isolates_type_errors(self):
+        scraper = _make_scraper()
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_response("Bad request payload", status=400)
+        )
+        with pytest.raises(ValueError, match="HTTP 400"):
+            await scraper._fetch_conslegis_items(1, year=2025)
+
+        # During run(), one failing Conslegis type records an error without blocking other types.
+        from legisbr.core.store import Store
+
+        scraper2 = _make_scraper(
+            store=Store(":memory:", save_raw=False),
+            years=range(2025, 2026),
+            workers=1,
+        )
+        ales_empty = _make_listing_html(0, has_next=False)
+
+        async def route(url: str, **kwargs):
+            if "www3.al.es.gov.br" in url:
+                return make_mock_response(ales_empty)
+            tipo = kwargs["json"]["tipoAtoNormativo"]
+            if tipo == 1:
+                raise HttpError(url, 503, "Conslegis Decreto-R down")
+            if tipo == 2:
+                return make_mock_json_response(
+                    [_make_conslegis_item("00000100/2025", "DECRETO-S")]
+                )
+            return make_mock_response("", status=404)
+
+        scraper2.http.request = AsyncMock(side_effect=route)
+        from test_pdf_pipeline import _make_digital_pdf
+
+        pdf_bytes = _make_digital_pdf(
+            "DECRETO-S N. 100/2025 Art. 1 Dispoe sobre credito suplementar no Espirito Santo. "
+            * 5
+        )
+        scraper2.download = AsyncMock(
+            return_value=(
+                "DECRETO-S N. 100/2025 Art. 1 Dispoe sobre credito suplementar no Espirito Santo. "
+                * 2,
+                pdf_bytes,
+                ".pdf",
+            )
+        )
+        async with scraper2.store:
+            result = await scraper2.run()
+            assert result.docs == 1
+            assert result.errors == 1

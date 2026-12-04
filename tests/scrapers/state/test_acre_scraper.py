@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from unittest.mock import AsyncMock
 
 import pytest
@@ -15,7 +14,7 @@ from legisbr.scrapers.states.ac import TYPES, AcreLegisScraper
 
 def _make_scraper(**kwargs) -> AcreLegisScraper:
     """Instantiate AcreLegisScraper with injected dependencies."""
-    return make_scraper(AcreLegisScraper, year_regex=re.compile("\\d{4}"), **kwargs)
+    return make_scraper(AcreLegisScraper, **kwargs)
 
 
 def _listing_html(norm_type_id: str, rows: list[tuple[str, str, str]]) -> str:
@@ -259,3 +258,60 @@ async def test_strips_ementa_prefix_and_unwraps_clear_both_blockquote():
     cleaned = scraper._clean_acre_html(detail)
     assert "<blockquote" not in cleaned
     assert "LEI Nº 2.679, DE 27 DE DEZEMBRO DE 2012" in cleaned
+
+
+class TestAcreRegressions:
+    @pytest.mark.asyncio
+    async def test_extracts_year_not_four_digit_law_number_and_uses_direct_tds(self):
+        scraper = _make_scraper()
+        html = (
+            '<html><body><div id="lei_ordinarias"><table>'
+            '<tr class="visaoQuadrosTr">'
+            '<td><table><tr><td>nested</td></tr></table><a href="/detalhar/1">Lei nº 1234/2020</a></td>'
+            "<td>Ementa: Resumo real.</td>"
+            "</tr>"
+            '<tr class="visaoQuadrosTr"><td>Sem link</td><td>Ignorada</td></tr>'
+            '<tr class="visaoQuadrosTr"><td><a>Sem href</a></td><td>Ignorada</td></tr>'
+            "</table></div></body></html>"
+        )
+        docs = await scraper._get_docs_links(
+            BeautifulSoup(html, "lxml"), "lei_ordinarias"
+        )
+        assert len(docs) == 1
+        assert docs[0]["year"] == "2020"
+        assert docs[0]["summary"] == "Resumo real."
+
+    @pytest.mark.asyncio
+    async def test_raises_on_missing_container_or_table(self):
+        scraper = _make_scraper()
+        with pytest.raises(ValueError, match="container"):
+            await scraper._get_docs_links(
+                BeautifulSoup("<html><body></body></html>", "lxml"), "lei_ordinarias"
+            )
+        with pytest.raises(ValueError, match="table"):
+            await scraper._get_docs_links(
+                BeautifulSoup(
+                    '<html><body><div id="lei_ordinarias"></div></body></html>', "lxml"
+                ),
+                "lei_ordinarias",
+            )
+
+    def test_clean_acre_html_preserves_image_table_and_multirow_data_table(self):
+        scraper = _make_scraper()
+        img_html = (
+            '<html><body><div id="body-law">'
+            '<table><tr><td><img src="mapa.png"/></td></tr></table>'
+            "<p>Art. 1º Texto da lei.</p>"
+            "</div></body></html>"
+        )
+        cleaned_img = scraper._clean_acre_html(BeautifulSoup(img_html, "lxml"))
+        assert "mapa.png" in cleaned_img
+
+        matrix_html = (
+            '<html><body><div id="body-law">'
+            "<table><tr><td></td><th>2024</th></tr><tr><td>Item A</td><td>100</td></tr></table>"
+            "<p>Art. 1º Texto da lei.</p>"
+            "</div></body></html>"
+        )
+        cleaned_matrix = scraper._clean_acre_html(BeautifulSoup(matrix_html, "lxml"))
+        assert "Item A" in cleaned_matrix and "100" in cleaned_matrix

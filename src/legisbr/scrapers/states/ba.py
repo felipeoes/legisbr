@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import re
 from collections.abc import AsyncIterator
+from typing import Any
 from urllib.parse import unquote, urlencode, urljoin
 
 from bs4 import BeautifulSoup, Tag
@@ -13,6 +15,7 @@ from legisbr.core.convert import (
     wrap_html,
 )
 from legisbr.core.document import Document
+from legisbr.core.http import Response
 from legisbr.core.scraper import DEFAULT_VALID_SITUATION, BaseScraper
 
 TYPES = {
@@ -66,8 +69,11 @@ class BahiaLegislaScraper(BaseScraper):
     with the norm text. Category from the detail page overrides the listing type.
     Revogado status is detected via ``span.revogado`` or ``div.alteracao`` text.
 
-    **Rate limit**: capped at 1 rps — the server is unstable and returns frequent
-    HTTP 500 errors at higher rates.
+    **Concurrency**: the server has a hard concurrency cliff at 5 simultaneous
+    uncached requests (6+ return instant HTTP 500). All listing and fetch HTTP
+    requests share a scraper-level ``Semaphore(4)`` cap, while listing queries
+    are additionally capped at ``Semaphore(2)`` (acquired first) so slow Views SQL
+    pages leave 2 slots for fast document fetches.
 
     Year start (earliest on source): 1891
     """
@@ -76,6 +82,8 @@ class BahiaLegislaScraper(BaseScraper):
     types = TYPES
     situations = {}
     base_url = "https://www.legislabahia.ba.gov.br"
+    _MAX_INFLIGHT = 4
+    _MAX_LIST_INFLIGHT = 2
     _REVOGADO_RE = re.compile("\\brevogad[ao]\\b", re.IGNORECASE)
     _REVOGADO_MARKER_RE = re.compile("<REVOGAD[AO]>", re.IGNORECASE)
     _DECORATIVE_RULE_IMG_RE = re.compile(r"DECS\d+.*image\d+\.gif$", re.IGNORECASE)
@@ -94,6 +102,19 @@ class BahiaLegislaScraper(BaseScraper):
         re.IGNORECASE,
     )
     _TRUNCATED_NBSP_RE = re.compile(r"&nbs(?![a-zA-Z0-9;])")
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._inflight = asyncio.Semaphore(
+            min(self._MAX_INFLIGHT, max(1, self.workers))
+        )
+        self._list_sem = asyncio.Semaphore(
+            min(self._MAX_LIST_INFLIGHT, max(1, self.workers))
+        )
+
+    async def _request(self, url: str, **kwargs: Any) -> Response:
+        async with self._inflight:
+            return await self.http.request(url, **kwargs)
 
     def _normalize_type(self, raw_type: str) -> str:
         return normalize_type(raw_type, aliases=_TYPE_LABELS, known_types=self.types)
@@ -287,10 +308,12 @@ class BahiaLegislaScraper(BaseScraper):
     def _get_total_pages(self, soup: BeautifulSoup) -> int:
         pagination = soup.find("ul", class_="pagination js-pager__items")
         if not pagination:
-            # The view header reads "1 - 20 de 1138"; more results than rows needs a pager.
+            # The view header reads "1 - 20 de 1138" or "1 - 20 de 1.138"; more results than rows needs a pager.
             header = soup.find("div", class_="view-header")
-            total = re.search(r"de\s+(\d+)", header.get_text()) if header else None
-            if total and int(total.group(1)) > len(soup.select("tbody tr")):
+            total = re.search(r"de\s+(\d[\d.]*)", header.get_text()) if header else None
+            if total and int(total.group(1).replace(".", "")) > len(
+                soup.select("tbody tr")
+            ):
                 raise ValueError("Listing has more results than rows but no pager")
             return 1
         last_page = 0
@@ -310,7 +333,8 @@ class BahiaLegislaScraper(BaseScraper):
     ) -> list[dict]:
         """Get documents html links from a given search page."""
         if soup is None:
-            soup = (await self.http.request(url)).soup()
+            async with self._list_sem:
+                soup = (await self._request(url)).soup()
         empty = soup.find("td", class_="views-empty")
         if empty and "Nenhum resultado encontrado" in empty.get_text():
             return []
@@ -341,11 +365,13 @@ class BahiaLegislaScraper(BaseScraper):
     async def fetch(self, doc_info: dict) -> Document | None:
         """Get document data from a given document dict."""
         doc_info = dict(doc_info)
-        html_link = doc_info.pop("_html_link")
+        html_link = doc_info.pop("_html_link", None) or doc_info.get("document_url", "")
+        if not html_link:
+            raise ValueError("Missing Bahia document link")
         url = urljoin(self.base_url, html_link)
-        resp = await self.http.request(url)
+        resp = await self._request(url)
         body = resp.content
-        soup = BeautifulSoup(body, "lxml")
+        soup = resp.soup()
         category = self._get_field_item_text(soup, "field--name-field-categoria-doc")
         if category:
             doc_info["type"] = self._normalize_type(category)
@@ -395,7 +421,8 @@ class BahiaLegislaScraper(BaseScraper):
 
     async def list_documents(self, year: int) -> AsyncIterator[dict]:
         url = self._build_search_url(None, year, 0)
-        soup = (await self.http.request(url)).soup()
+        async with self._list_sem:
+            soup = (await self._request(url)).soup()
         pages = self._get_total_pages(soup)
 
         async def fetch_page(page: int) -> list[dict]:

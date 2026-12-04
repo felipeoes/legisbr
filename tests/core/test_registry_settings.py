@@ -12,6 +12,7 @@ import pytest
 
 import legisbr
 from legisbr.core.http import HttpClient
+from legisbr.core.query import SearchCapabilities
 from legisbr.core.scraper import BaseScraper
 from legisbr.core.store import Store
 from legisbr.registry import SCRAPERS, Source, SourceInfo, get_spec, sources
@@ -28,13 +29,12 @@ def test_all_30_sources_resolve_cleanly_and_match_classes():
     assert len(all_infos) == 30
     assert all(isinstance(info, SourceInfo) for info in all_infos)
     assert all(isinstance(info.code, Source) for info in all_infos)
-    assert {spec.code for spec in SCRAPERS if spec.insecure_tls} == {
-        Source.AC,
-        Source.BA,
-    }
+    assert {spec.code for spec in SCRAPERS if spec.insecure_tls} == {Source.AC}
+    assert {spec.code for spec in SCRAPERS if spec.legacy_tls_ciphers} == {Source.BA}
     rs_spec = get_spec(Source.RS)
-    assert rs_spec.workers == 32
-    assert rs_spec.rps == 10
+    assert rs_spec.workers == 10
+    assert rs_spec.rps == 25
+    assert rs_spec.disable_cookies is True
 
     seen_names: set[str] = set()
     for spec in SCRAPERS:
@@ -116,6 +116,98 @@ def test_pep562_lazy_exports():
     assert legisbr.ArchiveIndex is not legisbr.AsyncArchiveIndex
     with pytest.raises(AttributeError):
         getattr(legisbr, "NotARealExport")
+
+    # PEP 562 __dir__() exposes every export in __all__ without loading heavy deps.
+    code = (
+        "import sys, legisbr; "
+        "names = dir(legisbr); "
+        "missing = [n for n in legisbr.__all__ if n not in names]; "
+        "assert not missing, f'Missing from dir(legisbr): {missing}'; "
+        "forbidden = ('aiohttp', 'bs4', 'pydantic', 'pypdfium2', 'PIL', 'pypdf', 'pydantic_ai', 'pyarrow', 'mcp'); "
+        "loaded = [m for m in forbidden if m in sys.modules]; "
+        "assert not loaded, f'dir(legisbr) loaded heavy modules: {loaded}'"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=30)
+
+
+def test_registry_mt_no_ocr_and_sc_alias():
+    mt = get_spec(Source.MT)
+    assert mt.needs_ocr is False
+    sc = get_spec(Source.SC)
+    assert "SantaCatarina" in sc.aliases
+    assert get_spec("SantaCatarina") is sc
+
+
+def test_registry_tuned_portal_settings():
+    expected = {
+        Source.FEDERAL: (100, 48, 6, False),
+        Source.AL: (60, 64, 3, False),
+        Source.BA: (4, 4, 7, False),
+        Source.CE: (40, 32, 6, False),
+        Source.DF: (100, 48, 6, True),
+        Source.ES: (50, 48, 6, True),
+        Source.GO: (100, 48, 6, False),
+        Source.MS: (50, 48, 6, False),
+        Source.MT: (1.8, 4, 6, False),
+        Source.MG: (30, 24, 6, False),
+        Source.PA: (15, 6, 6, False),
+        Source.PB: (10, 16, 6, False),
+        Source.PE: (80, 64, 3, True),
+        Source.RJ: (45, 32, 3, False),
+        Source.RS: (25, 10, 6, True),
+        Source.RO: (20, 32, 6, False),
+        Source.SC: (25, 24, 6, False),
+        Source.SP: (35, 32, 6, False),
+        Source.SE: (25, 16, 6, False),
+    }
+    for code, (rps, workers, max_retries, disable_cookies) in expected.items():
+        spec = get_spec(code)
+        assert spec.rps == rps, f"{code}: rps"
+        assert spec.workers == workers, f"{code}: workers"
+        assert spec.max_retries == max_retries, f"{code}: max_retries"
+        assert spec.disable_cookies is disable_cookies, f"{code}: disable_cookies"
+    assert get_spec(Source.BA).insecure_tls is False
+    assert get_spec(Source.BA).legacy_tls_ciphers is True
+    assert get_spec(Source.ICMBIO).start_year == 2011
+    assert get_spec(Source.ES).start_year == 1947
+    assert get_spec(Source.MT).start_year == 1979
+    pr = get_spec(Source.PR)
+    assert pr.start_year == 1947
+    assert pr.uses_pdf is True
+    assert pr.needs_ocr is True
+    assert pr.rps == 0.3
+    assert pr.pause_on_403 == 35 * 60
+    assert pr.disable_cookies is True
+    assert pr.workers == 64
+    assert pr.needs_proxy is True
+    assert pr.max_retries == 4
+    assert get_spec(Source.AL).capabilities == SearchCapabilities(
+        native_year=True, native_type=True, native_number=True
+    )
+    assert get_spec(Source.CE).capabilities == SearchCapabilities(
+        native_year=True, native_type=True
+    )
+    assert get_spec(Source.ES).capabilities == SearchCapabilities(
+        native_year=True,
+        native_type=True,
+        native_number=True,
+        native_situation=True,
+        native_text=True,
+    )
+    assert pr.capabilities == SearchCapabilities(
+        native_year=True,
+        native_type=True,
+        native_number=True,
+        native_text=True,
+        direct_id=True,
+    )
+    assert get_spec(Source.PE).capabilities == SearchCapabilities(
+        native_year=True, native_type=True
+    )
+    assert get_spec(Source.SE).capabilities == SearchCapabilities(
+        native_year=True, native_type=True, native_number=True
+    )
+    assert Settings().llm_concurrency == 24
 
 
 async def test_base_scraper_aenter_creates_no_log_dir(tmp_path: Path, monkeypatch):
@@ -267,3 +359,53 @@ def test_export_dotenv_exports_missing_keys_and_respects_existing_env(
     assert os.environ["SPECIFIC_LEGISLATION_SAVE_DIR"] == str(
         tmp_path / "dotenv_specific"
     )
+
+
+def test_settings_dotenv_bom_export_tab_comments_empty_ints_and_repr_redaction(
+    tmp_path: Path,
+):
+    env_file = tmp_path / ".env"
+    env_file.write_bytes(
+        b"\xef\xbb\xbf"
+        + "\n".join(
+            [
+                'LLM_MODEL="openai:gpt-4.1#v1" # trailing comment',
+                "export\tLLM_PDF_INPUT=  TRUE  # inline comment",
+                "LLM_BATCH_SIZE=   # empty after comment",
+                'LLM_CONCURRENCY=""',
+                "PDF_WORKERS=   ",
+                "PROXY_FILE_PATH='path/with#hash/proxies.txt' # comment",
+                "PROXY_ENDPOINT=https://user:s3cr3t@proxy.example/list#frag # end",
+                f"SAVE_DIR={tmp_path / 'out'} # save path",
+            ]
+        ).encode("utf-8")
+    )
+
+    settings = Settings.from_env(env_file=env_file, environ={})
+    assert settings.llm_model == "openai:gpt-4.1#v1"
+    assert settings.llm_pdf_input is True
+    assert settings.llm_batch_size == 5
+    assert settings.llm_concurrency == 24
+    assert settings.pdf_workers == min(8, os.cpu_count() or 1)
+    assert settings.proxy_file_path == "path/with#hash/proxies.txt"
+    assert settings.proxy_endpoint == "https://user:s3cr3t@proxy.example/list#frag"
+    assert settings.save_dir == tmp_path / "out"
+
+    # Empty/whitespace int env overrides fall back cleanly instead of ValueError.
+    env_override = Settings.from_env(
+        environ={
+            "LLM_BATCH_SIZE": "",
+            "LLM_CONCURRENCY": "  ",
+            "PDF_WORKERS": "\t",
+            "LLM_PDF_INPUT": " yes ",
+        }
+    )
+    assert env_override.llm_batch_size == 5
+    assert env_override.llm_concurrency == 24
+    assert env_override.pdf_workers == min(8, os.cpu_count() or 1)
+    assert env_override.llm_pdf_input is True
+
+    # proxy_endpoint must not leak credentials via repr().
+    rendered = repr(settings)
+    assert "s3cr3t" not in rendered
+    assert "proxy.example" not in rendered

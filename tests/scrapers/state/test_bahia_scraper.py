@@ -410,3 +410,142 @@ class TestFetch:
             for ln in doc.text_markdown.splitlines()
         )
         assert "Art. 7º" in doc.text_markdown
+
+    def test_get_total_pages_handles_dot_formatted_total_without_pager(self):
+        soup = BeautifulSoup(
+            '<html><body><div class="view-header">1 - 20 de 1.138</div>'
+            "<table><tbody><tr><td>a</td><td>b</td></tr></tbody></table></body></html>",
+            "lxml",
+        )
+        with pytest.raises(ValueError, match="no pager"):
+            _make_scraper()._get_total_pages(soup)
+
+    @pytest.mark.asyncio
+    async def test_fetch_falls_back_to_document_url_and_uses_response_charset(self):
+        scraper = _make_scraper()
+        cp1252_body = (
+            '<html><body><div class="field--name-body">'
+            "<p>Art. 1\xba Disp\xf5e sobre a prote\xe7\xe3o ambiental na Bahia com texto longo e v\xe1lido.</p>"
+            "</div></body></html>"
+        ).encode("cp1252")
+        url = "https://www.legislabahia.ba.gov.br/documentos/lei-cp1252"
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_response(
+                cp1252_body, content_type="text/html; charset=windows-1252"
+            )
+        )
+        doc = await scraper.fetch(
+            {
+                "title": "LEI Nº 1",
+                "type": "Lei Ordinária",
+                "year": 2012,
+                "situation": "Não consta revogação expressa",
+                "document_url": url,
+            }
+        )
+        assert doc is not None
+        assert doc.document_url == url
+        assert "Dispõe sobre a proteção" in doc.text_markdown
+
+    @pytest.mark.asyncio
+    async def test_combined_listing_and_fetch_caps_inflight_requests_at_4(self):
+        import asyncio
+
+        from legisbr.core.http import HttpClient
+        from legisbr.core.store import Store
+
+        http = HttpClient(rps=1000, max_retries=1)
+        active = 0
+        max_active = 0
+
+        async def fake_request(url: str, **_kw):
+            nonlocal active, max_active
+            active += 1
+            max_active = max(max_active, active)
+            try:
+                await asyncio.sleep(0.01)
+                if "/documentos?" in url:
+                    page_idx = int(parse_qs(urlsplit(url).query)["page"][0])
+                    rows = [
+                        (
+                            f"/documentos/doc-{page_idx}-{i}",
+                            f"LEI Nº {page_idx * 10 + i}",
+                            "Leis Ordinárias",
+                        )
+                        for i in range(3)
+                    ]
+                    soup = _make_listing_soup(rows, last_page_index=9)
+                    return make_mock_response(str(soup))
+                return make_mock_response(_make_doc_soup())
+            finally:
+                active -= 1
+
+        http.request = AsyncMock(side_effect=fake_request)
+        scraper = BahiaLegislaScraper(
+            store=Store(":memory:", save_raw=False),
+            http=http,
+            years=range(2012, 2013),
+            workers=8,
+        )
+        async with scraper:
+            result = await scraper.run()
+
+        assert result.docs == 30
+        assert result.errors == 0
+        assert max_active == 4
+
+    @pytest.mark.asyncio
+    async def test_listing_capped_at_2_while_combined_inflight_reaches_4(self):
+        import asyncio
+
+        from legisbr.core.http import HttpClient
+        from legisbr.core.store import Store
+
+        http = HttpClient(rps=1000, max_retries=1)
+        active_total = 0
+        max_active_total = 0
+        active_listing = 0
+        max_active_listing = 0
+
+        async def fake_request(url: str, **_kw):
+            nonlocal active_total, max_active_total, active_listing, max_active_listing
+            is_listing = "/documentos?" in url
+            active_total += 1
+            max_active_total = max(max_active_total, active_total)
+            if is_listing:
+                active_listing += 1
+                max_active_listing = max(max_active_listing, active_listing)
+            try:
+                await asyncio.sleep(0.02 if is_listing else 0.015)
+                if is_listing:
+                    page_idx = int(parse_qs(urlsplit(url).query)["page"][0])
+                    rows = [
+                        (
+                            f"/documentos/doc-{page_idx}-{i}",
+                            f"LEI Nº {page_idx * 10 + i}",
+                            "Leis Ordinárias",
+                        )
+                        for i in range(3)
+                    ]
+                    soup = _make_listing_soup(rows, last_page_index=9)
+                    return make_mock_response(str(soup))
+                return make_mock_response(_make_doc_soup())
+            finally:
+                if is_listing:
+                    active_listing -= 1
+                active_total -= 1
+
+        http.request = AsyncMock(side_effect=fake_request)
+        scraper = BahiaLegislaScraper(
+            store=Store(":memory:", save_raw=False),
+            http=http,
+            years=range(2012, 2013),
+            workers=8,
+        )
+        async with scraper:
+            result = await scraper.run()
+
+        assert result.docs == 30
+        assert result.errors == 0
+        assert max_active_listing == 2
+        assert max_active_total == 4

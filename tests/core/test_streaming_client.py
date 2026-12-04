@@ -315,9 +315,9 @@ async def test_client_scrape_null_sink_on_error_and_low_memory(
 async def test_client_per_source_http_isolation_rps_clamping_and_tls():
     async with AsyncClient(rps=50) as client:
         pr = get_spec("pr")  # rps=0.3, insecure_tls=False
-        ba = get_spec("ba")  # rps=1, insecure_tls=True
+        ba = get_spec("ba")  # rps=4, insecure_tls=False, legacy_tls_ciphers=True
         ac = get_spec("ac")  # rps=10, insecure_tls=True
-        sp = get_spec("sp")  # rps=10, insecure_tls=False
+        sp = get_spec("sp")  # rps=35, insecure_tls=False
 
         http_pr = client._get_http_client(pr)
         http_ba = client._get_http_client(ba)
@@ -328,19 +328,25 @@ async def test_client_per_source_http_isolation_rps_clamping_and_tls():
         assert len({id(http_pr), id(http_ba), id(http_ac), id(http_sp)}) == 4
         # rps=50 is clamped to spec.rps when force_rps=False.
         assert http_pr.limiter.requests_per_second == pytest.approx(0.3)
-        assert http_ba.limiter.requests_per_second == pytest.approx(1.0)
-        assert http_sp.limiter.requests_per_second == pytest.approx(10.0)
-        # Per-spec insecure_tls wired cleanly.
+        assert http_ba.limiter.requests_per_second == pytest.approx(4.0)
+        assert http_sp.limiter.requests_per_second == pytest.approx(35.0)
+        # Per-spec insecure_tls & legacy_tls_ciphers wired cleanly.
         assert http_ac.verify_ssl is False
-        assert http_ba.verify_ssl is False
+        assert http_ac.legacy_tls_ciphers is False
+        assert http_ba.verify_ssl is True
+        assert http_ba.legacy_tls_ciphers is True
         assert http_sp.verify_ssl is True
+        assert http_sp.legacy_tls_ciphers is False
         assert http_pr.verify_ssl is True
 
     # force_rps=True and explicit verify_ssl=True override defaults.
     async with AsyncClient(rps=50, force_rps=True, verify_ssl=True) as client:
+        http_ac = client._get_http_client(get_spec("ac"))
         http_ba = client._get_http_client(get_spec("ba"))
+        assert http_ac.verify_ssl is True
         assert http_ba.limiter.requests_per_second == pytest.approx(50.0)
         assert http_ba.verify_ssl is True
+        assert http_ba.legacy_tls_ciphers is True
 
 
 async def test_client_caches_setup_across_fetch_ref_list_refs_and_search_refs(
@@ -408,7 +414,7 @@ async def test_client_search_refs_strict_native_rejects_ce_without_setup(monkeyp
             [
                 ref
                 async for ref in client.search_refs(
-                    "ce", years=2024, strict_native=True
+                    "ce", years=2024, number="123", strict_native=True
                 )
             ]
     setup_spy.assert_not_awaited()
@@ -440,10 +446,20 @@ async def test_client_search_refs_runs_df_setup_and_skips_sapl_and_heavy_fetch_s
     pb_setup = AsyncMock()
     monkeypatch.setattr(ParaibaAlpbScraper, "setup", pb_setup)
 
-    ce_setup = AsyncMock()
-    ce_fetch = AsyncMock(return_value=document(title="Lei CE 1/2024", year=2024))
-    monkeypatch.setattr("legisbr.scrapers.states.ce.CearaAleceScraper.setup", ce_setup)
-    monkeypatch.setattr("legisbr.scrapers.states.ce.CearaAleceScraper.fetch", ce_fetch)
+    heavy_setup = AsyncMock()
+
+    class HeavySetupScraper(_StreamingDummyScraper):
+        capabilities = SearchCapabilities(native_year=False, heavy_setup=True)
+
+        async def setup(self) -> None:
+            await heavy_setup()
+
+    heavy_spec = _make_fake_spec(
+        HeavySetupScraper,
+        code="heavy",
+        name="HEAVY",
+        capabilities=HeavySetupScraper.capabilities,
+    )
 
     async with AsyncClient() as client:
         # DF relies on BaseScraper.search_refs -> list_documents, so setup() MUST run.
@@ -481,18 +497,20 @@ async def test_client_search_refs_runs_df_setup_and_skips_sapl_and_heavy_fetch_s
         assert pb_refs == []
         pb_setup.assert_not_awaited()
 
-        # fetch_ref skips heavy_setup sources like CE.
-        doc = await client.fetch_ref(
-            "ce",
-            {
-                "year": 2024,
-                "type": "Lei Ordinária",
-                "title": "Lei CE 1/2024",
-                "document_url": "https://www2.al.ce.gov.br/legislativo/lei.htm",
-            },
-        )
-        assert doc.title == "Lei CE 1/2024"
-        ce_setup.assert_not_awaited()
+        # fetch_ref skips heavy_setup sources.
+        with monkeypatch.context() as mp:
+            mp.setattr("legisbr.client.get_spec", lambda name: heavy_spec)
+            doc = await client.fetch_ref(
+                "heavy",
+                {
+                    "year": 2024,
+                    "type": "Lei Ordinária",
+                    "title": "Lei Heavy 1/2024",
+                    "document_url": "https://example.org/heavy/lei.htm",
+                },
+            )
+        assert doc.title == "Lei Heavy 1/2024"
+        heavy_setup.assert_not_awaited()
 
 
 def test_top_level_convenience_scrape_search_and_get(monkeypatch):
@@ -627,3 +645,440 @@ async def test_client_defers_ocr_construction_until_fetch_or_scrape(monkeypatch)
             got = [doc async for doc in docs]
         assert len(got) == 1
         assert len(created_ocr) == 1
+
+
+async def test_client_forwards_ssrf_hooks_to_http_client():
+    seen_urls: list[str] = []
+
+    def validator(url: str) -> None:
+        seen_urls.append(url)
+
+    async with AsyncClient(url_validator=validator, block_private_ips=True) as client:
+        http = client._get_http_client(get_spec("sp"))
+        assert http.url_validator is validator
+        assert http.block_private_ips is True
+
+
+async def test_concurrent_get_scraper_with_ocr_does_not_overwrite_setup_scraper(
+    monkeypatch,
+):
+    setup_instances: list[int] = []
+    fetch_instances: list[int] = []
+
+    class ColdOcrScraper(_StreamingDummyScraper):
+        async def setup(self) -> None:
+            setup_instances.append(id(self))
+            self.ready = True
+
+        async def fetch(self, ref):
+            assert getattr(self, "ready", False) is True
+            fetch_instances.append(id(self))
+            return await super().fetch(ref)
+
+    class SlowAgent:
+        async def __aenter__(self):
+            await asyncio.sleep(0.02)
+            return self
+
+        async def __aexit__(self, *exc):
+            return None
+
+    class SlowOCR:
+        def __init__(self, models, **kwargs):
+            self.agent = SlowAgent()
+
+        def usage_for(self, scope):
+            return {}
+
+    fake_spec = _make_fake_spec(
+        ColdOcrScraper, code="coldocr", name="COLDOCR", needs_ocr=True
+    )
+    monkeypatch.setattr("legisbr.client.get_spec", lambda name: fake_spec)
+    monkeypatch.setattr("legisbr.client.OCR", SlowOCR)
+
+    refs = [
+        NormRef.from_raw(
+            "coldocr",
+            {
+                "year": 2024,
+                "type": "Lei",
+                "title": f"Lei nº {i}/2024",
+                "document_url": f"https://example.org/lei/{i}",
+            },
+        )
+        for i in range(4)
+    ]
+    async with AsyncClient(ocr="openai:gpt-4.1-mini") as client:
+        docs = await client.fetch_many(refs, concurrency=4)
+    assert len(docs) == 4
+    assert len(setup_instances) == 1
+    assert set(fetch_instances) == set(setup_instances)
+
+
+async def test_async_client_lifecycle_enter_race_close_guards_and_external_ocr(
+    monkeypatch,
+):
+    enter_count = 0
+    exit_count = 0
+
+    class CountingAgent:
+        def __init__(self, *, fail_enter: bool = False):
+            self.fail_enter = fail_enter
+
+        async def __aenter__(self):
+            nonlocal enter_count
+            await asyncio.sleep(0.01)
+            enter_count += 1
+            if self.fail_enter:
+                raise RuntimeError("agent enter failed")
+            return self
+
+        async def __aexit__(self, *exc):
+            nonlocal exit_count
+            exit_count += 1
+            return None
+
+    class DummyExternalOCR:
+        def __init__(self, *, fail_enter: bool = False):
+            self.agent = CountingAgent(fail_enter=fail_enter)
+
+        def usage_for(self, scope):
+            return {}
+
+    # 1. Failed __aenter__ keeps _entered=False.
+    failing_client = AsyncClient(ocr=DummyExternalOCR(fail_enter=True))
+    with pytest.raises(RuntimeError, match="agent enter failed"):
+        await failing_client.__aenter__()
+    assert failing_client._entered is False
+
+    # 2. Concurrent __aenter__ enters ocr.agent only once.
+    enter_count = 0
+    exit_count = 0
+    ext_ocr = DummyExternalOCR()
+    client = AsyncClient(ocr=ext_ocr)
+    await asyncio.gather(client.__aenter__(), client.__aenter__())
+    assert enter_count == 1
+    assert client._entered is True
+
+    fake_spec = _make_fake_spec(
+        _StreamingDummyScraper, code="life", name="LIFE", needs_ocr=True
+    )
+    monkeypatch.setattr("legisbr.client.get_spec", lambda name: fake_spec)
+
+    # Search while live, then close (with failing http.close() to verify finally cleanup).
+    results = await client.search("life", year=2024, type="Lei", limit=1)
+    http = client._get_http_client(fake_spec)
+    http.close = AsyncMock(side_effect=RuntimeError("http close boom"))
+    with pytest.raises(RuntimeError, match="http close boom"):
+        await client.close()
+
+    assert client._closed is True
+    assert client._entered is False
+    assert exit_count == 1  # stack.aclose() still ran in finally!
+    assert client._ocr is ext_ocr  # non-owned external OCR preserved
+
+    # Closed AsyncClient rejects all public I/O methods and re-entering.
+    with pytest.raises(RuntimeError, match="Client is closed"):
+        await client.__aenter__()
+    with pytest.raises(RuntimeError, match="Client is closed"):
+        await client.search("life", year=2024)
+    with pytest.raises(RuntimeError, match="Client is closed"):
+        await client.get("life", year=2024)
+    with pytest.raises(RuntimeError, match="Client is closed"):
+        await client.fetch_ref("life", results[0])
+    with pytest.raises(RuntimeError, match="Client is closed"):
+        await client.fetch_many([])
+    with pytest.raises(RuntimeError, match="Client is closed"):
+        await client.run("life", year=2024)
+    with pytest.raises(RuntimeError, match="Client is closed"):
+        async with client.scrape("life", year=2024) as _:
+            pass
+    with pytest.raises(RuntimeError, match="Client is closed"):
+        [r async for r in client.list_refs("life", year=2024)]
+    with pytest.raises(RuntimeError, match="Client is closed"):
+        [r async for r in client.search_refs("life", year=2024)]
+
+    # Fallback afetch() after close must NOT re-enter the external OCR instance!
+    exit_before = exit_count
+    enter_before = enter_count
+    fetched = await results[0].afetch()
+    assert fetched.title == results[0].title
+    assert enter_count == enter_before
+    assert exit_count == exit_before
+
+    # Owned lazy OCR IS reset to None on close().
+    class OwnedOCR:
+        def __init__(self, models, **kwargs):
+            self.agent = CountingAgent()
+
+        def usage_for(self, scope):
+            return {}
+
+    monkeypatch.setattr("legisbr.client.OCR", OwnedOCR)
+    owned_client = AsyncClient(ocr="openai:gpt-4.1-mini")
+    async with owned_client:
+        await owned_client.fetch_ref("life", results[0])
+        assert owned_client._ocr is not None
+    assert owned_client._ocr is None
+
+
+async def test_custom_document_sink_not_double_entered_and_run_error_parity(
+    monkeypatch,
+):
+    class CustomSink:
+        def __init__(self) -> None:
+            self.enters = 0
+            self.exits = 0
+            self.saved = 0
+            self.errors: list[ErrorRecord] = []
+
+        async def __aenter__(self):
+            self.enters += 1
+            return self
+
+        async def __aexit__(self, *exc):
+            self.exits += 1
+            return None
+
+        async def iter_keys(self):
+            if False:
+                yield ("", "")
+
+        async def save(self, doc, *, ref_url="", ref_title=""):
+            self.saved += 1
+
+        async def record_error(self, error: ErrorRecord):
+            self.errors.append(error)
+
+        async def start_run(self, scraper: str) -> int:
+            return 1
+
+        async def finish_run(self, run_id, docs, errors, llm_usage=None, stats=None):
+            return None
+
+    fake_spec = _make_fake_spec(_StreamingDummyScraper, code="sinktest", name="SINK")
+    monkeypatch.setattr("legisbr.client.get_spec", lambda name: fake_spec)
+
+    sink = CustomSink()
+    async with AsyncClient() as client:
+        async with client.scrape("sinktest", year=2024, limit=2, store=sink) as docs:
+            got = [d async for d in docs]
+        assert len(got) == 2
+        res = await client.run("sinktest", year=2024, limit=2, store=sink)
+        assert res.docs == 2
+    assert sink.enters == 0
+    assert sink.exits == 0
+    assert sink.saved == 4
+
+    # run() with types/limit catches fatal setup() errors into RunResult (matching scraper.run()),
+    # while scrape() still propagates them.
+    class FailingSetupScraper(_StreamingDummyScraper):
+        async def setup(self) -> None:
+            raise RuntimeError("setup boom")
+
+    fail_spec = _make_fake_spec(FailingSetupScraper, code="failrun", name="FAILRUN")
+    monkeypatch.setattr("legisbr.client.get_spec", lambda name: fail_spec)
+
+    async with AsyncClient() as client:
+        err_sink = CustomSink()
+        r_plain = await client.run("failrun", year=2024, store=err_sink)
+        assert r_plain.errors == 1
+        r_limit = await client.run("failrun", year=2024, limit=2, store=err_sink)
+        assert r_limit.errors == 1
+        r_types = await client.run("failrun", year=2024, types=["Lei"], store=err_sink)
+        assert r_types.errors == 1
+        assert len(err_sink.errors) == 3
+
+        with pytest.raises(RuntimeError, match="setup boom"):
+            async with client.scrape("failrun", year=2024, limit=2) as docs:
+                [d async for d in docs]
+
+        # Eager limit validation.
+        with pytest.raises(ValueError, match="limit"):
+            async with client.scrape("failrun", year=2024, limit=-1) as _:
+                pass
+        with pytest.raises(ValueError, match="limit"):
+            async with client.scrape("failrun", year=2024, limit=True) as _:  # type: ignore[arg-type]
+                pass
+        with pytest.raises(ValueError, match="limit"):
+            await client.run("failrun", year=2024, limit=-1)
+        with pytest.raises(ValueError, match="limit"):
+            await client.run("failrun", year=2024, limit=True)  # type: ignore[arg-type]
+
+
+async def test_list_refs_and_search_refs_edge_cases(monkeypatch):
+    setup_calls = 0
+
+    class MessyTitleScraper(_StreamingDummyScraper):
+        async def setup(self) -> None:
+            nonlocal setup_calls
+            setup_calls += 1
+
+        async def list_type(self, year, name, value):
+            yield {
+                "year": year,
+                "type": name,
+                "title": f"{name}\n  nº\t1/{year}  ",
+                "document_url": f"https://example.org/{value}/{year}/1",
+            }
+
+    fake_spec = _make_fake_spec(
+        MessyTitleScraper,
+        code="messy",
+        name="MESSY",
+        capabilities=SearchCapabilities(native_year=True, native_type=True),
+    )
+    monkeypatch.setattr("legisbr.client.get_spec", lambda name: fake_spec)
+
+    async with AsyncClient() as client:
+        # types="Lei" (bare str) must raise TypeError.
+        with pytest.raises(TypeError):
+            [r async for r in client.list_refs("messy", year=2024, types="Lei")]  # type: ignore[arg-type]
+
+        # types=[] must yield 0 refs (not all types!).
+        empty_refs = [r async for r in client.list_refs("messy", year=2024, types=[])]
+        assert empty_refs == []
+
+        # search_refs(limit=0) short-circuits before setup(), after strict_native check.
+        with pytest.raises(UnsupportedQueryError):
+            [
+                r
+                async for r in client.search_refs(
+                    "messy", year=2024, text="foo", limit=0, strict_native=True
+                )
+            ]
+        assert setup_calls == 0
+        zero = [
+            r
+            async for r in client.search_refs(
+                "messy", year=2024, type="Lei", limit=0, strict_native=True
+            )
+        ]
+        assert zero == []
+        assert setup_calls == 0
+
+        # list_refs cleans internal whitespace/newlines in titles.
+        cleaned = [r async for r in client.list_refs("messy", year=2024, types=["Lei"])]
+        assert len(cleaned) == 1
+        assert cleaned[0].title == "Lei nº 1/2024"
+        assert cleaned[0].raw_payload()["title"] == "Lei nº 1/2024"
+
+
+async def test_client_owned_pdf_runner_lifecycle(monkeypatch):
+    from legisbr.core.pdf import PdfRunner, active_pdf_runner
+
+    seen_runners: list[PdfRunner | None] = []
+    shutdown_calls: list[bool] = []
+    orig_shutdown = PdfRunner.shutdown
+
+    def spy_shutdown(self, *, wait: bool = False) -> None:
+        shutdown_calls.append(wait)
+        orig_shutdown(self, wait=wait)
+
+    monkeypatch.setattr(PdfRunner, "shutdown", spy_shutdown)
+
+    class PdfContextScraper(_StreamingDummyScraper):
+        async def fetch(self, ref):
+            seen_runners.append(active_pdf_runner.get())
+            return await super().fetch(ref)
+
+    fake_spec = _make_fake_spec(PdfContextScraper, code="pdfctx", name="PDFCTX")
+    monkeypatch.setattr("legisbr.client.get_spec", lambda name: fake_spec)
+
+    client = AsyncClient(pdf_executor="thread", pdf_workers=1)
+    async with client:
+        # Metadata-only calls do not allocate PdfRunner.
+        refs = [r async for r in client.list_refs("pdfctx", year=2024, types=["Lei"])]
+        assert client._pdf_runner is None
+
+        # fetch_ref allocates and binds owned PdfRunner.
+        await client.fetch_ref("pdfctx", refs[0])
+        runner = client._pdf_runner
+        assert isinstance(runner, PdfRunner)
+        assert seen_runners == [runner]
+        assert active_pdf_runner.get() is None
+
+        # scrape and run reuse the same owned PdfRunner.
+        async with client.scrape("pdfctx", year=2024, types=["Lei"], limit=1) as docs:
+            _ = [d async for d in docs]
+        after_scrape = len(seen_runners)
+        assert after_scrape >= 2
+        await client.run("pdfctx", year=2024, types=["Lei"], limit=1)
+        assert len(seen_runners) > after_scrape
+        assert all(r is runner for r in seen_runners)
+        assert active_pdf_runner.get() is None
+
+    # close() shut down the owned PdfRunner and cleared reference.
+    assert client._pdf_runner is None
+    assert len(shutdown_calls) == 1
+
+
+async def test_fetch_many_semaphore_order_does_not_starve_fast_source(monkeypatch):
+    slow_release = asyncio.Event()
+    fast_done = asyncio.Event()
+
+    class SlowSourceScraper(BaseScraper):
+        name = "SLOW_SRC"
+        base_url = "https://slow.example"
+
+        async def fetch(self, ref):
+            await slow_release.wait()
+            return document(title=ref["title"], year=2024)
+
+    class FastSourceScraper(BaseScraper):
+        name = "FAST_SRC"
+        base_url = "https://fast.example"
+
+        async def fetch(self, ref):
+            fast_done.set()
+            return document(title=ref["title"], year=2024)
+
+    slow_spec = _make_fake_spec(
+        SlowSourceScraper, code="slow", name="SLOW_SRC", workers=1
+    )
+    fast_spec = _make_fake_spec(
+        FastSourceScraper, code="fast", name="FAST_SRC", workers=4
+    )
+    specs = {"slow": slow_spec, "fast": fast_spec}
+    monkeypatch.setattr("legisbr.client.get_spec", lambda name: specs[str(name)])
+
+    refs = [
+        NormRef.from_raw(
+            "slow", {"title": "Slow 1", "document_url": "https://slow.example/1"}
+        ),
+        NormRef.from_raw(
+            "slow", {"title": "Slow 2", "document_url": "https://slow.example/2"}
+        ),
+        NormRef.from_raw(
+            "fast", {"title": "Fast 1", "document_url": "https://fast.example/1"}
+        ),
+    ]
+
+    async with AsyncClient() as client:
+        task = asyncio.create_task(client.fetch_many(refs, concurrency=2))
+        # Fast source MUST complete while Slow 1 is still blocked and Slow 2 is queued on slow's s_sem!
+        await asyncio.wait_for(fast_done.wait(), timeout=1.0)
+        slow_release.set()
+        docs = await asyncio.wait_for(task, timeout=2.0)
+        assert [d.title for d in docs] == ["Slow 1", "Slow 2", "Fast 1"]
+
+
+async def test_async_client_get_blank_number_uses_limit_one(monkeypatch):
+    seen_limits: list[int | None] = []
+
+    fake_spec = _make_fake_spec(
+        _StreamingDummyScraper, code="blanknum", name="BLANKNUM"
+    )
+    monkeypatch.setattr("legisbr.client.get_spec", lambda name: fake_spec)
+
+    async with AsyncClient() as client:
+        orig_search = client.search
+
+        async def spy_search(*args, **kwargs):
+            seen_limits.append(kwargs.get("limit"))
+            return await orig_search(*args, **kwargs)
+
+        monkeypatch.setattr(client, "search", spy_search)
+        doc = await client.get("blanknum", year=2024, number="   ")
+        assert doc.year == 2024
+        assert seen_limits == [1]

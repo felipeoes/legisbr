@@ -17,6 +17,7 @@ from legisbr.core.convert import (
     valid_markdown,
 )
 from legisbr.core.document import Document
+from legisbr.core.query import SearchCapabilities
 from legisbr.core.scraper import DEFAULT_VALID_SITUATION, BaseScraper
 
 logger = logging.getLogger(__name__)
@@ -94,11 +95,13 @@ class MTAlmtScraper(BaseScraper):
     situations = SITUATIONS
     name = "MATO_GROSSO"
     base_url = "https://www.al.mt.gov.br"
+    capabilities = SearchCapabilities(native_year=True)
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.max_year_historic = 1978
-        self.token = None
+        self.token: str | None = None
+        self.historic_token: str | None = None
         self.regex_total_items = re.compile("Total de registros:\\s+([\\d.]+)")
 
     def _infer_norm_type(self, title: str, *, is_historic: bool = False) -> str:
@@ -106,23 +109,35 @@ class MTAlmtScraper(BaseScraper):
             title, list(HISTORIC_TYPES if is_historic else TYPES)
         )
 
-    async def _set_token(self) -> None:
+    async def _set_token(self, *, historic: bool = False) -> None:
         """Get token for search request (optional — field was removed from the form)."""
-        url = f"{self.base_url}/norma-juridica"
+        if historic:
+            url = f"{self.base_url}/norma-juridica/pesquisa-historica"
+            field_name = "almt_form_norma_juridica_pesquisa_historica[_token]"
+        else:
+            url = f"{self.base_url}/norma-juridica"
+            field_name = "almt_form_norma_juridica_ato_busca_avancada[_token]"
         soup = (await self.http.request(url)).soup()
-        if not soup:
-            self.token = ""
-            return
-        token_element = soup.find(
-            "input", {"name": "almt_form_norma_juridica_ato_busca_avancada[_token]"}
-        )
-        self.token = token_element["value"] if token_element else ""
+        token = ""
+        if soup:
+            token_element = soup.find("input", {"name": field_name})
+            if token_element and token_element.get("value"):
+                token = str(token_element["value"])
+        if historic:
+            self.historic_token = token
+        else:
+            self.token = token
 
     def _build_search_url(
         self, norm_type_id: str, year: int, page: int, is_historic: bool = False
     ) -> str:
         """Build search URL from arguments (no shared state mutation)."""
         if is_historic:
+            token = (
+                self.historic_token
+                if self.historic_token is not None
+                else (self.token or "")
+            )
             params = {
                 "almt_form_norma_juridica_pesquisa_historica[tipo]": norm_type_id,
                 "almt_form_norma_juridica_pesquisa_historica[restringeBusca]": "c",
@@ -132,7 +147,7 @@ class MTAlmtScraper(BaseScraper):
                 "almt_form_norma_juridica_pesquisa_historica[observacao]": "",
                 "almt_form_norma_juridica_pesquisa_historica[dataInicio]": "",
                 "almt_form_norma_juridica_pesquisa_historica[dataFim]": "",
-                "almt_form_norma_juridica_pesquisa_historica[_token]": self.token or "",
+                "almt_form_norma_juridica_pesquisa_historica[_token]": token,
                 "page": page,
             }
             return (
@@ -225,10 +240,30 @@ class MTAlmtScraper(BaseScraper):
             return []
         return self._extract_docs_from_soup(soup, is_historic)
 
+    @staticmethod
+    def _extract_ficha_field(
+        ficha_soup: BeautifulSoup, label: str | re.Pattern[str]
+    ) -> str:
+        tag = ficha_soup.find("strong", string=label)
+        if tag is None:
+            return ""
+        li = tag.find_parent("li")
+        if li is None:
+            return ""
+        raw_text = li.get_text(" ", strip=True)
+        cleaned = (
+            label.sub("", raw_text)
+            if isinstance(label, re.Pattern)
+            else raw_text.replace(label, "")
+        )
+        return " ".join(cleaned.split())
+
     async def fetch(self, doc_info: dict) -> Document | None:
         is_historic = doc_info.get("is_historic", False)
         doc_info = dict(doc_info)
-        norm_link = doc_info.pop("norm_link")
+        norm_link = doc_info.pop("norm_link", None) or doc_info.get("document_url")
+        if not norm_link:
+            raise ValueError("Missing MT norm link or document URL")
         date_match = re.search(":(\\d{4}-\\d{2}-\\d{2});", norm_link)
         marco = date_match.group(1) if date_match else ""
         norm_base_url = urljoin(self.base_url, norm_link)
@@ -239,37 +274,23 @@ class MTAlmtScraper(BaseScraper):
         compilado_url = (
             f"{norm_base_url}/compilado?exibirAnotacao=1&marcoHistorico={marco}"
         )
-        ficha, compilado = await asyncio.gather(
-            self.http.request(ficha_url), self.http.request(compilado_url)
-        )
+        try:
+            async with asyncio.TaskGroup() as tg:
+                ficha_task = tg.create_task(self.http.request(ficha_url))
+                compilado_task = tg.create_task(self.http.request(compilado_url))
+        except ExceptionGroup as eg:
+            exc = eg.exceptions[0]
+            raise exc from exc.__cause__
+        ficha, compilado = ficha_task.result(), compilado_task.result()
         ficha_soup, compilado_soup = ficha.soup(), compilado.soup()
-        author = ficha_soup.find("strong", string=re.compile("Autor:|Autores:"))
-        if author:
-            author = author.find_parent("li").text
-            author = " ".join(re.sub("Autor:|Autores:", "", author).split())
-        publication = ficha_soup.find("strong", string="Publicação:")
-        if publication:
-            publication = " ".join(
-                publication.find_parent("li").text.replace("Publicação:", "").split()
-            )
-        date = ficha_soup.find("strong", string="Data da promulgação:")
-        if date:
-            date = " ".join(
-                date.find_parent("li").text.replace("Data da promulgação:", "").split()
-            )
-        subject_regex = re.compile("Assunto:|Assuntos:")
-        subject = ficha_soup.find("strong", string=subject_regex)
-        if subject:
-            subject = subject.find_parent("li").text
-            subject = " ".join(re.sub(subject_regex, "", subject).split())
-        tags = ficha_soup.find("strong", string="Tags:")
-        if tags:
-            tags = " ".join(tags.find_parent("li").text.replace("Tags:", "").split())
-        situation = ficha_soup.find("strong", string="Situação:")
-        if situation:
-            situation = " ".join(
-                situation.find_parent("li").text.replace("Situação:", "").split()
-            )
+        author = self._extract_ficha_field(ficha_soup, re.compile("Autor:|Autores:"))
+        publication = self._extract_ficha_field(ficha_soup, "Publicação:")
+        date = self._extract_ficha_field(ficha_soup, "Data da promulgação:")
+        subject = self._extract_ficha_field(
+            ficha_soup, re.compile("Assunto:|Assuntos:")
+        )
+        tags = self._extract_ficha_field(ficha_soup, "Tags:")
+        situation = self._extract_ficha_field(ficha_soup, "Situação:")
         frame = compilado_soup.find("turbo-frame")
         if not frame:
             raise ValueError("turbo-frame not found in compilado page")
@@ -293,18 +314,18 @@ class MTAlmtScraper(BaseScraper):
                 if len(frame.find_all(True)) == before:
                     break
         html_str = str(frame)
-        text_markdown = await self.markdown(html=html_str)
+        text_markdown = await self.markdown(html=html_str, base_url=compilado_url)
         valid, reason = valid_markdown(text_markdown)
         if not valid:
             raise ValueError(reason)
         doc_data = {
             **doc_info,
-            "author": author if author else "",
-            "publication": publication if publication else "",
-            "date": date if date else "",
-            "subject": subject if subject else "",
-            "tags": tags if tags else "",
-            "situation": situation if situation else doc_info.get("situation", ""),
+            "author": author,
+            "publication": publication,
+            "date": date,
+            "subject": subject,
+            "tags": tags,
+            "situation": situation or doc_info.get("situation", ""),
             "text_markdown": text_markdown,
             "raw": compilado.content,
             "raw_ext": ".html",
@@ -312,9 +333,9 @@ class MTAlmtScraper(BaseScraper):
         return Document(**doc_data)
 
     async def list_documents(self, year: int) -> AsyncIterator[dict]:
-        if not self.token:
-            await self._set_token()
         historic = year <= self.max_year_historic
+        if historic and self.historic_token is None:
+            await self._set_token(historic=True)
         soup = (
             await self.http.request(self._build_search_url("", year, 1, historic))
         ).soup()

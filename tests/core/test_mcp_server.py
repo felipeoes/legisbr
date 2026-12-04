@@ -413,6 +413,10 @@ async def test_mcp_live_tools_disabled_by_default_and_strict_native_when_enabled
         ("federal", {"document_url": "https://www.al.sp.gov.br/norma/1"}),
         ("camara", {"document_url": "https://www.al.sp.gov.br/norma/1"}),
         ("sp", {"document_url": "https://www.al.sp.gov.br.evil.com/norma/1"}),
+        ("federal", {"document_url": "https://www2.camara.leg.br:22/norma/1"}),
+        ("federal", {"document_url": "https://www2.camara.leg.br:6379/norma/1"}),
+        ("federal", {"document_url": "https://www2.camara.leg.br:99999/norma/1"}),
+        ("federal", {"document_url": "https://www2.camara.leg.br../norma/1"}),
     ],
     ids=[
         "metadata-ip-doc",
@@ -433,6 +437,10 @@ async def test_mcp_live_tools_disabled_by_default_and_strict_native_when_enabled
         "cross-source-domain",
         "cross-source-domain-camara-alias",
         "suffix-spoof",
+        "disallowed-port-ssh",
+        "disallowed-port-redis",
+        "invalid-port-overflow",
+        "double-trailing-dot",
     ],
 )
 async def test_mcp_live_fetch_norm_blocks_ssrf_and_cross_domain_hijacks(
@@ -458,7 +466,13 @@ async def test_mcp_live_fetch_norm_blocks_ssrf_and_cross_domain_hijacks(
         await server.aclose()
 
 
-async def test_mcp_max_chars_clamping_and_heavy_setup_rejection(tmp_path):
+async def test_mcp_max_chars_clamping_and_heavy_setup_rejection(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from legisbr import mcp_server as mcp_mod
+    from legisbr.core.query import SearchCapabilities
+    from legisbr.registry import get_spec as real_get_spec
+
     await _build_archive(tmp_path)
     fake_client = _FakeClient()
     server = create_mcp_server(
@@ -497,7 +511,19 @@ async def test_mcp_max_chars_clamping_and_heavy_setup_rejection(tmp_path):
             assert live_doc["truncated"] is True
             assert len(live_doc["text_markdown"]) == 1
 
-        # heavy_setup source (ce) must be rejected before calling client.fetch_ref().
+        # A heavy_setup source must be rejected before calling client.fetch_ref().
+        heavy_spec = replace(
+            real_get_spec("ce"), capabilities=SearchCapabilities(heavy_setup=True)
+        )
+        monkeypatch.setattr(
+            mcp_mod,
+            "get_spec",
+            lambda name: (
+                heavy_spec
+                if str(name).lower() in {"ce", "ceara"}
+                else real_get_spec(name)
+            ),
+        )
         before = len(fake_client.fetch_calls)
         with pytest.raises(Exception) as exc_info:
             await server.call_tool(
@@ -592,16 +618,22 @@ async def test_mcp_server_aclose_and_lifespan_close_archive_index(
     await server.aclose()
     assert idx._index._conn_cache == {}
 
-    # Also verify the MCP lifespan shutdown hook closes cached archive connections.
-    lifespan_fn = getattr(server, "_lifespan", None) or getattr(
-        getattr(server, "_mcp_server", None), "lifespan", None
+    # Also verify the MCP lifespan shutdown hook closes cached archive connections
+    # on a fresh server instance, and assert the lifespan hook is actually found!
+    server2 = create_mcp_server(tmp_path)
+    idx2 = created_indexes[1]
+    lifespan_fn = (
+        getattr(server2, "_lifespan", None)
+        or getattr(getattr(server2, "settings", None), "lifespan", None)
+        or getattr(getattr(server2, "_lowlevel_server", None), "lifespan", None)
+        or getattr(getattr(server2, "_mcp_server", None), "lifespan", None)
     )
-    if lifespan_fn is not None:
-        _extract_tool_result(await server.call_tool("list_sources", {}))
-        assert len(idx._index._conn_cache) == 2
-        async with lifespan_fn(server):
-            assert len(idx._index._conn_cache) == 2
-        assert idx._index._conn_cache == {}
+    assert lifespan_fn is not None
+    _extract_tool_result(await server2.call_tool("list_sources", {}))
+    assert len(idx2._index._conn_cache) == 2
+    async with lifespan_fn(server2):
+        assert len(idx2._index._conn_cache) == 2
+    assert idx2._index._conn_cache == {}
 
 
 def test_mcp_allowed_domains_cover_all_registered_sources():
@@ -668,3 +700,162 @@ def test_run_mcp_server_dispatches_transports(monkeypatch, tmp_path):
 
     with pytest.raises(ValueError, match="transport must be"):
         run_mcp_server(tmp_path, transport="invalid")  # type: ignore[arg-type]
+
+
+async def test_mcp_default_client_factory_wires_ssrf_guards_and_blocks_redirects():
+    from unittest.mock import AsyncMock, MagicMock
+
+    from legisbr.mcp_server import _default_client_factory
+    from legisbr.registry import get_spec
+
+    async with _default_client_factory() as client:
+        assert client.block_private_ips is True
+        assert client.url_validator is not None
+        http = client._get_http_client(get_spec("federal"))
+        assert http.block_private_ips is True
+        assert http.url_validator is not None
+
+        # Simulate a 302 redirect from an allowlisted portal to cloud metadata IP.
+        redirect_resp = MagicMock()
+        redirect_resp.status = 302
+        redirect_resp.reason = "Found"
+        redirect_resp.url = "https://www2.camara.leg.br/redirect"
+        redirect_resp.headers = {"Location": "http://169.254.169.254/latest/meta-data/"}
+
+        class _RedirectCM:
+            async def __aenter__(self):
+                return redirect_resp
+
+            async def __aexit__(self, *exc):
+                return None
+
+        fake_session = MagicMock()
+        fake_session.closed = False
+        fake_session.close = AsyncMock()
+        fake_session.request = MagicMock(return_value=_RedirectCM())
+        http._default_session = fake_session
+
+        with pytest.raises(ValueError, match="not allowed|Private"):
+            await http.request("https://www2.camara.leg.br/redirect")
+        assert fake_session.request.call_count == 1
+        assert fake_session.request.call_args.kwargs.get("allow_redirects") is False
+
+
+async def test_mcp_evicted_and_expired_ref_id_raises_and_zero_limit_and_empty_ref(
+    tmp_path, monkeypatch
+):
+    from legisbr import mcp_server as mcp_mod
+
+    await _build_archive(tmp_path)
+    fake_client = _FakeClient()
+    monkeypatch.setattr(mcp_mod, "_MAX_CACHED_REFS", 2)
+    server = create_mcp_server(
+        tmp_path, allow_live_fetch=True, client_factory=lambda: fake_client
+    )
+    try:
+        # limit <= 0 returns [] without hitting DB or live client.
+        assert (
+            _extract_tool_result(
+                await server.call_tool(
+                    "search_legislation", {"query": "constituicao", "limit": 0}
+                )
+            )
+            == []
+        )
+        assert (
+            _extract_tool_result(
+                await server.call_tool(
+                    "live_search_norms", {"source": "federal", "year": 2024, "limit": 0}
+                )
+            )
+            == []
+        )
+        assert fake_client.search_calls == []
+
+        # Empty ref={} is rejected before calling client.fetch_ref().
+        with pytest.raises(Exception) as exc_info:
+            await server.call_tool("live_fetch_norm", {"source": "federal", "ref": {}})
+        cause = exc_info.value.__cause__ or exc_info.value
+        assert isinstance(cause, ValueError) and "document_url" in str(cause)
+        assert fake_client.fetch_calls == []
+
+        # Fetch 3 refs with max cache size 2 -> first ref handle is evicted.
+        refs = _extract_tool_result(
+            await server.call_tool(
+                "live_search_norms", {"source": "federal", "year": 2024, "limit": 3}
+            )
+        )
+        assert len(refs) == 3
+        evicted_full_ref = refs[0]
+        # Passing the full evicted dict (with _ref_id + public fields) MUST raise expired-handle error!
+        with pytest.raises(Exception) as exc_info:
+            await server.call_tool(
+                "live_fetch_norm", {"source": "federal", "ref": evicted_full_ref}
+            )
+        cause = exc_info.value.__cause__ or exc_info.value
+        assert "Unknown or expired ref handle" in str(cause)
+        assert fake_client.fetch_calls == []
+
+        # Expire TTL on remaining handles and confirm they fail cleanly.
+        now = mcp_mod.time.monotonic()
+        monkeypatch.setattr(
+            mcp_mod.time, "monotonic", lambda: now + mcp_mod._REF_TTL_SECONDS + 10.0
+        )
+        with pytest.raises(Exception) as exc_info:
+            await server.call_tool(
+                "live_fetch_norm", {"source": "federal", "ref": refs[-1]}
+            )
+        cause = exc_info.value.__cause__ or exc_info.value
+        assert "Unknown or expired ref handle" in str(cause)
+        assert fake_client.fetch_calls == []
+    finally:
+        await server.aclose()
+
+
+def test_run_mcp_server_warns_non_loopback_and_passes_host_to_mcp_v1_init(
+    monkeypatch, tmp_path, caplog
+):
+    import logging
+
+    from legisbr import mcp_server as mod
+
+    v1_init_kwargs: list[dict[str, Any]] = []
+    v1_run_calls: list[dict[str, Any]] = []
+
+    class _FakeFastMCP:
+        def __init__(self, name: str, **kwargs: Any) -> None:
+            v1_init_kwargs.append({"name": name, **kwargs})
+
+        def tool(self):
+            def _dec(fn):
+                return fn
+
+            return _dec
+
+        def run(self, **kwargs: Any) -> None:
+            v1_run_calls.append(kwargs)
+
+    monkeypatch.setattr(mod, "_load_mcp_server_class", lambda: (_FakeFastMCP, 1))
+
+    with caplog.at_level(logging.WARNING, logger="legisbr.mcp_server"):
+        run_mcp_server(
+            tmp_path,
+            allow_live_fetch=True,
+            transport="streamable-http",
+            host="0.0.0.0",
+            port=9001,
+        )
+
+    assert len(v1_init_kwargs) == 1
+    assert v1_init_kwargs[0]["host"] == "0.0.0.0"
+    assert v1_init_kwargs[0]["port"] == 9001
+    assert v1_run_calls == [{"transport": "streamable-http"}]
+    assert any("0.0.0.0" in rec.message for rec in caplog.records)
+
+
+def test_mcp_server_has_no_sync_discover_helper():
+    from legisbr import mcp_server as mod
+    from legisbr.core.archive import AsyncArchiveIndex
+
+    assert not hasattr(mod, "_resolve_archive_source")
+    assert not hasattr(AsyncArchiveIndex, "_discover")

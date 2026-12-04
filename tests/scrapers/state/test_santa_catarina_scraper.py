@@ -95,6 +95,161 @@ class TestListing:
         with pytest.raises(ValueError, match="listing"):
             [ref async for ref in scraper.list_type(2024, "Executivo", "executivo")]
 
+    async def test_new_exibindo_and_nenhum_resultado_listing_pages(self):
+        scraper = _make_scraper()
+        page1 = (
+            "<html><body><p>Exibindo 1 - 5 de 264</p>"
+            f"{_card('/ato-normativo/legislativo/10', 'LEI Nº 10')}"
+            f"{_FOOTER}</body></html>"
+        )
+        page2 = (
+            f"<html><body><p>Nenhum resultado encontrado.</p>{_FOOTER}</body></html>"
+        )
+        scraper.http.request.side_effect = [
+            make_mock_response(page1),
+            *(make_mock_response(page2) for _ in range(5)),
+        ]
+        refs = [
+            ref async for ref in scraper.list_type(2012, "Legislativo", "legislativo")
+        ]
+        assert [ref["title"] for ref in refs] == ["LEI Nº 10"]
+
+    async def test_listing_uses_page_size_50_parallel_paginate_and_deterministic_dedup(
+        self,
+    ):
+        import asyncio
+        from urllib.parse import parse_qs, urlsplit
+
+        scraper = _make_scraper(workers=4)
+        active = 0
+        max_active = 0
+        requested_urls: list[str] = []
+
+        async def fake_request(url: str, **_kwargs: object):
+            nonlocal active, max_active
+            requested_urls.append(url)
+            q = parse_qs(urlsplit(url).query)
+            page = int(q["page"][0])
+            if page == 1:
+                cards = _card("/ato-normativo/legislativo/1", "LEI Nº 1") + _card(
+                    "/ato-normativo/legislativo/2", "LEI Nº 2"
+                )
+                return make_mock_response(
+                    f"<html><body><p>Exibindo 1 - 50 de 200</p>{cards}{_FOOTER}</body></html>"
+                )
+            active += 1
+            max_active = max(max_active, active)
+            try:
+                # Reverse sleep so later pages finish first; output order must still be deterministic!
+                await asyncio.sleep(0.03 if page == 2 else 0.01)
+                if page == 2:
+                    # Repeats href /2 from page 1 and duplicates /3 within page 2.
+                    cards = (
+                        _card("/ato-normativo/legislativo/2", "LEI Nº 2")
+                        + _card("/ato-normativo/legislativo/3", "LEI Nº 3")
+                        + _card("/ato-normativo/legislativo/3", "LEI Nº 3")
+                    )
+                elif page == 3:
+                    # Repeats /3 from page 2 and adds /4.
+                    cards = _card("/ato-normativo/legislativo/3", "LEI Nº 3") + _card(
+                        "/ato-normativo/legislativo/4", "LEI Nº 4"
+                    )
+                elif page == 4:
+                    cards = _card("/ato-normativo/legislativo/5", "LEI Nº 5")
+                else:
+                    return make_mock_response(
+                        f"<html><body><p>Nenhum resultado encontrado.</p>{_FOOTER}</body></html>"
+                    )
+                return make_mock_response(
+                    f"<html><body><p>Exibindo {(page - 1) * 50 + 1} - {page * 50} de 200</p>{cards}{_FOOTER}</body></html>"
+                )
+            finally:
+                active -= 1
+
+        scraper.http.request.side_effect = fake_request
+        refs = [
+            ref async for ref in scraper.list_type(2024, "Legislativo", "legislativo")
+        ]
+
+        assert [ref["title"] for ref in refs] == [
+            "LEI Nº 1",
+            "LEI Nº 2",
+            "LEI Nº 3",
+            "LEI Nº 4",
+            "LEI Nº 5",
+        ]
+        assert all("_href" not in ref for ref in refs)
+        assert len(requested_urls) == 4
+        assert all("&pageSize=50&sort=data_desc" in url for url in requested_urls)
+        assert max_active >= 2
+
+    async def test_listing_parses_dot_formatted_total_and_skips_page2_for_single_page(
+        self,
+    ):
+        scraper = _make_scraper(workers=4)
+
+        async def fake_request(url: str, **_kwargs: object):
+            from urllib.parse import parse_qs, urlsplit
+
+            page = int(parse_qs(urlsplit(url).query)["page"][0])
+            if page > 25:
+                return make_mock_response(
+                    f"<html><body><p>Nenhum resultado encontrado.</p>{_FOOTER}</body></html>"
+                )
+            return make_mock_response(
+                f"<html><body><p>Exibindo 1 - 50 de 1.001</p>"
+                f"{_card(f'/ato-normativo/executivo/{page}', f'DEC-{page:06d} 01/01/2024')}"
+                f"{_FOOTER}</body></html>"
+            )
+
+        scraper.http.request.side_effect = fake_request
+        refs = [ref async for ref in scraper.list_type(2024, "Executivo", "executivo")]
+        # calc_pages(1001, 50) == 21 pages.
+        assert len(refs) == 21
+        assert scraper.http.request.await_count == 21
+
+        # Single page (total <= 50) makes only 1 HTTP request.
+        scraper.http.request.reset_mock()
+        scraper.http.request.side_effect = [
+            make_mock_response(
+                "<html><body><p>Exibindo 1 - 10 de 10</p>"
+                f"{_card('/ato-normativo/executivo/99', 'DEC-000099 01/01/2024')}"
+                f"{_FOOTER}</body></html>"
+            )
+        ]
+        single = [
+            ref async for ref in scraper.list_type(2024, "Executivo", "executivo")
+        ]
+        assert len(single) == 1
+        assert scraper.http.request.await_count == 1
+
+    async def test_empty_icon_link_before_titled_link_is_not_shadowed(self):
+        scraper = _make_scraper()
+        card_with_icon_first = (
+            '<div class="mb-3 card"><div class="card-body"><div class="card-title h5">'
+            '<a href="/ato-normativo/legislativo/42"><svg></svg></a>'
+            '<span class="external-link-wrapper">'
+            '<a href="/ato-normativo/legislativo/42">LEI Nº 42</a>'
+            "</span></div></div></div>"
+        )
+        page1 = f"<html><body><p>Exibindo 1 - 1 de 1</p>{card_with_icon_first}{_FOOTER}</body></html>"
+        page2 = (
+            f"<html><body><p>Nenhum resultado encontrado.</p>{_FOOTER}</body></html>"
+        )
+        scraper.http.request.side_effect = [
+            make_mock_response(page1),
+            make_mock_response(page2),
+        ]
+        refs = [
+            ref async for ref in scraper.list_type(2012, "Legislativo", "legislativo")
+        ]
+        assert len(refs) == 1
+        assert refs[0]["title"] == "LEI Nº 42"
+        assert (
+            refs[0]["document_url"]
+            == "https://leis.alesc.sc.gov.br/ato-normativo/legislativo/42"
+        )
+
 
 def _doc_page(title: str) -> str:
     return (
@@ -245,4 +400,76 @@ class TestFetch:
             )
         ]
         assert len(const) == 1 and "52785" in const[0]["document_url"]
+        scraper.http.request.assert_not_awaited()
+
+    async def test_list_type_deduplicates_duplicate_hrefs_within_same_page(self):
+        scraper = _make_scraper()
+        dup_cards = _card("/ato-normativo/legislativo/1", "LEI Nº 1") + _card(
+            "/ato-normativo/legislativo/1", "LEI Nº 1"
+        )
+        scraper.http.request.side_effect = [
+            make_mock_response(_listing(dup_cards)),
+            make_mock_response(_listing()),
+        ]
+        refs = [
+            ref async for ref in scraper.list_type(2024, "Legislativo", "legislativo")
+        ]
+        assert len(refs) == 1
+
+    async def test_search_refs_supports_real_norm_types_with_branch_narrowing(self):
+        assert SantaCatarinaScraper.list_documents is BaseScraper.list_documents
+        scraper = _make_scraper(years=range(1946, 2026))
+        # Legislative norm type ("Lei") queries only /legislativo and excludes Lei Complementar.
+        leg_cards = _card(
+            "/ato-normativo/legislativo/1", "LEI Nº 15.805, de 13 de abril de 2024"
+        ) + _card(
+            "/ato-normativo/legislativo/2",
+            "LEI COMPLEMENTAR Nº 582, de 30 de novembro de 2024",
+        )
+        scraper.http.request.side_effect = [
+            make_mock_response(_listing(leg_cards)),
+            make_mock_response(_listing()),
+        ]
+        leis = [
+            ref
+            async for ref in scraper.search_refs(
+                Query(years=2024, type="Lei"), strict_native=True
+            )
+        ]
+        assert [ref["type"] for ref in leis] == ["Lei"]
+        assert [ref["title"] for ref in leis] == [
+            "LEI Nº 15.805, de 13 de abril de 2024"
+        ]
+        called_urls = [call.args[0] for call in scraper.http.request.await_args_list]
+        assert all("/legislativo?ano=2024" in url for url in called_urls)
+
+        # Executive norm type ("Decreto") queries only /executivo and filters out Portaria.
+        scraper.http.request.reset_mock()
+        exec_cards = _card(
+            "/ato-normativo/executivo/10", "DEC-000952 08/05/2024"
+        ) + _card("/ato-normativo/executivo/11", "PRT-001365 21/08/2024")
+        scraper.http.request.side_effect = [
+            make_mock_response(_listing(exec_cards)),
+            make_mock_response(_listing()),
+        ]
+        decretos = [
+            ref
+            async for ref in scraper.search_refs(
+                Query(years=2024, type="Decreto"), strict_native=True
+            )
+        ]
+        assert [ref["type"] for ref in decretos] == ["Decreto"]
+        assert [ref["title"] for ref in decretos] == ["DEC-000952 08/05/2024"]
+        called_urls = [call.args[0] for call in scraper.http.request.await_args_list]
+        assert all("/executivo?ano=2024" in url for url in called_urls)
+
+        # Unknown type returns early with 0 HTTP calls.
+        scraper.http.request.reset_mock()
+        unknown = [
+            ref
+            async for ref in scraper.search_refs(
+                Query(years=2024, type="TipoInexistente"), strict_native=True
+            )
+        ]
+        assert unknown == []
         scraper.http.request.assert_not_awaited()

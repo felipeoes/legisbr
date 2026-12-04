@@ -2,10 +2,17 @@ from __future__ import annotations
 
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import replace
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
-from legisbr.core.convert import calc_pages
+from legisbr.core.convert import (
+    bytes_to_markdown,
+    calc_pages,
+    detect_extension,
+    is_pdf,
+    sniff_extension,
+)
 from legisbr.core.document import DocRef, Document, clean_title
 from legisbr.core.query import (
     Query,
@@ -13,6 +20,8 @@ from legisbr.core.query import (
     UnsupportedQueryError,
     match_type_entry,
     matches_query,
+    normalize_number,
+    normalize_search_text,
 )
 from legisbr.core.scraper import DEFAULT_VALID_SITUATION, BaseScraper
 
@@ -31,6 +40,9 @@ INVALID_SITUATIONS = {
     "Anulada": 6,
 }
 SITUATIONS = {**VALID_SITUATIONS, **INVALID_SITUATIONS}
+_SITUATION_ALIASES = {
+    normalize_search_text(DEFAULT_VALID_SITUATION): "Sem revogação expressa",
+}
 # idTipoNorma values used by the site's search form; the API returns the name in "tipo".
 TYPES = {
     "Constituição Estadual": 59,
@@ -117,9 +129,12 @@ class SaoPauloAlespScraper(BaseScraper):
         resolved_year = year
         if resolved_year is None:
             raw_year = row.get("ano")
-            if raw_year is not None:
-                resolved_year = int(raw_year)
-            else:
+            if raw_year is not None and str(raw_year).strip():
+                try:
+                    resolved_year = int(raw_year)
+                except (TypeError, ValueError):
+                    resolved_year = None
+            if resolved_year is None:
                 match = re.search(
                     r"\b((?:18|19|20)\d{2})\b", str(row.get("data") or "")
                 )
@@ -153,6 +168,23 @@ class SaoPauloAlespScraper(BaseScraper):
         async for row in self.paginate(fetch_page, pages - 1, start=0):
             yield self._row_to_ref(row, year=year, situation=situation)
 
+    @staticmethod
+    def _resolve_situations(query_situation: str) -> list[tuple[str, int]]:
+        target = normalize_search_text(query_situation)
+        if not target:
+            return []
+        exact = match_type_entry(SITUATIONS, query_situation)
+        if exact is not None:
+            return [exact]
+        alias = _SITUATION_ALIASES.get(target)
+        if alias is not None:
+            return [(alias, SITUATIONS[alias])]
+        return [
+            (label, sit_id)
+            for label, sit_id in SITUATIONS.items()
+            if target in normalize_search_text(label)
+        ]
+
     async def search_refs(
         self,
         query: Query,
@@ -173,12 +205,15 @@ class SaoPauloAlespScraper(BaseScraper):
                 return
             base_params["idTipoNorma"] = matched_type[1]
         if query.number is not None:
-            base_params["numero"] = query.number
-        situation_label = DEFAULT_VALID_SITUATION
+            base_params["numero"] = normalize_number(query.number) or query.number
+        target_situations: list[tuple[str, int | None]]
         if query.situation is not None:
-            matched_sit = match_type_entry(SITUATIONS, query.situation)
-            if matched_sit is not None:
-                situation_label, base_params["idsSituacao"] = matched_sit
+            matched_sits = self._resolve_situations(query.situation)
+            if not matched_sits:
+                return
+            target_situations = [(label, sit_id) for label, sit_id in matched_sits]
+        else:
+            target_situations = [(DEFAULT_VALID_SITUATION, None)]
 
         page_size = (
             min(PAGE_SIZE, max(20, query.limit))
@@ -193,50 +228,91 @@ class SaoPauloAlespScraper(BaseScraper):
 
         yielded = 0
         for year in target_years:
-            page = 0
-            total_pages = 1
-            while page < total_pages:
-                params = {**base_params, "page": page, "size": page_size}
-                if year is not None:
-                    params["ano"] = year
-                url = f"{API_URL}/normas?{urlencode(params)}"
-                try:
-                    data = (await self.http.request(url)).json()
-                    if not (
-                        isinstance(data, dict)
-                        and isinstance(data.get("content"), list)
-                        and isinstance(data.get("totalElements"), int)
-                    ):
-                        raise ValueError(f"Malformed ALESP search response: {url}")
-                    total_pages = calc_pages(data["totalElements"], page_size)
-                except Exception as exc:
-                    await self._report_search_error(
-                        {"year": year, "document_url": url}, exc, on_error
-                    )
-                    break
-                for row in data["content"]:
-                    ref = self._row_to_ref(
-                        row,
-                        year=year,
-                        situation=row.get("situacao") or situation_label,
-                    )
-                    ref["title"] = clean_title(ref["title"])
-                    if not matches_query(ref, query):
-                        continue
-                    yield ref
-                    yielded += 1
-                    if query.limit is not None and yielded >= query.limit:
-                        return
-                page += 1
+            for situation_label, situation_id in target_situations:
+                check_query = (
+                    replace(query, situation=situation_label)
+                    if situation_id is not None
+                    else query
+                )
+                page = 0
+                total_pages = 1
+                while page < total_pages:
+                    params = {**base_params, "page": page, "size": page_size}
+                    if year is not None:
+                        params["ano"] = year
+                    if situation_id is not None:
+                        params["idsSituacao"] = situation_id
+                    url = f"{API_URL}/normas?{urlencode(params)}"
+                    try:
+                        data = (await self.http.request(url)).json()
+                        if not (
+                            isinstance(data, dict)
+                            and isinstance(data.get("content"), list)
+                            and isinstance(data.get("totalElements"), int)
+                        ):
+                            raise ValueError(f"Malformed ALESP search response: {url}")
+                        total_pages = calc_pages(data["totalElements"], page_size)
+                    except Exception as exc:
+                        await self._report_search_error(
+                            {"year": year, "document_url": url}, exc, on_error
+                        )
+                        break
+                    if not data["content"]:
+                        break
+                    for row in data["content"]:
+                        ref = self._row_to_ref(
+                            row,
+                            year=year,
+                            situation=row.get("situacao") or situation_label,
+                        )
+                        ref["title"] = clean_title(ref["title"])
+                        if not matches_query(ref, check_query):
+                            continue
+                        yield ref
+                        yielded += 1
+                        if query.limit is not None and yielded >= query.limit:
+                            return
+                    page += 1
 
     async def fetch(self, ref: dict) -> Document:
-        url = ref["text_url"]
+        url = ref.get("text_url")
         if not url:
             raise ValueError("ALESP publishes no text for this norm")
-        if url.lower().endswith(".pdf"):
-            markdown, raw, ext = await self.download(url)
+        response = await self.http.request(url)
+        sniffed = sniff_extension(response.content)
+        is_pdf_target = (
+            is_pdf(response.content, response.content_type)
+            or sniffed == ".pdf"
+            or urlsplit(url).path.lower().endswith(".pdf")
+        )
+        if is_pdf_target:
+            if sniffed != ".pdf":
+                raise ValueError(f"Expected PDF from {url}")
+            markdown = await bytes_to_markdown(
+                response.content,
+                response.headers.get("Content-Type", response.content_type),
+                url,
+                self.http,
+                self.ocr,
+                pdf_executor=self.pdf_executor,
+                pdf_workers=self.pdf_workers,
+            )
+            raw, ext = response.content, ".pdf"
+        elif sniffed in {".docx", ".doc"}:
+            markdown = await bytes_to_markdown(
+                response.content,
+                response.headers.get("Content-Type", response.content_type),
+                url,
+                self.http,
+                self.ocr,
+                pdf_executor=self.pdf_executor,
+                pdf_workers=self.pdf_workers,
+            )
+            raw, ext = (
+                response.content,
+                sniffed or detect_extension(response.content_type, response.filename),
+            )
         else:
-            response = await self.http.request(url)
             # soup(), not text: pages declare their latin-1 charset only in a meta tag.
             soup = response.soup()
             for link in soup.find_all("a"):

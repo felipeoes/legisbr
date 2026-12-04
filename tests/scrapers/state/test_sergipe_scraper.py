@@ -156,7 +156,9 @@ class TestFetch:
 
         doc = await scraper.fetch(_ref(263))
 
-        scraper.http.request.assert_awaited_once_with(f"{API_URL}/263/act")
+        scraper.http.request.assert_awaited_once_with(
+            f"{API_URL}/263/act", ok_statuses=(500,)
+        )
         scraper.download.assert_awaited_once_with(
             act["data"]["arquivoAtualizadoPdf"]["caminho"]
         )
@@ -201,6 +203,276 @@ class TestFetch:
         scraper.http.request = AsyncMock(return_value=_response(act))
         with pytest.raises(ValueError, match="no PDF"):
             await scraper.fetch(_ref(460))
+
+    async def test_list_type_handles_none_act_date(self):
+        scraper = make_scraper(SergipeLegsonScraper)
+        payload = _load("acts_lei_ordinaria_2012_p1.json")
+        payload["data"][0]["actDate"] = None
+        scraper.http.request = AsyncMock(
+            return_value=_response(payload, {"page": 1, "totalPages": 1})
+        )
+        refs = [ref async for ref in scraper.list_type(2012, "Lei Ordinária", 3)]
+        assert refs[0]["date"] == ""
+
+    async def test_fetch_guards_unknown_situation_missing_summary_act_and_caminho(self):
+        act = _load("act_460.json")
+        act["data"]["idSituacao"] = 99
+        act["data"]["ementa"] = None
+        scraper = make_scraper(
+            SergipeLegsonScraper,
+            download=AsyncMock(return_value=(PDF_TEXT, b"%PDF-1.3", ".pdf")),
+        )
+        scraper.http.request = AsyncMock(return_value=_response(act))
+        ref_no_summary = {k: v for k, v in _ref(460).items() if k != "summary"}
+        doc = await scraper.fetch(ref_no_summary)
+        assert doc.situation == DEFAULT_VALID_SITUATION
+        assert doc.summary == ""
+
+        # Missing act data raises ValueError.
+        scraper.http.request = AsyncMock(return_value=_response({"data": None}))
+        with pytest.raises(ValueError, match="Malformed Sergipe act"):
+            await scraper.fetch(_ref(460))
+
+        # File object without caminho raises ValueError.
+        act_no_caminho = _load("act_460.json")
+        act_no_caminho["data"]["arquivoAtualizadoPdf"] = None
+        act_no_caminho["data"]["arquivo"] = {"caminho": ""}
+        scraper.http.request = AsyncMock(return_value=_response(act_no_caminho))
+        with pytest.raises(ValueError, match="no PDF"):
+            await scraper.fetch(_ref(460))
+
+    async def test_minio_object_not_found_500_fails_immediately_without_retries(self):
+        from legisbr.core.http import HttpClient, HttpError
+        from legisbr.core.store import Store
+
+        class _FakeResp:
+            def __init__(self, url: str, status: int, body: bytes) -> None:
+                self.url = url
+                self.status = status
+                self.reason = "Internal Server Error"
+                self.headers = {"Content-Type": "text/plain"}
+                self._body = body
+
+            async def __aenter__(self) -> _FakeResp:
+                return self
+
+            async def __aexit__(self, *args: object) -> None:
+                return None
+
+            async def read(self) -> bytes:
+                return self._body
+
+        class _FakeSession:
+            def __init__(self, body: bytes) -> None:
+                self.body = body
+                self.calls = 0
+
+            def request(self, _method: str, url: str, **_kwargs: object) -> _FakeResp:
+                self.calls += 1
+                return _FakeResp(url, 500, self.body)
+
+        http = HttpClient(rps=1000, max_retries=3)
+        session = _FakeSession(
+            b'{"error":"Minio.Exceptions.ObjectNotFoundException: Object does not exist"}'
+        )
+        http._ensure_session = AsyncMock(return_value=session)
+        scraper = SergipeLegsonScraper(
+            store=Store(":memory:"), http=http, years=range(2012, 2013)
+        )
+        with pytest.raises(ValueError, match="Sergipe act PDF missing in MinIO"):
+            await scraper.fetch(_ref(999))
+        assert session.calls == 1
+        assert http.stats["requests"] == 1
+        assert http.stats["retries"] == 0
+
+        # Non-MinIO 500 still raises HttpError.
+        http2 = HttpClient(rps=1000, max_retries=3)
+        session2 = _FakeSession(b"Database timeout")
+        http2._ensure_session = AsyncMock(return_value=session2)
+        scraper2 = SergipeLegsonScraper(
+            store=Store(":memory:"), http=http2, years=range(2012, 2013)
+        )
+        with pytest.raises(HttpError) as exc_info:
+            await scraper2.fetch(_ref(998))
+        assert exc_info.value.status == 500
+        assert session2.calls == 1
+
+    async def test_minio_download_concurrency_capped_at_6_under_16_workers(self):
+        import asyncio
+
+        from legisbr.core.http import HttpClient
+        from legisbr.core.store import Store
+
+        act = _load("act_263.json")
+        http = HttpClient(rps=1000, max_retries=1)
+        api_active = 0
+        max_api_active = 0
+        minio_active = 0
+        max_minio_active = 0
+
+        async def fake_request(url: str, **_kwargs: object) -> Response:
+            nonlocal api_active, max_api_active
+            if "/acts?" in url:
+                q = parse_qs(urlsplit(url).query)
+                if q["TypeAct"] != ["2"]:
+                    return _response(
+                        {"success": True, "statusCode": 200, "data": []},
+                        {"page": 1, "totalPages": 0},
+                    )
+                data = [
+                    {
+                        "id": 1000 + i,
+                        "number": str(i),
+                        "summary": f"Lei {i}",
+                        "actDate": "2012-05-31T00:00:00",
+                        "publicationDate": "2012-06-01T00:00:00",
+                    }
+                    for i in range(1, 25)
+                ]
+                return _response(
+                    {"success": True, "statusCode": 200, "data": data},
+                    {"page": 1, "totalPages": 1},
+                )
+            api_active += 1
+            max_api_active = max(max_api_active, api_active)
+            try:
+                await asyncio.sleep(0.01)
+                return _response(act)
+            finally:
+                api_active -= 1
+
+        async def fake_download(_url: str) -> tuple[str, bytes, str]:
+            nonlocal minio_active, max_minio_active
+            minio_active += 1
+            max_minio_active = max(max_minio_active, minio_active)
+            try:
+                await asyncio.sleep(0.03)
+                return (PDF_TEXT, b"%PDF-1.4", ".pdf")
+            finally:
+                minio_active -= 1
+
+        http.request = AsyncMock(side_effect=fake_request)
+        scraper = SergipeLegsonScraper(
+            store=Store(":memory:", save_raw=False),
+            http=http,
+            years=range(2012, 2013),
+            workers=16,
+        )
+        scraper.download = AsyncMock(side_effect=fake_download)
+
+        async with scraper:
+            result = await scraper.run()
+
+        assert result.docs == 24
+        assert result.errors == 0
+        assert max_minio_active == 6
+        assert max_api_active > 6
+
+
+class TestSearchRefs:
+    def test_declares_native_year_type_number_capabilities(self):
+        from legisbr.core.query import SearchCapabilities
+
+        assert "capabilities" in SergipeLegsonScraper.__dict__
+        assert SergipeLegsonScraper.capabilities == SearchCapabilities(
+            native_year=True, native_type=True, native_number=True
+        )
+
+    async def test_search_refs_with_number_and_type_uses_act_details(self):
+        from legisbr.core.query import Query
+
+        act = _load("act_263.json")
+        scraper = make_scraper(SergipeLegsonScraper)
+        scraper.http.request = AsyncMock(return_value=_response(act))
+
+        refs = [
+            ref
+            async for ref in scraper.search_refs(
+                Query(years=2012, type="Lei Complementar", number="222"),
+                strict_native=True,
+            )
+        ]
+
+        assert len(refs) == 1
+        assert refs[0]["document_url"] == f"{API_URL}/263/act"
+        assert refs[0]["number"] == "222"
+        assert refs[0]["year"] == 2012
+        assert refs[0]["type"] == "Lei Complementar"
+        assert refs[0]["situation"] == "Em Vigor"
+        scraper.http.request.assert_awaited_once_with(
+            f"{API_URL}/act/details?Number=222&ActTypeId=2",
+            ok_statuses=(404,),
+        )
+
+    async def test_search_refs_with_number_only_probes_types_and_handles_404(self):
+        from legisbr.core.query import Query
+
+        act = _load("act_263.json")
+        not_found = Response(
+            f"{API_URL}/act/details",
+            404,
+            {"Content-Type": "application/json"},
+            json.dumps(
+                {
+                    "success": False,
+                    "statusCode": 404,
+                    "data": None,
+                    "message": "Ato não encontrado",
+                }
+            ).encode(),
+        )
+
+        async def request(url: str, **_kwargs: object) -> Response:
+            if "ActTypeId=2" in url:
+                return _response(act)
+            return not_found
+
+        scraper = make_scraper(SergipeLegsonScraper)
+        scraper.http.request = AsyncMock(side_effect=request)
+
+        refs = [
+            ref
+            async for ref in scraper.search_refs(
+                Query(number="222/2012"), strict_native=True
+            )
+        ]
+        assert len(refs) == 1
+        assert refs[0]["document_url"] == f"{API_URL}/263/act"
+        called_urls = [c.args[0] for c in scraper.http.request.await_args_list]
+        assert all("/act/details?Number=222&ActTypeId=" in u for u in called_urls)
+        assert len(called_urls) == len(TYPES)
+
+    async def test_search_refs_without_number_falls_back_to_super_and_strict_native(
+        self,
+    ):
+        from legisbr.core.query import Query, UnsupportedQueryError
+
+        scraper = make_scraper(SergipeLegsonScraper)
+        with pytest.raises(UnsupportedQueryError):
+            [
+                ref
+                async for ref in scraper.search_refs(
+                    Query(years=2012, text="tributo"), strict_native=True
+                )
+            ]
+
+        assert [
+            ref
+            async for ref in scraper.search_refs(
+                Query(number="222", type="TipoInexistente"), strict_native=True
+            )
+        ] == []
+        scraper.http.request.assert_not_awaited()
+
+        scraper.http.request = AsyncMock(return_value=_listing_page(1, 1))
+        refs = [
+            ref
+            async for ref in scraper.search_refs(
+                Query(years=2012, type="Lei Ordinária"), strict_native=True
+            )
+        ]
+        assert len(refs) == 2
+        assert "/acts?" in scraper.http.request.await_args.args[0]
 
 
 class TestCleanLegisonMarkdown:

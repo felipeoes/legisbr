@@ -1,8 +1,10 @@
 from __future__ import annotations
+
+import asyncio
 import logging
 import re
-from collections.abc import AsyncIterator, Iterator
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
+from dataclasses import dataclass, replace
 from typing import Any
 from urllib.parse import urljoin
 from xml.etree import ElementTree as ET
@@ -10,8 +12,14 @@ from xml.etree import ElementTree as ET
 from bs4 import BeautifulSoup, Tag
 
 from legisbr.core.convert import calc_pages
-from legisbr.core.document import Document
-from legisbr.core.query import SearchCapabilities
+from legisbr.core.document import DocRef, Document, clean_title
+from legisbr.core.query import (
+    Query,
+    SearchCapabilities,
+    UnsupportedQueryError,
+    match_type_entry,
+    matches_query,
+)
 from legisbr.core.scraper import DEFAULT_VALID_SITUATION, BaseScraper
 
 logger = logging.getLogger(__name__)
@@ -52,7 +60,7 @@ class MaranhaoAlemaScraper(BaseScraper):
     situations = SITUATIONS
     base_url = "https://legislacao.al.ma.leg.br"
     capabilities = SearchCapabilities(native_year=True, native_type=True)
-    _TOTAL_RESULTS_RE = re.compile("(\\d+)\\s+registro\\(s\\)\\s+encontrado\\(s\\)")
+    _TOTAL_RESULTS_RE = re.compile(r"(\d[\d.]*)\s+registro\(s\)\s+encontrado\(s\)")
     _USER_INPUT_FIELDS = {
         "in_tipo_doc_focus",
         "in_tipo_doc_input",
@@ -73,6 +81,7 @@ class MaranhaoAlemaScraper(BaseScraper):
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self._rows_per_page = 10
+        self._jsf_lock = asyncio.Lock()
 
     def _build_search_url(self) -> str:
         return f"{self.base_url}/ged/busca.html"
@@ -83,7 +92,7 @@ class MaranhaoAlemaScraper(BaseScraper):
         return value if isinstance(value, str) else default
 
     @staticmethod
-    def _get_search_button_name(soup: BeautifulSoup) -> str:
+    def _get_search_button_name(soup: BeautifulSoup | Tag) -> str:
         for button in soup.find_all("button"):
             if "Consultar" in button.get_text(" ", strip=True):
                 if not isinstance(button, Tag):
@@ -96,11 +105,24 @@ class MaranhaoAlemaScraper(BaseScraper):
         return ""
 
     def _extract_form_state(self, soup: BeautifulSoup) -> JSFFormState | None:
-        form = soup.find("form", action=re.compile("/ged/busca\\.html"))
-        if not isinstance(form, Tag):
+        candidates = [
+            tag
+            for tag in soup.find_all("form", action=re.compile(r"/ged/busca\.html"))
+            if isinstance(tag, Tag)
+        ]
+        if not candidates:
             return None
+        form = next(
+            (
+                candidate
+                for candidate in candidates
+                if candidate.find(attrs={"name": "in_tipo_doc_input"}) is not None
+                or self._get_search_button_name(candidate)
+            ),
+            candidates[0],
+        )
         fields: dict[str, str] = {}
-        for tag in soup.select("input[name], textarea[name], select[name]"):
+        for tag in form.select("input[name], textarea[name], select[name]"):
             if not isinstance(tag, Tag):
                 continue
             name = str(self._string_attr(tag, "name"))
@@ -127,7 +149,7 @@ class MaranhaoAlemaScraper(BaseScraper):
                     if isinstance(selected, Tag)
                     else ""
                 )
-        search_button_name = self._get_search_button_name(soup) or "j_idt72"
+        search_button_name = self._get_search_button_name(form) or "j_idt72"
         return JSFFormState(
             action_url=urljoin(
                 self.base_url, self._string_attr(form, "action", "/ged/busca.html")
@@ -365,7 +387,7 @@ class MaranhaoAlemaScraper(BaseScraper):
     def _get_total_docs(self, soup: BeautifulSoup) -> int:
         text = soup.get_text(" ", strip=True)
         match = self._TOTAL_RESULTS_RE.search(text)
-        return int(match.group(1)) if match else 0
+        return int(match.group(1).replace(".", "")) if match else 0
 
     def _get_docs_links(
         self, source: str | BeautifulSoup, norm_type: str
@@ -456,36 +478,78 @@ class MaranhaoAlemaScraper(BaseScraper):
             return (None, None, "", ())
         return (result_state, soup, subtype_field_name, subtype_values)
 
-    async def list_type(
-        self, year: int, norm_type: str, spec: Any
-    ) -> AsyncIterator[dict]:
-        if norm_type == "Constituição Estadual":
-            if year == self.years.start:
-                # Resolve the PDF here: a JSF page GET during a later search
-                # resets the shared session and breaks that search.
-                url = urljoin(f"{self.base_url}/ged/", spec)
-                pdf = (
-                    (await self.http.request(url))
-                    .soup()
-                    .find("object", class_="view-pdf-constituicao")
-                )
-                if pdf is None or not pdf.get("data"):
-                    raise ValueError("Maranhão constitution has no PDF link")
-                yield {
-                    "year": _CONSTITUTION_YEAR,
-                    "type": norm_type,
-                    "title": "Constituição Estadual do Maranhão",
-                    "document_url": url,
-                    "_pdf_link": urljoin(self.base_url, pdf["data"]),
-                    "situation": DEFAULT_VALID_SITUATION,
-                    "constitution": True,
-                }
-            return
-        subtypes = (
-            spec["subtypes"].items() if isinstance(spec, dict) else [(None, None)]
+    def _should_list_constitution(self, year: int) -> bool:
+        return year == _CONSTITUTION_YEAR or (
+            bool(self.years)
+            and _CONSTITUTION_YEAR not in self.years
+            and year == self.years.start
         )
-        norm_id = spec["id"] if isinstance(spec, dict) else spec
-        for subtype, subtype_id in subtypes:
+
+    def _resolve_type_targets(
+        self, type_name: str
+    ) -> list[tuple[str, Any, str | None, Any]]:
+        matched = match_type_entry(self.types, type_name)
+        if matched is not None:
+            name, spec = matched
+            if isinstance(spec, dict):
+                return [
+                    (name, spec["id"], subtype, subtype_id)
+                    for subtype, subtype_id in spec["subtypes"].items()
+                ]
+            return [(name, spec, None, None)]
+        for name, spec in self.types.items():
+            if not isinstance(spec, dict):
+                continue
+            matched_sub = match_type_entry(spec["subtypes"], type_name)
+            if matched_sub is not None:
+                return [(name, spec["id"], matched_sub[0], matched_sub[1])]
+        return []
+
+    def _all_type_targets(self) -> list[tuple[str, Any, str | None, Any]]:
+        targets: list[tuple[str, Any, str | None, Any]] = []
+        for name, spec in self.types.items():
+            if isinstance(spec, dict):
+                for subtype, subtype_id in spec["subtypes"].items():
+                    targets.append((name, spec["id"], subtype, subtype_id))
+            else:
+                targets.append((name, spec, None, None))
+        return targets
+
+    async def _fetch_constitution_ref(self, spec: str) -> dict:
+        # Resolve the PDF here: a JSF page GET during a later search
+        # resets the shared session and breaks that search.
+        url = urljoin(f"{self.base_url}/ged/", spec)
+        async with self._jsf_lock:
+            pdf = (
+                (await self.http.request(url))
+                .soup()
+                .find("object", class_="view-pdf-constituicao")
+            )
+        if pdf is None or not pdf.get("data"):
+            raise ValueError("Maranhão constitution has no PDF link")
+        return {
+            "year": _CONSTITUTION_YEAR,
+            "type": "Constituição Estadual",
+            "title": "Constituição Estadual do Maranhão",
+            "document_url": url,
+            "_pdf_link": urljoin(self.base_url, pdf["data"]),
+            "situation": DEFAULT_VALID_SITUATION,
+            "constitution": True,
+        }
+
+    async def _fetch_jsf_refs(
+        self,
+        year: int,
+        norm_type: str,
+        norm_id: Any,
+        subtype: str | None,
+        subtype_id: Any,
+        *,
+        filter_query: Query | None = None,
+        remaining_limit: int | None = None,
+    ) -> list[dict]:
+        collected: list[dict] = []
+        async with self._jsf_lock:
             state, soup, field, values = await self._search_norms(
                 norm_type, norm_id, year, subtype, subtype_id
             )
@@ -512,14 +576,132 @@ class MaranhaoAlemaScraper(BaseScraper):
                     if "table_resultados" not in updates:
                         raise ValueError("Maranhão pagination is missing results")
                     soup = BeautifulSoup(updates["table_resultados"], "lxml")
-                for ref in self._get_docs_links(soup, effective_type):
-                    yield {
-                        **ref,
+                for raw in self._get_docs_links(soup, effective_type) or []:
+                    ref = {
+                        **raw,
                         "year": year,
                         "type": effective_type,
                         "situation": DEFAULT_VALID_SITUATION,
-                        "document_url": ref["_pdf_link"],
+                        "document_url": raw["_pdf_link"],
                     }
+                    if filter_query is not None:
+                        ref["title"] = clean_title(ref["title"])
+                        if not matches_query(ref, filter_query):
+                            continue
+                    collected.append(ref)
+                    if (
+                        remaining_limit is not None
+                        and len(collected) >= remaining_limit
+                    ):
+                        return collected
+        return collected
+
+    async def list_type(
+        self, year: int, norm_type: str, spec: Any
+    ) -> AsyncIterator[dict]:
+        if norm_type == "Constituição Estadual":
+            if self._should_list_constitution(year):
+                yield await self._fetch_constitution_ref(spec)
+            return
+        subtypes = (
+            spec["subtypes"].items() if isinstance(spec, dict) else [(None, None)]
+        )
+        norm_id = spec["id"] if isinstance(spec, dict) else spec
+        for subtype, subtype_id in subtypes:
+            for ref in await self._fetch_jsf_refs(
+                year, norm_type, norm_id, subtype, subtype_id
+            ):
+                yield ref
+
+    async def _iter_year_refs(
+        self, year: int | None, types: Sequence[str] | None
+    ) -> AsyncIterator[DocRef]:
+        if types is None or year is None:
+            async for ref in super()._iter_year_refs(year, types):
+                yield ref
+            return
+        seen: set[tuple[str, str | None]] = set()
+        targets: list[tuple[str, Any, str | None, Any]] = []
+        for requested in types:
+            for target in self._resolve_type_targets(requested):
+                key = (target[0], target[2])
+                if key not in seen:
+                    seen.add(key)
+                    targets.append(target)
+        for norm_type, norm_id, subtype, subtype_id in targets:
+            effective_type = subtype or norm_type
+            try:
+                if norm_type == "Constituição Estadual":
+                    if self._should_list_constitution(year):
+                        yield await self._fetch_constitution_ref(norm_id)
+                    continue
+                for ref in await self._fetch_jsf_refs(
+                    year, norm_type, norm_id, subtype, subtype_id
+                ):
+                    yield ref
+            except Exception as exc:
+                await self.error({"year": year, "type": effective_type}, exc)
+
+    async def search_refs(
+        self,
+        query: Query,
+        *,
+        strict_native: bool = False,
+        on_error: Callable[[DocRef, Exception], Awaitable[None] | None] | None = None,
+    ) -> AsyncIterator[DocRef]:
+        if strict_native and not self.capabilities.supports_query(query):
+            raise UnsupportedQueryError(
+                f"{self.name} does not natively support {query!r} "
+                f"(capabilities={self.capabilities!r})"
+            )
+        if query.limit == 0:
+            return
+        targets = (
+            self._resolve_type_targets(query.type)
+            if query.type is not None
+            else self._all_type_targets()
+        )
+        if not targets:
+            return
+        # Targets already narrow to the requested type/subtype (including "Lei" -> both subtypes).
+        filter_query = replace(query, type=None)
+        yielded = 0
+        for year in query.year_range(self.years):
+            for norm_type, norm_id, subtype, subtype_id in targets:
+                effective_type = subtype or norm_type
+                try:
+                    if norm_type == "Constituição Estadual":
+                        if year != _CONSTITUTION_YEAR:
+                            continue
+                        ref = await self._fetch_constitution_ref(norm_id)
+                        ref["title"] = clean_title(ref["title"])
+                        if not matches_query(ref, filter_query):
+                            continue
+                        yield ref
+                        yielded += 1
+                        if query.limit is not None and yielded >= query.limit:
+                            return
+                        continue
+                    remaining = None if query.limit is None else query.limit - yielded
+                    refs = await self._fetch_jsf_refs(
+                        year,
+                        norm_type,
+                        norm_id,
+                        subtype,
+                        subtype_id,
+                        filter_query=filter_query,
+                        remaining_limit=remaining,
+                    )
+                except Exception as exc:
+                    await self._report_search_error(
+                        {"year": year, "type": effective_type}, exc, on_error
+                    )
+                    continue
+                for ref in refs:
+                    yield ref
+                    yielded += 1
+                    if query.limit is not None and yielded >= query.limit:
+                        return
 
     async def fetch(self, ref: dict) -> Document:
         return await self.fetch_pdf(ref)

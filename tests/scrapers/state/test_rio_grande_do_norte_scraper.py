@@ -262,3 +262,66 @@ async def test_norm_without_file_fails_without_requesting():
     with pytest.raises(ValueError, match="without a file"):
         await scraper.fetch(ref)
     scraper.http.request.assert_not_called()
+
+
+async def test_total_pages_empty_nav_short_rows_encoding_document_url_fallback_and_capabilities():
+    from unittest.mock import patch
+
+    from legisbr.core.query import SearchCapabilities
+
+    assert "capabilities" in RNAlrnScraper.__dict__
+    assert RNAlrnScraper.capabilities == SearchCapabilities(native_year=True)
+
+    # Empty pagination nav returns 1 instead of raising ValueError on empty max().
+    nav_soup = BeautifulSoup(
+        '<html><body><nav aria-label="Pagination Navigation"><a href="/other">Next</a></nav></body></html>',
+        "lxml",
+    )
+    assert RNAlrnScraper._total_pages(nav_soup) == 1
+
+    # Short rows (<2 tds), anchor without href, and latin-1 response via response.soup().
+    scraper = _make_scraper()
+    html_bytes = (
+        '<html><body><table class="table table-sm table-striped">'
+        "<tr><th>Curta</th><td>2024</td></tr>"
+        "<tr><th>Sem href</th><td>2024</td><td><a>PDF</a></td></tr>"
+        '<tr><th>Lei Ordinária nº 1/2024 - Educação</th><td>2024</td><td><a href="/pdf/1.pdf">PDF</a></td></tr>'
+        "</table></body></html>"
+    ).encode("iso-8859-1")
+    scraper.http.request = AsyncMock(
+        return_value=make_mock_response(
+            html_bytes, content_type="text/html; charset=iso-8859-1"
+        )
+    )
+    docs = await scraper._get_docs_links("https://www.al.rn.leg.br/legislacao/pesquisa")
+    assert len(docs) == 1
+    assert docs[0]["title"] == "Lei Ordinária nº 1/2024 - Educação"
+
+    # fetch() falls back to document_url when _pdf_link is absent.
+    ref_folder = {
+        "title": "Lei Ord. nº 9.612, de 27/01/2012",
+        "year": 2012,
+        "type": "Lei Ordinária",
+        "situation": "Não consta",
+        "document_url": "https://www.al.rn.leg.br/storage/legislacao/",
+    }
+    with pytest.raises(ValueError, match="without a file"):
+        await scraper.fetch(ref_folder)
+
+    ref_valid = {
+        **ref_folder,
+        "document_url": "https://www.al.rn.leg.br/storage/legislacao/lei1.pdf",
+    }
+    scraper.http.request = AsyncMock(
+        return_value=make_mock_response(
+            b"%PDF-1.4 fake", content_type="application/pdf"
+        )
+    )
+    with patch(
+        "legisbr.core.scraper.bytes_to_markdown",
+        new=AsyncMock(
+            return_value="Art. 1º Lei estadual potiguar com texto suficiente para validação."
+        ),
+    ):
+        doc = await scraper.fetch(ref_valid)
+    assert doc.document_url == "https://www.al.rn.leg.br/storage/legislacao/lei1.pdf"

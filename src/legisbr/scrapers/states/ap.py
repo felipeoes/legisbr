@@ -20,7 +20,7 @@ TYPES = {
 }
 _PAGE_SIZE = 20
 _TOTAL_RE = re.compile(r"(\d+)\s+itens encontrados")
-_DATE_RE = re.compile(r"\d{2}[/.]\d{2}[/.](\d{4}|\d{2})$")
+_DATE_RE = re.compile(r"\d{2}[/.]\d{2}[/.](\d{4}|\d{2})\b")
 
 
 def _year(text: str) -> int | None:
@@ -51,10 +51,13 @@ class AmapaAlapScraper(BaseScraper):
         query = urlencode({"ano": year, "tipo_proposicao_id": type_id, "page": page})
         return f"{self.base_url}/portal/legislacao?{query}"
 
-    @staticmethod
-    def _parse_row(row: Tag, year: int, name: str) -> dict:
+    @classmethod
+    def _parse_row(cls, row: Tag, year: int, name: str) -> dict:
         tds = row.find_all("td", recursive=False)
-        if len(tds) != 6 or tds[4].a is None:
+        prop_href = (
+            tds[4].a.get("href") if len(tds) == 6 and tds[4].a is not None else None
+        )
+        if len(tds) != 6 or not isinstance(prop_href, str) or not prop_href.strip():
             raise ValueError(
                 f"Unexpected eLegis listing row: {row.get_text(' ', strip=True)}"
             )
@@ -75,7 +78,7 @@ class AmapaAlapScraper(BaseScraper):
             "doe_number": doe,
             "publication_date": published,
             "proposition": proposition,
-            "document_url": tds[4].a["href"],
+            "document_url": urljoin(cls.base_url, prop_href.strip()),
             "_html_link": f"{text}/imprimir" if text else None,
         }
 
@@ -118,6 +121,13 @@ class AmapaAlapScraper(BaseScraper):
             ["script", "style"]
         ):  # the printable page auto-runs window.print()
             tag.decompose()
-        return await self.fetch_html(
-            ref, str(soup), url.removesuffix("/imprimir"), response.content, ".html"
+        text_markdown = await self.markdown(html=str(soup), base_url=url)
+        return Document(
+            **{
+                **ref,
+                "document_url": url.removesuffix("/imprimir"),
+                "text_markdown": text_markdown,
+                "raw": response.content,
+                "raw_ext": ".html",
+            }
         )

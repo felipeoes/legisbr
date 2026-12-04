@@ -469,3 +469,309 @@ class TestGetDocsLinks:
     def test_infer_norm_type_uses_title_prefix(self):
         scraper = _make_scraper()
         assert scraper._infer_norm_type("Portaria 708 de 14/01/2025") == "Portaria"
+
+    async def test_flat_text_div_with_img_uses_markdown_path(self):
+        from unittest.mock import AsyncMock
+
+        from bs4 import BeautifulSoup
+
+        scraper = _make_scraper()
+        scraper.markdown = AsyncMock(
+            return_value="DECRETO Nº 1, DE 2024\n\n![](data:image/png;base64,AAA)\n\nArt. 1º Texto da norma com conteúdo suficiente."
+        )
+        soup = BeautifulSoup(
+            '<div id="div_texto">DECRETO Nº 1, DE 2024\n<img src="anexo.png"/>\nArt. 1º Texto da norma com conteúdo suficiente.</div>',
+            "lxml",
+        )
+        md = await scraper._extract_html_markdown(
+            soup,
+            {"type": "Decreto", "number": "1"},
+            base_url="https://www.sinj.df.gov.br/sinj/Norma/1/doc.html",
+        )
+        scraper.markdown.assert_awaited_once()
+        assert "data:image/png;base64,AAA" in md
+
+    async def test_diary_pdf_fallback_skips_non_pdf_passes_content_type_and_checks_chrome(
+        self, monkeypatch
+    ):
+        from unittest.mock import AsyncMock
+
+        from conftest import make_mock_response
+
+        from legisbr.scrapers.states import df as df_mod
+
+        scraper = _make_scraper()
+        scraper._fetch_details_json = AsyncMock(
+            return_value={
+                "fontes": [
+                    {"ar_diario": {"id_file": "bad-1"}, "nr_pagina": "1"},
+                    {"ar_diario": {"id_file": "chrome-2"}, "nr_pagina": "1"},
+                ]
+            }
+        )
+        scraper._extract_pdf_pages = lambda pdf_bytes, pages: pdf_bytes
+        fake_b2m = AsyncMock(
+            return_value="Texto Compilado Visitar o SINJ-DF Art. 1º " + "x" * 80
+        )
+        monkeypatch.setattr(df_mod, "bytes_to_markdown", fake_b2m)
+        scraper.http.request = AsyncMock(
+            side_effect=[
+                make_mock_response(b"<html>not pdf</html>", content_type="text/html"),
+                make_mock_response(b"%PDF-1.4 fake", content_type="application/pdf"),
+            ]
+        )
+        result = await scraper._fetch_diary_pdf_fallback(
+            {"ch_norma": "1", "type": "Lei", "number": "1"}
+        )
+        assert result is None
+        fake_b2m.assert_awaited_once()
+        assert fake_b2m.await_args.args[1] == "application/pdf"
+
+    async def test_fetch_search_page_handles_null_nm_situacao(self):
+        from unittest.mock import AsyncMock
+
+        from conftest import make_mock_json_response
+
+        scraper = _make_scraper()
+        source = _make_source()
+        source["nm_situacao"] = None
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_json_response(_make_search_response(source))
+        )
+        docs, total = await scraper._fetch_search_page(scraper._build_payload(2010))
+        assert total == 1
+        assert docs[0]["situation"] == ""
+
+    async def test_raw_paths_pass_content_type_and_sniff_extension(self, monkeypatch):
+        from unittest.mock import AsyncMock
+
+        from legisbr.scrapers.states import df as df_mod
+
+        fake_b2m = AsyncMock(
+            return_value="PORTARIA Nº 1, DE 2012\n\nArt. 1º Texto suficiente para validação de markdown."
+        )
+        monkeypatch.setattr(df_mod, "bytes_to_markdown", fake_b2m)
+        scraper = _make_scraper()
+        doc_info = {
+            "year": 2012,
+            "type": "Portaria",
+            "number": "1",
+            "title": "Portaria 1",
+            "summary": "",
+            "situation": "Sem Revogação Expressa",
+            "document_url": "https://www.sinj.df.gov.br/sinj/Norma/1/arquivo",
+        }
+        doc = await scraper._try_raw_pdf_path(
+            dict(doc_info),
+            b"%PDF-1.4 fake",
+            "arquivo.bin",
+            "application/octet-stream",
+            doc_info["document_url"],
+        )
+        assert doc is not None
+        assert doc.raw_ext == ".pdf"
+        assert fake_b2m.await_args.args[1] == "application/octet-stream"
+
+        fake_b2m.reset_mock()
+        scraper._fetch_diary_pdf_fallback = AsyncMock(return_value=None)
+        doc2 = await scraper._try_raw_html_path(
+            dict(doc_info),
+            b"<html><body><p>sem div_texto</p></body></html>",
+            "arquivo.bin",
+            "text/html; charset=windows-1252",
+            doc_info["document_url"],
+        )
+        assert doc2 is not None
+        assert doc2.raw_ext == ".html"
+        assert fake_b2m.await_args.args[1] == "text/html; charset=windows-1252"
+
+    async def test_details_and_download_paths_use_response_charset(self):
+        from unittest.mock import AsyncMock
+
+        from conftest import make_mock_response
+
+        scraper = _make_scraper()
+        cp1252_details = (
+            'var json_norma = {"nome": "Resolu\xe7\xe3o"}; var highlight = "";'.encode(
+                "cp1252"
+            )
+        )
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_response(
+                cp1252_details, content_type="text/html; charset=windows-1252"
+            )
+        )
+        details = await scraper._fetch_details_json("123")
+        assert details["nome"] == "Resolução"
+
+        cp1252_html = (
+            '<html><body><div id="div_texto">'
+            "<p>PORTARIA N\xba 1, DE 2012</p>"
+            "<p>Art. 1\xba Disp\xf5e sobre a prote\xe7\xe3o de dados no Distrito Federal com texto longo.</p>"
+            "</div></body></html>"
+        ).encode("cp1252")
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_response(
+                cp1252_html, content_type="text/html; charset=windows-1252"
+            )
+        )
+        doc = await scraper._try_download_url_path(
+            {
+                "year": 2012,
+                "type": "Portaria",
+                "number": "1",
+                "title": "Portaria 1",
+                "summary": "",
+                "situation": "Sem Revogação Expressa",
+                "document_url": "https://www.sinj.df.gov.br/sinj/Norma/1/doc.html",
+            },
+            "https://www.sinj.df.gov.br/sinj/Norma/1/doc.html",
+            False,
+        )
+        assert doc is not None
+        assert "Dispõe sobre a proteção" in doc.text_markdown
+
+    async def test_pdf_named_doc_prefers_binary_pdf_and_falls_back_to_text_html_last_resort(
+        self, monkeypatch
+    ):
+        from unittest.mock import AsyncMock
+
+        import pytest
+        from conftest import make_mock_response
+
+        from legisbr.scrapers.states import df as df_mod
+
+        valid_pdf_md = (
+            "ADI Nº 78208, DE 2012\n\n"
+            "Art. 1º Conteúdo extraído do PDF binário oficial do SINJ-DF com tamanho suficiente."
+        )
+        monkeypatch.setattr(
+            df_mod, "bytes_to_markdown", AsyncMock(return_value=valid_pdf_md)
+        )
+
+        text_html = _make_structured_html_body("ADI Nº 78208, DE 10 DE MAIO DE 2012")
+        chrome_html = b"<html><body><div>Texto Compilado - Visitar o SINJ-DF - !print</div></body></html>"
+        doc_ref = {
+            "year": 2012,
+            "type": "ADI",
+            "number": "78208",
+            "title": "ADI 78208 de 10/05/2012",
+            "summary": "",
+            "situation": "Sem Revogação Expressa",
+            "ch_norma": "78208",
+            "file_id": "file-78208",
+            "file_name": "78208.pdf",
+            "document_url": "https://www.sinj.df.gov.br/sinj/Norma/78208/arquivo",
+        }
+
+        # (a) .pdf-named doc goes directly to binary PDF from /arquivo (1 request, skips upfront TextoArquivoNorma).
+        scraper_pdf = _make_scraper()
+        pdf_calls: list[str] = []
+
+        async def req_pdf_ok(url: str, **_kw):
+            pdf_calls.append(url)
+            if "/Norma/78208/arquivo" in url:
+                return make_mock_response(
+                    b"%PDF-1.5 binary content", content_type="application/pdf"
+                )
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        scraper_pdf.http.request = AsyncMock(side_effect=req_pdf_ok)
+        doc_pdf = await scraper_pdf.fetch(dict(doc_ref))
+        assert doc_pdf is not None
+        assert doc_pdf.raw_ext == ".pdf"
+        assert (
+            doc_pdf.document_url
+            == "https://www.sinj.df.gov.br/sinj/Norma/78208/arquivo"
+        )
+        assert "PDF binário oficial" in doc_pdf.text_markdown
+        assert len(pdf_calls) == 1
+
+        # (b) When /arquivo returns site chrome AND diary fallback fails, lazily fetches TextoArquivoNorma HTML.
+        scraper_fb = _make_scraper()
+        scraper_fb._fetch_diary_pdf_fallback = AsyncMock(return_value=None)
+        fb_calls: list[str] = []
+
+        async def req_chrome(url: str, **_kw):
+            fb_calls.append(url)
+            if "TextoArquivoNorma.aspx" in url:
+                return make_mock_response(text_html, content_type="text/html")
+            if "/Norma/78208/arquivo" in url:
+                return make_mock_response(chrome_html, content_type="text/html")
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        scraper_fb.http.request = AsyncMock(side_effect=req_chrome)
+        monkeypatch.setattr(
+            df_mod,
+            "bytes_to_markdown",
+            AsyncMock(
+                return_value="Texto Compilado Visitar o SINJ-DF !print " + "x" * 60
+            ),
+        )
+        doc_fb = await scraper_fb.fetch(dict(doc_ref))
+        assert doc_fb is not None
+        assert doc_fb.raw_ext == ".html"
+        assert (
+            doc_fb.document_url
+            == "https://www.sinj.df.gov.br/sinj/TextoArquivoNorma.aspx?id_file=file-78208"
+        )
+        assert "Texto principal da norma" in doc_fb.text_markdown
+        # /arquivo first, then lazy TextoArquivoNorma last-resort fetch (2 requests total).
+        assert len(fb_calls) == 2
+        assert "/Norma/78208/arquivo" in fb_calls[0]
+        assert "TextoArquivoNorma.aspx" in fb_calls[1]
+
+        # (c) Rejects TextoArquivoNorma fallback when it also contains site chrome.
+        scraper_bad = _make_scraper()
+        scraper_bad._fetch_diary_pdf_fallback = AsyncMock(return_value=None)
+        scraper_bad.http.request = AsyncMock(
+            return_value=make_mock_response(chrome_html, content_type="text/html")
+        )
+        with pytest.raises(ValueError, match="chrome|Could not extract"):
+            await scraper_bad.fetch(dict(doc_ref))
+
+    async def test_setup_is_noop_without_http_request(self):
+        from unittest.mock import AsyncMock
+
+        scraper = _make_scraper()
+        scraper.http.request = AsyncMock()
+        await scraper.setup()
+        scraper.http.request.assert_not_awaited()
+
+    async def test_diary_pdf_fallback_skips_details_when_has_fontes_is_false(self):
+        from unittest.mock import AsyncMock
+
+        scraper = _make_scraper()
+        scraper._fetch_details_json = AsyncMock(return_value={"fontes": []})
+        result = await scraper._fetch_diary_pdf_fallback(
+            {"ch_norma": "78208", "_has_fontes": False}
+        )
+        assert result is None
+        scraper._fetch_details_json.assert_not_awaited()
+
+    async def test_fetch_search_page_sorts_pdfs_first_by_size_and_tracks_has_fontes(
+        self,
+    ):
+        from unittest.mock import AsyncMock
+
+        from conftest import make_mock_json_response
+
+        html_a = _make_source(ch_norma="1", mimetype="text/html", fontes=[])
+        small_pdf = _make_source(
+            ch_norma="2", mimetype="application/pdf", fontes=[{"ar_diario": {}}]
+        )
+        small_pdf["ar_atualizado"]["filesize"] = 50_000
+        html_b = _make_source(ch_norma="3", mimetype="text/html", fontes=[{"x": 1}])
+        large_pdf = _make_source(ch_norma="4", mimetype="application/pdf", fontes=[])
+        large_pdf["ar_atualizado"]["filesize"] = 5_000_000
+
+        scraper = _make_scraper()
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_json_response(
+                _make_search_response(html_a, small_pdf, html_b, large_pdf)
+            )
+        )
+        docs, total = await scraper._fetch_search_page(scraper._build_payload(2012))
+        assert total == 4
+        assert [d["ch_norma"] for d in docs] == ["4", "2", "1", "3"]
+        assert [d["_has_fontes"] for d in docs] == [False, True, False, True]

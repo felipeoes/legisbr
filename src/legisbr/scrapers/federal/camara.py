@@ -6,7 +6,7 @@ import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import replace
 from datetime import date, timedelta
-from urllib.parse import parse_qs, quote_plus, urljoin, urlparse
+from urllib.parse import parse_qs, quote_plus, unquote_plus, urljoin, urlparse
 
 from bs4 import BeautifulSoup, Tag
 
@@ -26,6 +26,7 @@ from legisbr.core.query import (
     UnsupportedQueryError,
     match_type_entry,
     matches_query,
+    normalize_number,
     normalize_search_text,
 )
 from legisbr.core.scraper import DEFAULT_VALID_SITUATION, BaseScraper
@@ -33,41 +34,41 @@ from legisbr.core.scraper import DEFAULT_VALID_SITUATION, BaseScraper
 logger = logging.getLogger(__name__)
 
 TYPES = {
-    "Alvará": "Álvará",
+    "Alvará": "Alvar%C3%A1",
     "Ato": "Ato",
     "Ato Conjunto": "Ato+Conjunto",
     "Ato da Mesa": "Ato+da+Mesa",
     "Ato da Presidência Sem Número": "Ato+da+Presid%C3%AAncia+Sem+N%C3%BAmero",
-    "Ato Declaratório do Presidente da Mesa": "Ato+Declaratório+do+Presidente+da+Mesa",
+    "Ato Declaratório do Presidente da Mesa": "Ato+Declarat%C3%B3rio+do+Presidente+da+Mesa",
     "Ato do Presidente da Mesa": "Ato+do+Presidente+da+Mesa",
     "Ato do Presidente Sem Número": "Ato+do+Presidente+Sem+N%C3%BAmero",
     "Ato Sem Número": "Ato+Sem+N%C3%BAmero",
-    "Carta Régia": "Carta%20Régia",
+    "Carta Régia": "Carta+R%C3%A9gia",
     "Carta Imperial": "Carta+Imperial",
     "Constituição": "Constitui%C3%A7%C3%A3o",
     "Decisão da Mesa Sem Número": "Decis%C3%A3o+da+Mesa+Sem+N%C3%BAmero",
-    "Decisão": "Decisão",
+    "Decisão": "Decis%C3%A3o",
     "Decreto": "Decreto",
     "Decreto Legislativo": "Decreto+Legislativo",
     "Decreto Sem Número": "Decreto+Sem+N%C3%BAmero",
     "Decreto-Lei": "Decreto-Lei",
     "Emenda Constitucional": "Emenda+Constitucional",
-    "Instrução": "Instrução",
+    "Instrução": "Instru%C3%A7%C3%A3o",
     "Lei Complementar": "Lei+Complementar",
     "Lei Ordinária": "Lei+Ordin%C3%A1ria",
     "Manifesto": "Manifesto",
     "Mensagem": "Mensagem",
     "Pacto": "Pacto",
-    "Proclamação": "Proclamação",
+    "Proclamação": "Proclama%C3%A7%C3%A3o",
     "Protocolo": "Protocolo",
     "Medida Provisória": "Medida+Provis%C3%B3ria",
-    "Ordem de Serviço": "Ordem+de+Serviço",
+    "Ordem de Serviço": "Ordem+de+Servi%C3%A7o",
     "Portaria": "Portaria",
     "Regulamento": "Regulamento",
     "Resolução": "Resolu%C3%A7%C3%A3o",
     "Resolução da Assembleia Nacional Constituinte": "Resolu%C3%A7%C3%A3o+da+Assembl%C3%A9ia+Nacional+Constituinte",
     "Resolução da Câmara dos Deputados": "Resolu%C3%A7%C3%A3o+da+C%C3%A2mara+dos+Deputados",
-    "Resolução da Mesa": "Resolução+da+Mesa",
+    "Resolução da Mesa": "Resolu%C3%A7%C3%A3o+da+Mesa",
     "Resolução do Congresso Nacional": "Resolu%C3%A7%C3%A3o+do+Congresso+Nacional",
     "Resolução do Senado Federal": "Resolu%C3%A7%C3%A3o+do+Senado+Federal",
 }
@@ -261,7 +262,7 @@ class CamaraDepScraper(BaseScraper):
             "origem": "",
             "numero": quote_plus(number) if number else "",
             "ordenacao": ordering if ordering is not None else self.ordering,
-            "tipo": norm_type_id,
+            "tipo": quote_plus(unquote_plus(norm_type_id)) if norm_type_id else "",
         }
         if data_inicio or data_fim:
             params["dataInicio"] = data_inicio
@@ -309,7 +310,9 @@ class CamaraDepScraper(BaseScraper):
         if total_element is None:
             return None
         try:
-            return int(total_element.get_text(" ", strip=True).split()[-1])
+            return int(
+                total_element.get_text(" ", strip=True).split()[-1].replace(".", "")
+            )
         except (TypeError, ValueError, IndexError):
             return None
 
@@ -331,7 +334,7 @@ class CamaraDepScraper(BaseScraper):
             a_tag = heading.find("a", href=True)
             if not a_tag:
                 continue
-            metadata_url = a_tag["href"]
+            metadata_url = urljoin(self.base_url, a_tag["href"])
             title = a_tag.get_text(" ", strip=True)
             summary_tag = document.find(
                 "p", class_="busca-resultados__descricao js-fade-read-more"
@@ -366,7 +369,7 @@ class CamaraDepScraper(BaseScraper):
             if not a_tag:
                 continue
             title = a_tag.get_text(" ", strip=True)
-            metadata_url = a_tag["href"]
+            metadata_url = urljoin(self.base_url, a_tag["href"])
             summary = ""
             situation = ""
             for paragraph in document.find_all("p"):
@@ -415,7 +418,9 @@ class CamaraDepScraper(BaseScraper):
         title = doc.get("title", "")
         summary = doc.get("summary", "")
         situation = doc.get("situation", "") or "Não Informado"
-        metadata_url = doc.get("metadata_url", "")
+        metadata_url = doc.get("metadata_url") or doc.get("document_url", "")
+        if not metadata_url:
+            raise ValueError("Missing federal legislation metadata URL")
         soup = (await self.http.request(metadata_url)).soup()
         not_found = any(
             (
@@ -719,7 +724,11 @@ class CamaraDepScraper(BaseScraper):
         )
         sub_soup = (await self.http.request(search_url)).soup()
         sub_total = self._extract_total_results(sub_soup)
-        if not sub_total:
+        if sub_total is None:
+            raise ValueError(
+                f"Could not parse federal legislation result count for {d1}..{d2}"
+            )
+        if sub_total == 0:
             return []
         if sub_total <= EXPORT_MAX_DOCS:
             return await self._collect_slice(
@@ -830,6 +839,11 @@ class CamaraDepScraper(BaseScraper):
 
     @staticmethod
     def _extract_year_from_ref(ref: dict) -> int:
+        for url_key in ("metadata_url", "document_url"):
+            url = str(ref.get(url_key) or "")
+            url_match = re.search(r"/legin/fed/[^/]+/((?:18|19|20)\d{2})/", url)
+            if url_match:
+                return int(url_match.group(1))
         for text in (ref.get("title", ""), ref.get("metadata_url", "")):
             matches = re.findall(r"\b((?:18|19|20)\d{2})\b", str(text))
             if matches:
@@ -862,6 +876,9 @@ class CamaraDepScraper(BaseScraper):
             else:
                 norm_type_id = quote_plus(query.type)
 
+        query_number = (
+            (normalize_number(query.number) or query.number) if query.number else ""
+        )
         target_years: list[int | None] = (
             [None]
             if query.years is None
@@ -869,11 +886,12 @@ class CamaraDepScraper(BaseScraper):
         )
 
         yielded = 0
+        seen_urls: set[str] = set()
         for year in target_years:
             base_search_url = self._format_search_url(
                 "" if year is None else str(year),
                 norm_type_id,
-                number=query.number or "",
+                number=query_number,
                 text=query.text or "",
                 situation=query.situation or "",
             )
@@ -905,8 +923,11 @@ class CamaraDepScraper(BaseScraper):
                         )
                         continue
                 for raw in items:
+                    doc_url = raw["metadata_url"]
+                    if doc_url in seen_urls:
+                        continue
                     norm_type = self._resolve_norm_type(
-                        raw["title"], metadata_url=raw["metadata_url"]
+                        raw["title"], metadata_url=doc_url
                     )
                     ref: DocRef = {
                         **raw,
@@ -915,11 +936,12 @@ class CamaraDepScraper(BaseScraper):
                         if year is not None
                         else self._extract_year_from_ref(raw),
                         "type": norm_type,
-                        "document_url": raw["metadata_url"],
+                        "document_url": doc_url,
                         "situation": raw.get("situation") or DEFAULT_VALID_SITUATION,
                     }
                     if not matches_query(ref, effective_query):
                         continue
+                    seen_urls.add(doc_url)
                     yield ref
                     yielded += 1
                     if query.limit is not None and yielded >= query.limit:

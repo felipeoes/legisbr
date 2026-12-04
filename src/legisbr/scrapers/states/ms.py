@@ -74,6 +74,7 @@ class MSAlemsScraper(BaseScraper):
     situations = SITUATIONS
     name = "MATO_GROSSO_DO_SUL"
     base_url = "https://aacpdappls.net.ms.gov.br"
+    parallel_types = True
     capabilities = SearchCapabilities(native_year=True, native_type=True)
 
     def __init__(self, **kwargs: Any) -> None:
@@ -352,7 +353,7 @@ class MSAlemsScraper(BaseScraper):
                         img.decompose()
                 for br in list(a.find_all("br")):
                     br.decompose()
-                if a.get_text(strip=True):
+                if a.get_text(strip=True) or a.find("img"):
                     a.unwrap()
                 else:
                     a.decompose()
@@ -413,7 +414,9 @@ class MSAlemsScraper(BaseScraper):
     async def fetch(self, doc_info: dict) -> Document | None:
         """Fetch and convert an individual Domino document page to markdown."""
         doc_info = dict(doc_info)
-        url = doc_info.pop("_html_link")
+        url = doc_info.pop("_html_link", None) or doc_info.get("document_url")
+        if not url:
+            raise ValueError("Missing MS document URL")
         result = await self.http.request(url)
         raw_body, response = (result.content, result)
         html = response.text

@@ -3,8 +3,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass, replace
 from typing import Any
 from urllib.parse import urljoin
 
@@ -18,7 +18,14 @@ from legisbr.core.convert import (
     valid_markdown,
     wrap_html,
 )
-from legisbr.core.document import Document
+from legisbr.core.document import DocRef, Document, clean_title
+from legisbr.core.query import (
+    Query,
+    SearchCapabilities,
+    UnsupportedQueryError,
+    matches_query,
+    normalize_search_text,
+)
 from legisbr.core.scraper import (
     DEFAULT_INVALID_SITUATION,
     DEFAULT_VALID_SITUATION,
@@ -46,8 +53,28 @@ TYPES = {
 }
 SITUATIONS: dict[str, str] = {}
 _SEARCH_PATH = "/Paginas/pesquisaAvancada.aspx"
+_LISTA_PATH = "/lista.aspx"
+_LISTA_MIN_YEAR = 1965
+_LISTA_TYPES: dict[str, tuple[int, str]] = {
+    "lei ordinaria": (1, "Lei Ordinária"),
+    "lei complementar": (2, "Lei Complementar"),
+    "resolucao": (4, "Resolução da Alepe"),
+    "resolucao da alepe": (4, "Resolução da Alepe"),
+    "decreto legislativo": (5, "Decreto Legislativo"),
+    "decreto": (6, "Decreto do Executivo"),
+    "decreto do executivo": (6, "Decreto do Executivo"),
+    "ato normativo": (7, "Ato Administrativo Normativo"),
+    "ato administrativo normativo": (7, "Ato Administrativo Normativo"),
+    "portaria": (8, "Portaria Administrativa da Alepe"),
+    "portaria administrativa da alepe": (8, "Portaria Administrativa da Alepe"),
+    "decreto-lei": (11, "Decreto-Lei"),
+    "emenda constitucional": (13, "Emenda Constitucional"),
+    "ato parlamentar": (15, "Ato Administrativo Parlamentar"),
+    "ato administrativo parlamentar": (15, "Ato Administrativo Parlamentar"),
+}
 _TEXT_VERSION_PRIORITY = ("TEXTOATUALIZADO", "TEXTOORIGINAL", "TEXTOANOTADO", "")
 _WORD_SECTION_CLASS_RE = re.compile(r"^WordSection\d*$")
+_TEXT_REQUEST_TIMEOUT = 240
 _THREAD_OFFLOAD_BYTES = 65_536
 _GIANT_HTML_BYTES = 150_000
 _ASPNET_HIDDEN_INPUT_RE = re.compile(
@@ -68,9 +95,12 @@ _DIV_REVOGADA_RE = re.compile(
 )
 _EMBEDDED_HTML_END_RE = re.compile(rb"</html\s*>", re.IGNORECASE)
 _EMBEDDED_BODY_RE = re.compile(
-    rb"<body\b[^>]*>(.*)</body\s*>", re.IGNORECASE | re.DOTALL
+    rb"<body\b[^>]*>(.*?)</body\s*>", re.IGNORECASE | re.DOTALL
 )
 _LINE_THROUGH_BYTES_RE = re.compile(rb"line-through", re.IGNORECASE)
+_DISCLAIMER_BYTES_RE = re.compile(rb"substitui", re.IGNORECASE)
+_IMG_TAG_BYTES_RE = re.compile(rb"<img\b", re.IGNORECASE)
+_ANCHOR_TAG_BYTES_RE = re.compile(rb"<a\b", re.IGNORECASE)
 _INLINE_STYLE_ATTR_RE = re.compile(
     rb"""\s+style\s*=\s*(?:'[^']*'|\"[^\"]*\")""", re.IGNORECASE
 )
@@ -131,6 +161,7 @@ class PernambucoAlepeScraper(BaseScraper):
     situations = SITUATIONS
     name = "PERNAMBUCO"
     base_url = "https://legis.alepe.pe.gov.br"
+    capabilities = SearchCapabilities(native_year=True, native_type=True)
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
@@ -273,11 +304,14 @@ class PernambucoAlepeScraper(BaseScraper):
         return normalized_title
 
     def _extract_documents(self, soup: BeautifulSoup, year: int) -> list[dict]:
-        """Extract document metadata from a result page."""
-        div_resultado = soup.find("div", id="divResultado")
-        if not isinstance(div_resultado, Tag):
+        """Extract document metadata from a search result or ``lista.aspx`` page."""
+        container: BeautifulSoup | Tag | None = soup.find("div", id="divResultado")
+        if not isinstance(container, Tag):
+            table = soup.find("table", class_="table")
+            container = table if isinstance(table, Tag) else None
+        if not isinstance(container, Tag):
             return []
-        tbody = div_resultado.find("tbody")
+        tbody = container.find("tbody")
         if not isinstance(tbody, Tag):
             return []
         documents: list[dict] = []
@@ -431,7 +465,7 @@ class PernambucoAlepeScraper(BaseScraper):
     @staticmethod
     def _strip_presentational_td_attrs(match: re.Match[bytes]) -> bytes:
         tag = match.group(0)
-        if b"line-through" in tag.lower():
+        if _LINE_THROUGH_BYTES_RE.search(tag):
             return tag
         return _TD_PRESENTATIONAL_ATTR_RE.sub(b"", tag)
 
@@ -492,13 +526,29 @@ class PernambucoAlepeScraper(BaseScraper):
         chunk = _TD_PLAIN_OPEN_RE.sub(b"<td>", chunk)
         chunk = _TD_OPEN_RE.sub(cls._strip_presentational_td_attrs, chunk)
 
-        has_word_section = bool(_WORD_SECTION_BYTES_RE.search(chunk))
-        has_disclaimer_hint = b"substitui" in chunk.lower()
-        has_linked_img = b"<img" in chunk.lower() and b"<a" in chunk.lower()
-        body_match = _EMBEDDED_BODY_RE.search(chunk)
+        has_disclaimer_hint = bool(_DISCLAIMER_BYTES_RE.search(chunk))
+        has_linked_img = bool(
+            _IMG_TAG_BYTES_RE.search(chunk) and _ANCHOR_TAG_BYTES_RE.search(chunk)
+        )
+        div_match = _DIV_TEXTO_RE.search(chunk)
+        body_match = (
+            _EMBEDDED_BODY_RE.search(chunk, div_match.end())
+            if div_match is not None
+            else None
+        )
+        html_end_match = (
+            _EMBEDDED_HTML_END_RE.search(chunk, body_match.end())
+            if body_match is not None
+            else None
+        )
+        has_embedded_end = (
+            html_end_match is not None
+            and not chunk[body_match.end() : html_end_match.start()].strip()
+        )
         if (
             body_match is not None
-            and has_word_section
+            and has_embedded_end
+            and bool(_WORD_SECTION_BYTES_RE.search(body_match.group(1)))
             and not has_disclaimer_hint
             and not has_linked_img
         ):
@@ -525,9 +575,8 @@ class PernambucoAlepeScraper(BaseScraper):
             targets = sections
         elif div_texto_list or (doc.tag == "div" and doc.get("id") == "divTexto"):
             for unwanted in root.xpath(".//style | .//title | .//meta | .//script"):
-                parent = unwanted.getparent()
-                if parent is not None:
-                    parent.remove(unwanted)
+                if unwanted.getparent() is not None:
+                    unwanted.drop_tree()
             targets = [root]
         else:
             return (None, False)
@@ -554,8 +603,7 @@ class PernambucoAlepeScraper(BaseScraper):
                             seen_ids.add(key)
                             candidates.append(anc)
                 for el in candidates:
-                    parent = el.getparent()
-                    if parent is None:
+                    if el.getparent() is None:
                         continue
                     parts: list[str] = []
                     total_len = 0
@@ -569,16 +617,15 @@ class PernambucoAlepeScraper(BaseScraper):
                             too_long = True
                             break
                         parts.append(stripped)
-                    if not too_long and _DISCLAIMER_RE.search("".join(parts)):
-                        parent.remove(el)
+                    if not too_long and _DISCLAIMER_RE.search(" ".join(parts)):
+                        el.drop_tree()
             for anchor in list(target.xpath(".//a")):
-                parent = anchor.getparent()
-                if parent is None:
+                if anchor.getparent() is None:
                     continue
                 if not "".join(anchor.itertext()).strip() and not anchor.xpath(
                     ".//img"
                 ):
-                    parent.remove(anchor)
+                    anchor.drop_tree()
                 else:
                     anchor.drop_tag()
 
@@ -637,10 +684,41 @@ class PernambucoAlepeScraper(BaseScraper):
         async def _fetch_image(url: str) -> bytes:
             return (await self.http.request(url)).content
 
-        for candidate_url in candidate_urls:
-            fetch_result = await self.http.request(
-                candidate_url, timeout=60, ok_statuses=(404,)
+        prefetched_first: Any = None
+        reference_page: BeautifulSoup | None = None
+        reference_error: Exception | None = None
+        if additional_data_url and candidate_urls:
+            first_result, ref_result = await asyncio.gather(
+                self.http.request(
+                    candidate_urls[0],
+                    timeout=_TEXT_REQUEST_TIMEOUT,
+                    ok_statuses=(404,),
+                ),
+                self._fetch_reference_page(additional_data_url),
+                return_exceptions=True,
             )
+            if isinstance(first_result, BaseException):
+                if isinstance(ref_result, BaseException) and not isinstance(
+                    ref_result, Exception
+                ):
+                    raise ref_result
+                raise first_result
+            prefetched_first = first_result
+            if isinstance(ref_result, BaseException):
+                if not isinstance(ref_result, Exception):
+                    raise ref_result
+                reference_error = ref_result
+            else:
+                reference_page = ref_result
+
+        for idx, candidate_url in enumerate(candidate_urls):
+            if idx == 0 and prefetched_first is not None:
+                fetch_result = prefetched_first
+                prefetched_first = None
+            else:
+                fetch_result = await self.http.request(
+                    candidate_url, timeout=_TEXT_REQUEST_TIMEOUT, ok_statuses=(404,)
+                )
             if fetch_result.status == 404:
                 last_failure_reason = f"No document at {candidate_url}"
                 continue
@@ -664,7 +742,7 @@ class PernambucoAlepeScraper(BaseScraper):
                 continue
             candidate_markdown = await html_to_markdown(
                 full_html,
-                self.base_url,
+                candidate_url,
                 _fetch_image,
                 cache=self.image_cache,
                 strikethrough_normalized=strike_normalized,
@@ -680,9 +758,8 @@ class PernambucoAlepeScraper(BaseScraper):
             break
         if not selected_url:
             raise ValueError(last_failure_reason)
-        reference_page: BeautifulSoup | None = None
-        if additional_data_url:
-            reference_page = await self._fetch_reference_page(additional_data_url)
+        if reference_error is not None:
+            raise reference_error
         result = {
             **doc_info,
             "year": year,
@@ -711,37 +788,220 @@ class PernambucoAlepeScraper(BaseScraper):
             raise ValueError("Missing Pernambuco search form state")
         payload = self._build_search_payload(year, state)
         soup = await self._post_results_page(payload)
-        seen = set()
-        while True:
-            slots = self._parse_pager_slots(soup)
-            current = next((slot.page_number for slot in slots if slot.is_active), 1)
-            if current not in seen:
-                for ref in self._extract_documents(soup, year):
-                    yield {"situation": DEFAULT_VALID_SITUATION, **ref}
-                seen.add(current)
-            next_slot = next(
-                (
-                    slot
-                    for slot in slots
-                    if slot.page_number > current and slot.page_number not in seen
-                ),
-                None,
+        if soup is None:
+            raise ValueError("Pernambuco pagination returned no page")
+
+        # Bidirectional frontier: when a year spans >= 6 pages (both lbtnProx
+        # and lbtnUlt exist), walk forward from page 1 via lbtnProx AND backward
+        # from the last page via lbtnUlt -> lbtnAnt concurrently, meeting in the
+        # middle with shared seen_pages deduplication. Small years (< 6 pages)
+        # stay on the single-window path.
+        seen_pages: set[int] = set()
+        front_soup: BeautifulSoup | None = soup
+        back_soup: BeautifulSoup | None = None
+        init_back_needed = (
+            soup.find("a", id="lbtnProx") is not None
+            and soup.find("a", id="lbtnUlt") is not None
+        )
+
+        while front_soup is not None or back_soup is not None:
+            for current_soup in (front_soup, back_soup):
+                if current_soup is None:
+                    continue
+                cur_slots = self._parse_pager_slots(current_soup)
+                current = next(
+                    (slot.page_number for slot in cur_slots if slot.is_active), 1
+                )
+                if current not in seen_pages:
+                    for ref in self._extract_documents(current_soup, year):
+                        yield {"situation": DEFAULT_VALID_SITUATION, **ref}
+                    seen_pages.add(current)
+
+            coros: list[Awaitable[BeautifulSoup | None]] = []
+            tags: list[tuple[str, int]] = []
+            scheduled_pages = set(seen_pages)
+            f_slots: list[PagerSlot] = []
+            b_slots: list[PagerSlot] = []
+
+            if front_soup is not None:
+                f_slots = self._parse_pager_slots(front_soup)
+                for slot in f_slots:
+                    if slot.page_number not in scheduled_pages:
+                        scheduled_pages.add(slot.page_number)
+                        coros.append(
+                            self._post_results_page(
+                                self._build_postback_payload(
+                                    payload, front_soup, slot.slot_id
+                                )
+                            )
+                        )
+                        tags.append(("page", slot.page_number))
+
+            if back_soup is not None:
+                b_slots = self._parse_pager_slots(back_soup)
+                for slot in b_slots:
+                    if slot.page_number not in scheduled_pages:
+                        scheduled_pages.add(slot.page_number)
+                        coros.append(
+                            self._post_results_page(
+                                self._build_postback_payload(
+                                    payload, back_soup, slot.slot_id
+                                )
+                            )
+                        )
+                        tags.append(("page", slot.page_number))
+
+            f_max = max((slot.page_number for slot in f_slots), default=0)
+            b_min = min((slot.page_number for slot in b_slots), default=0)
+
+            can_advance_front = (
+                front_soup is not None
+                and front_soup.find("a", id="lbtnProx") is not None
+                and (f_max + 1) not in scheduled_pages
+                and (b_min == 0 or (f_max + 1) < b_min)
             )
-            if next_slot:
-                target = next_slot.slot_id
-            elif soup.find("a", id="lbtnProx") is not None:
-                target = "lbtnProx"
-            else:
+            can_advance_back = (
+                back_soup is not None
+                and back_soup.find("a", id="lbtnAnt") is not None
+                and (b_min - 1) > 0
+                and (b_min - 1) not in scheduled_pages
+                and (f_max == 0 or (b_min - 1) > f_max)
+            )
+            if (
+                can_advance_front
+                and can_advance_back
+                and b_min > f_max
+                and (b_min - f_max - 1) <= 5
+            ):
+                can_advance_back = False
+
+            if can_advance_front and front_soup is not None:
+                coros.append(
+                    self._post_results_page(
+                        self._build_postback_payload(payload, front_soup, "lbtnProx")
+                    )
+                )
+                tags.append(("front", 0))
+
+            if init_back_needed and front_soup is not None:
+                init_back_needed = False
+                coros.append(
+                    self._post_results_page(
+                        self._build_postback_payload(payload, front_soup, "lbtnUlt")
+                    )
+                )
+                tags.append(("back_init", 0))
+            elif can_advance_back and back_soup is not None:
+                coros.append(
+                    self._post_results_page(
+                        self._build_postback_payload(payload, back_soup, "lbtnAnt")
+                    )
+                )
+                tags.append(("back", 0))
+
+            if not coros:
                 break
-            next_soup = await self._post_results_page(
-                self._build_postback_payload(payload, soup, target)
+
+            results = await asyncio.gather(*coros)
+            next_front: BeautifulSoup | None = None
+            next_back: BeautifulSoup | None = None
+            for (kind, page_num), result_soup in zip(tags, results, strict=True):
+                if result_soup is None:
+                    raise ValueError("Pernambuco pagination returned no page")
+                if kind == "page":
+                    if page_num not in seen_pages:
+                        for ref in self._extract_documents(result_soup, year):
+                            yield {"situation": DEFAULT_VALID_SITUATION, **ref}
+                        seen_pages.add(page_num)
+                elif kind == "front":
+                    if self._parse_pager_slots(result_soup) == f_slots:
+                        raise ValueError("Pernambuco pagination did not advance")
+                    next_front = result_soup
+                elif kind == "back_init":
+                    next_back = result_soup
+                elif kind == "back":
+                    if self._parse_pager_slots(result_soup) == b_slots:
+                        raise ValueError("Pernambuco pagination did not advance")
+                    next_back = result_soup
+
+            front_soup = next_front
+            back_soup = next_back
+
+    async def search_refs(
+        self,
+        query: Query,
+        *,
+        strict_native: bool = False,
+        on_error: Callable[[DocRef, Exception], Awaitable[None] | None] | None = None,
+    ) -> AsyncIterator[DocRef]:
+        """Use stateless ``lista.aspx`` for its 10 menu types when ``year >= 1965``."""
+        if strict_native and not self.capabilities.supports_query(query):
+            raise UnsupportedQueryError(
+                f"{self.name} does not natively support {query!r} "
+                f"(capabilities={self.capabilities!r})"
             )
-            if next_soup is None:
-                raise ValueError("Pernambuco pagination returned no page")
-            next_slots = self._parse_pager_slots(next_soup)
-            if next_slots == slots:
-                raise ValueError("Pernambuco pagination did not advance")
-            soup = next_soup
+        if query.limit == 0:
+            return
+
+        lista_match = (
+            _LISTA_TYPES.get(normalize_search_text(query.type))
+            if query.type is not None
+            else None
+        )
+        if lista_match is None:
+            async for ref in super().search_refs(
+                query, strict_native=strict_native, on_error=on_error
+            ):
+                yield ref
+            return
+
+        lista_type_id, canonical_type = lista_match
+        check_query = replace(query, type=None)
+        yielded = 0
+        for year in query.year_range(self.years):
+            if year < _LISTA_MIN_YEAR:
+                year_query = replace(
+                    query,
+                    years=year,
+                    type=canonical_type,
+                    limit=(
+                        None if query.limit is None else max(0, query.limit - yielded)
+                    ),
+                )
+                async for ref in super().search_refs(
+                    year_query, strict_native=False, on_error=on_error
+                ):
+                    yield ref
+                    yielded += 1
+                    if query.limit is not None and yielded >= query.limit:
+                        return
+                continue
+
+            url = urljoin(
+                self.base_url,
+                f"{_LISTA_PATH}?tiponorma={lista_type_id}&ano={year}",
+            )
+            try:
+                soup = (await self.http.request(url, timeout=60)).soup()
+                rows = self._extract_documents(soup, year)
+            except Exception as exc:
+                await self._report_search_error(
+                    {"year": year, "type": query.type, "document_url": url},
+                    exc,
+                    on_error,
+                )
+                continue
+
+            for raw_ref in rows:
+                ref: DocRef = {"situation": DEFAULT_VALID_SITUATION, **raw_ref}
+                if isinstance(ref.get("title"), str):
+                    ref["title"] = clean_title(ref["title"])
+                if not matches_query(ref, check_query):
+                    continue
+                yield ref
+                yielded += 1
+                if query.limit is not None and yielded >= query.limit:
+                    return
 
     async def _fetch_reference_page(self, url: str) -> BeautifulSoup:
         return (await self.http.request(url, timeout=60)).soup()

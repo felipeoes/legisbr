@@ -149,3 +149,200 @@ async def test_constitution_pdf_link_is_resolved_while_listing():
     scraper.http.request.reset_mock()
     assert await scraper.fetch(ref) == "doc"
     scraper.http.request.assert_not_called()
+
+
+class TestMaranhaoRegressions:
+    def test_extract_form_state_scopes_to_search_form(self):
+        scraper = _make_scraper()
+        html = (
+            '<html><body><form action="/other"><input name="stray" value="x" /></form>'
+            + _make_search_page_html().split("<html><body>", 1)[1]
+        )
+        state = scraper._extract_form_state(BeautifulSoup(html, "lxml"))
+        assert state is not None
+        assert "stray" not in state.fields
+
+    def test_extract_form_state_picks_search_form_over_header_form_with_same_action(
+        self,
+    ):
+        scraper = _make_scraper()
+        header_form = (
+            '<form id="j_idt27" name="j_idt27" method="post" action="/ged/busca.html?dswid=-1">'
+            '<input type="hidden" name="j_idt27" value="j_idt27" />'
+            '<input type="hidden" name="javax.faces.ViewState" value="vs-header" />'
+            '<input type="hidden" name="javax.faces.ClientWindow" value="-1" />'
+            "</form>"
+        )
+        search_body = _make_search_page_html(
+            action="/ged/busca.html?dswid=-1",
+            viewstate="vs-search",
+            clientwindow="-1",
+        ).split("<html><body>", 1)[1]
+        html = f"<html><body>{header_form}{search_body}"
+        state = scraper._extract_form_state(BeautifulSoup(html, "lxml"))
+        assert state is not None
+        assert state.fields["j_idt44"] == "j_idt44"
+        assert "j_idt27" not in state.fields
+        assert "in_tipo_doc_input" in state.fields
+        assert "in_ano_doc" in state.fields
+        assert state.fields["javax.faces.ViewState"] == "vs-search"
+        assert state.search_button_name == "j_idt72"
+
+    def test_get_total_docs_parses_dot_formatted_count(self):
+        scraper = _make_scraper()
+        soup = BeautifulSoup(
+            "<div>Consulta - 1.234 registro(s) encontrado(s)</div>", "lxml"
+        )
+        assert scraper._get_total_docs(soup) == 1234
+
+    async def test_search_refs_handles_lei_subtypes_and_lei_group(self):
+        from unittest.mock import AsyncMock
+
+        from conftest import make_mock_response
+
+        from legisbr.core.query import Query
+
+        scraper = _make_scraper()
+        subtype_xml = (
+            "<partial-response><changes>"
+            f'<update id="painel_tipo_doc"><![CDATA[{_make_subtype_panel_html()}]]></update>'
+            '<update id="javax.faces.ViewState"><![CDATA[vs-2]]></update>'
+            "</changes></partial-response>"
+        )
+
+        async def fake_request(url: str, method: str = "GET", data=None, **_kw):
+            if method == "GET":
+                return make_mock_response(_make_search_page_html())
+            pairs = dict(data or [])
+            if pairs.get("javax.faces.partial.event") == "change":
+                return make_mock_response(subtype_xml)
+            subtype_val = pairs.get("j_idt54")
+            label = "Lei Complementar" if subtype_val == "3" else "Lei Ordinária"
+            return make_mock_response(
+                _make_search_page_html(
+                    total=1,
+                    rows_html=_make_result_rows_html(count=1, norm_label=label),
+                )
+            )
+
+        scraper.http.request = AsyncMock(side_effect=fake_request)
+
+        ord_refs = [
+            ref
+            async for ref in scraper.search_refs(
+                Query(years=2020, type="Lei Ordinária"), strict_native=True
+            )
+        ]
+        assert [r["type"] for r in ord_refs] == ["Lei Ordinária"]
+        assert scraper.http.request.await_count == 3
+
+        scraper.http.request.reset_mock()
+        comp_refs = [
+            ref
+            async for ref in scraper.search_refs(
+                Query(years=2020, type="Lei Complementar"), strict_native=True
+            )
+        ]
+        assert [r["type"] for r in comp_refs] == ["Lei Complementar"]
+        assert scraper.http.request.await_count == 3
+
+        scraper.http.request.reset_mock()
+        lei_refs = [
+            ref
+            async for ref in scraper.search_refs(
+                Query(years=2020, type="Lei"), strict_native=True
+            )
+        ]
+        assert [r["type"] for r in lei_refs] == ["Lei Ordinária", "Lei Complementar"]
+
+    async def test_constitution_gating_in_list_type_and_search_refs(self):
+        from unittest.mock import AsyncMock
+
+        from conftest import make_mock_response
+
+        from legisbr.core.query import Query
+
+        page = '<object class="view-pdf-constituicao" data="/ged/cons.pdf"></object>'
+        scraper = _make_scraper(years=range(1980, 2025))
+        scraper.http.request = AsyncMock(return_value=make_mock_response(page))
+
+        assert [
+            r
+            async for r in scraper.list_type(
+                1980, "Constituição Estadual", TYPES["Constituição Estadual"]
+            )
+        ] == []
+        scraper.http.request.assert_not_awaited()
+
+        refs_1989 = [
+            r
+            async for r in scraper.list_type(
+                1989, "Constituição Estadual", TYPES["Constituição Estadual"]
+            )
+        ]
+        assert len(refs_1989) == 1 and refs_1989[0]["year"] == 1989
+
+        # In search_refs, year=1989 finds Constitution even if scraper.years omits 1989,
+        # and year=2024 does not fetch or emit 1989 Constitution.
+        narrow_scraper = _make_scraper(years=range(2024, 2025))
+        narrow_scraper.http.request = AsyncMock(return_value=make_mock_response(page))
+        found_2024 = [
+            r
+            async for r in narrow_scraper.search_refs(
+                Query(years=2024, type="Constituição Estadual"), strict_native=True
+            )
+        ]
+        assert found_2024 == []
+        narrow_scraper.http.request.assert_not_awaited()
+
+        found_1989 = [
+            r
+            async for r in narrow_scraper.search_refs(
+                Query(years=1989, type="Constituição Estadual"), strict_native=True
+            )
+        ]
+        assert len(found_1989) == 1 and found_1989[0]["year"] == 1989
+
+    async def test_jsf_lock_serializes_concurrent_search_refs(self):
+        import asyncio
+        from unittest.mock import AsyncMock
+
+        from conftest import make_mock_response
+
+        from legisbr.core.query import Query
+
+        scraper = _make_scraper()
+        active_sequences = 0
+        max_concurrent = 0
+
+        async def fake_request(url: str, method: str = "GET", data=None, **_kw):
+            nonlocal active_sequences, max_concurrent
+            if method == "GET":
+                active_sequences += 1
+                max_concurrent = max(max_concurrent, active_sequences)
+                await asyncio.sleep(0.02)
+                return make_mock_response(_make_search_page_html())
+            await asyncio.sleep(0.02)
+            active_sequences -= 1
+            return make_mock_response(
+                _make_search_page_html(
+                    total=1,
+                    rows_html=_make_result_rows_html(
+                        count=1, norm_label="Emenda Constitucional"
+                    ),
+                )
+            )
+
+        scraper.http.request = AsyncMock(side_effect=fake_request)
+
+        async def _collect():
+            return [
+                r
+                async for r in scraper.search_refs(
+                    Query(years=2020, type="Emenda Constitucional")
+                )
+            ]
+
+        r1, r2 = await asyncio.gather(_collect(), _collect())
+        assert len(r1) == 1 and len(r2) == 1
+        assert max_concurrent == 1

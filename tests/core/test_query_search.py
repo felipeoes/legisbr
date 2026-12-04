@@ -37,6 +37,59 @@ def test_query_year_range_and_limit_validation():
     assert Query(years=range(2021, 2023)).year_range(default) == range(2021, 2023)
     with pytest.raises(ValueError, match="limit"):
         Query(limit=-1)
+    with pytest.raises(TypeError):
+        Query(limit=True)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        Query(limit="5")  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        Query(years=True)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        Query(years="2024")  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        Query(number=1.5)  # type: ignore[arg-type]
+
+    # Whitespace-only strings normalize to None; surrounding whitespace stripped.
+    q = Query(type="  Lei  ", text="   ", situation="\tVigente\n")
+    assert q.type == "Lei"
+    assert q.text is None
+    assert q.situation == "Vigente"
+    assert SearchCapabilities(native_year=True).supports_query(
+        Query(years=2024, type="  ", text="  ", situation="  ")
+    )
+
+    from legisbr.core.query import NormRef, SearchResults, normalize_year_filter
+
+    with pytest.raises(TypeError):
+        normalize_year_filter(None, True)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        normalize_year_filter(None, "2024")  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        normalize_year_filter(None, [2024])  # type: ignore[arg-type]
+
+    # NormRef.from_raw collapses internal whitespace/newlines in title.
+    norm = NormRef.from_raw(
+        Source.FEDERAL,
+        {
+            "title": "Lei\n  Ordinária\t  nº   14.133/2021  ",
+            "document_url": "https://example.org/1",
+        },
+    )
+    assert norm.title == "Lei Ordinária nº 14.133/2021"
+
+    # SearchResults.fetch validates concurrency even when empty.
+    empty = SearchResults(source=Source.SP, query=Query(), items=())
+    with pytest.raises(ValueError, match="concurrency"):
+        empty.fetch(concurrency=0)
+    with pytest.raises(ValueError, match="concurrency"):
+        empty.fetch(concurrency=-2)
+
+
+async def test_empty_search_results_afetch_validates_concurrency():
+    from legisbr.core.query import SearchResults
+
+    empty = SearchResults(source=Source.SP, query=Query(), items=())
+    with pytest.raises(ValueError, match="concurrency"):
+        await empty.afetch(concurrency=0)
 
 
 def test_search_capabilities_supports_query():
@@ -96,6 +149,66 @@ def test_normalize_and_matches_query_diacritics_and_numbers():
     }
     assert matches_query(ref_with_num, Query(number="042"))
     assert not matches_query(ref_with_num, Query(number="2024"))
+    assert matches_query(ref_with_num, Query(number="42/2024"))
+    assert not matches_query(ref_with_num, Query(number="42/2023"))
+
+    # Slash-qualified norm_number must NOT match its year suffix as a norm number!
+    ref_slash = {
+        "year": 2021,
+        "norm_number": "42/2021",
+        "title": "Lei nº 42/2021",
+        "type": "Lei",
+        "summary": "",
+        "situation": DEFAULT_VALID_SITUATION,
+    }
+    assert matches_query(ref_slash, Query(number=42))
+    assert matches_query(ref_slash, Query(number="42/2021"))
+    assert not matches_query(ref_slash, Query(number=2021))
+    assert not matches_query(ref_slash, Query(number="42/2022"))
+
+    # Title-only slash query verifies slash-tail or year.
+    title_only_2021 = {
+        "year": 2021,
+        "title": "Lei nº 42/2021",
+        "type": "Lei",
+        "summary": "",
+        "situation": DEFAULT_VALID_SITUATION,
+    }
+    assert matches_query(title_only_2021, Query(number="42/2021"))
+    assert not matches_query(title_only_2021, Query(number="42/2022"))
+
+    # rank_best_ref respects slash-qualified number and ignores year tail on explicit number.
+    from legisbr.core.query import NormRef, rank_best_ref
+
+    r_2022 = NormRef.from_raw(
+        Source.SP,
+        {
+            "year": 2022,
+            "norm_number": "42/2022",
+            "title": "Lei nº 42/2022",
+            "document_url": "https://example.org/42-2022",
+        },
+    )
+    r_2021 = NormRef.from_raw(
+        Source.SP,
+        {
+            "year": 2021,
+            "norm_number": "42/2021",
+            "title": "Lei nº 42/2021",
+            "document_url": "https://example.org/42-2021",
+        },
+    )
+    r_num_2021 = NormRef.from_raw(
+        Source.SP,
+        {
+            "year": 2024,
+            "norm_number": "2021/2024",
+            "title": "Lei nº 2021/2024",
+            "document_url": "https://example.org/2021-2024",
+        },
+    )
+    assert rank_best_ref([r_2022, r_2021], Query(number="42/2021")) is r_2021
+    assert rank_best_ref([r_2021, r_num_2021], Query(number=2021)) is r_num_2021
 
 
 async def test_camara_native_search_url_and_early_limit():
@@ -379,7 +492,13 @@ async def test_parana_native_search_and_fetch_by_id():
       </table>
     </body></html>
     """
-    scraper.http.request = AsyncMock(return_value=make_mock_response(results_html))
+
+    async def fake_request(url: str, **kwargs):
+        if "webservices.assembleia.pr.leg.br" in url:
+            return make_mock_json_response({"lista": []})
+        return make_mock_response(results_html)
+
+    scraper.http.request = AsyncMock(side_effect=fake_request)
 
     refs = [
         ref
@@ -391,12 +510,17 @@ async def test_parana_native_search_and_fetch_by_id():
     assert len(refs) == 1
     assert refs[0]["id"] == "342000"
     assert refs[0]["year"] == 2024
-    scraper.http.request.assert_awaited_once()
-    call = scraper.http.request.await_args
-    assert "pesquisarAto.do?action=pesquisar" in call.args[0]
+    cc_calls = [
+        c
+        for c in scraper.http.request.await_args_list
+        if "legislacao.pr.gov.br" in c.args[0]
+    ]
+    assert len(cc_calls) == 1
+    call = cc_calls[0]
+    assert "pesquisarAto.do?action=listar" in call.args[0]
     assert "listarAtosAno.do" not in call.args[0]
-    assert call.kwargs["data"]["codTipoAto"] == "1"
-    assert call.kwargs["data"]["numeroAto"] == "21900"
+    assert call.kwargs["data"]["tipoAto"] == "1"
+    assert call.kwargs["data"]["nroAto"] == "21900"
     assert call.kwargs["data"]["anoAto"] == "2024"
 
     # Direct fetch_by_id issues a single GET and builds a validated Document.
@@ -469,10 +593,25 @@ async def test_base_fallback_narrows_list_type_stops_early_and_routes_errors_wit
 
 async def test_strict_native_rejects_ceara_and_unsupported_queries():
     ce = make_scraper(CearaAleceScraper)
+    assert ce.capabilities.heavy_setup is False
+    assert ce.capabilities.native_year is True
+    assert ce.capabilities.native_type is True
     with pytest.raises(UnsupportedQueryError):
-        [ref async for ref in ce.search_refs(Query(years=2024), strict_native=True)]
+        [ref async for ref in ce.search_refs(Query(number="10"), strict_native=True)]
     with pytest.raises(UnsupportedQueryError):
-        [ref async for ref in ce.search_refs(Query(), strict_native=True)]
+        [ref async for ref in ce.search_refs(Query(text="saude"), strict_native=True)]
+
+    class HeavyDummyScraper(BaseScraper):
+        name = "HEAVY_DUMMY"
+        base_url = "https://example.org"
+        capabilities = SearchCapabilities(heavy_setup=True)
+
+        async def fetch(self, ref):
+            raise NotImplementedError
+
+    heavy = make_scraper(HeavyDummyScraper)
+    with pytest.raises(UnsupportedQueryError):
+        [ref async for ref in heavy.search_refs(Query(years=2024), strict_native=True)]
 
 
 def test_registry_capabilities_match_sources_and_stay_lazy():
@@ -499,7 +638,9 @@ def test_registry_capabilities_match_sources_and_stay_lazy():
     assert get_spec("camara") is get_spec(Source.FEDERAL)
     assert get_spec(Source.AC).capabilities.fast_catalog is True
     assert get_spec(Source.PR).capabilities.direct_id is True
-    assert get_spec(Source.CE).capabilities.heavy_setup is True
+    assert get_spec(Source.CE).capabilities.heavy_setup is False
+    assert get_spec(Source.CE).capabilities.native_year is True
+    assert get_spec(Source.CE).capabilities.native_type is True
     assert len(SCRAPERS) == 30
 
     code = (

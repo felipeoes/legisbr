@@ -364,10 +364,11 @@ class LegislaGoias(BaseScraper):
         self, link: str, doc_id: str | int, doc_info: dict
     ) -> Document | None:
         """Download a PDF fallback, convert it to markdown, and populate doc_info."""
-        pdf_link = urljoin(_SITE_URL, link).strip()
-        if not pdf_link:
+        raw_link = (link or "").strip()
+        if not raw_link:
             logger.error(f"Missing PDF link for doc ID: {doc_id}")
-            return None
+            raise ValueError(f"Missing PDF link for doc ID: {doc_id}")
+        pdf_link = urljoin(_SITE_URL, raw_link)
         original_document_url = doc_info.get("document_url", "")
         text_markdown, raw, content_ext = await self.download(pdf_link)
         text_markdown = self._clean_markdown(text_markdown)
@@ -396,15 +397,18 @@ class LegislaGoias(BaseScraper):
         """Get document info from the detail API and choose HTML or PDF content."""
         doc_id = doc["id"]
         numero = doc.get("numero", "")
-        tipo_legislacao = doc.get("tipo_legislacao", {})
+        tipo_legislacao = doc.get("tipo_legislacao") or {}
         tipo_id = tipo_legislacao.get("id")
         html_link = self._build_document_url(doc_id, tipo_id, numero)
         api_url = f"{_DETAIL_API_URL}/{doc_id}"
         response = await self.http.request(api_url)
         doc_detail = response.json()
-        situation = (doc_detail.get("estado_legislacao") or {}).get("nome", "") or (
-            doc.get("estado_legislacao") or {}
-        ).get("nome", "")
+        situation = (
+            (doc_detail.get("estado_legislacao") or {}).get("nome")
+            or (doc.get("estado_legislacao") or {}).get("nome")
+            or doc.get("situation")
+            or DEFAULT_VALID_SITUATION
+        )
         norm_type = self._resolve_norm_type(doc, doc_detail)
         doc_info = self._build_doc_info(
             doc, doc_detail, norm_type=norm_type, situation=situation
@@ -453,14 +457,14 @@ class LegislaGoias(BaseScraper):
         url = self._build_search_url(year, page=page)
         response = await self.http.request(url)
         data = response.json()
-        return data.get("resultados", [])
+        return data.get("resultados") or []
 
     async def list_documents(self, year: int) -> AsyncIterator[dict]:
         data = (await self.http.request(self._build_search_url(year, page=1))).json()
 
         async def fetch_page(page: int) -> list[dict]:
             return (
-                data.get("resultados", [])
+                data.get("resultados") or []
                 if page == 1
                 else await self._fetch_search_page(year, page)
             )
@@ -468,14 +472,19 @@ class LegislaGoias(BaseScraper):
         async for ref in self.paginate(
             fetch_page, calc_pages(data["total_resultados"], 100)
         ):
-            norm_type = ref.get("tipo_legislacao", {})
+            norm_type = ref.get("tipo_legislacao") or {}
+            row_situation = (
+                (ref.get("estado_legislacao") or {}).get("nome") or ""
+            ).strip()
+            row_summary = _decode_cp1252_c1((ref.get("ementa") or "").strip())
             yield {
                 **ref,
                 "year": year,
                 "type": norm_type.get("nome", ""),
-                "title": f"{norm_type.get('nome', '')} {ref.get('numero', '')} de {ref.get('ano', year)}",
+                "title": f"{norm_type.get('nome', '')} {ref.get('numero', '')} de {ref.get('ano', year)}".strip(),
+                "summary": row_summary,
                 "document_url": self._build_document_url(
                     ref["id"], norm_type.get("id"), ref.get("numero", "")
                 ),
-                "situation": DEFAULT_VALID_SITUATION,
+                "situation": row_situation or DEFAULT_VALID_SITUATION,
             }

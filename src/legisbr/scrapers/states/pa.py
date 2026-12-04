@@ -81,11 +81,21 @@ class ParaAlepaScraper(BaseScraper):
                 raise ValueError(
                     f"Malformed listing row: {row.get_text(' ', strip=True)}"
                 )
+            num_text = " ".join(
+                "".join(
+                    text for text in number.strings if text.find_parent("small") is None
+                ).split()
+            )
+            norm_number = re.sub(
+                r"^n(?:[º°]|\.)\s*", "", num_text, flags=re.IGNORECASE
+            ).strip()
+            if not norm_number:
+                raise ValueError(
+                    f"Malformed listing row (missing norm number): {row.get_text(' ', strip=True)}"
+                )
             docs.append(
                 {
-                    "norm_number": number.find(string=True, recursive=False)
-                    .replace("Nº", "")
-                    .strip(),
+                    "norm_number": norm_number,
                     "year": int(year.get_text(strip=True)),
                     "summary": ementa.get_text().strip(),
                     "document_url": urljoin(self.base_url, str(pdf["href"])),

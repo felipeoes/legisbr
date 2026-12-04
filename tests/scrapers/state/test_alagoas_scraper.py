@@ -250,3 +250,301 @@ class TestFetchPdfExecutorAndPre2000NonPdf:
         with pytest.raises(ValueError, match="decode boom") as exc_info:
             await scraper.fetch(_sample_row(_year=2020))
         assert exc_info.value.__cause__ is root_exc
+
+
+class TestAlagoasRegressions:
+    async def test_list_documents_emits_summary_number_situation_and_guards_nulls(self):
+        from legisbr.core.scraper import DEFAULT_VALID_SITUATION
+
+        scraper = _make_scraper()
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_json_response(
+                {"registrosTotais": 0, "registrosPorPagina": 10, "documentos": None}
+            )
+        )
+        assert [r async for r in scraper.list_documents(2020)] == []
+
+        row_missing_link = _sample_row(link=None, numeroDocumento=99)
+        row_ok = _sample_row(numeroDocumento=107, textoEmenta="DISPÕE SOBRE ALGO.")
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_json_response(
+                {
+                    "registrosTotais": 2,
+                    "registrosPorPagina": 10,
+                    "documentos": [row_missing_link, row_ok],
+                }
+            )
+        )
+        refs = [r async for r in scraper.list_documents(2020)]
+        assert len(refs) == 1
+        assert refs[0]["summary"] == "DISPÕE SOBRE ALGO."
+        assert refs[0]["number"] == 107
+        assert refs[0]["situation"] == DEFAULT_VALID_SITUATION
+
+    async def test_fetch_reads_year_and_document_url_fallback_with_consistent_situation(
+        self, monkeypatch
+    ):
+        from legisbr.core.scraper import DEFAULT_VALID_SITUATION
+        from legisbr.scrapers.states import al as al_mod
+
+        fake_b2m = AsyncMock(
+            return_value="Art. 1º " + "Texto da norma alagoana válido. " * 4
+        )
+        monkeypatch.setattr(al_mod, "bytes_to_markdown", fake_b2m)
+        scraper = _make_scraper()
+        payload = {
+            "arquivo": {
+                "base64": base64.b64encode(b"%PDF-1.4 fake").decode(),
+                "nomeArquivo": "decreto_2022.pdf",
+            }
+        }
+        scraper.http.request = AsyncMock(return_value=make_mock_json_response(payload))
+        url = "https://gcs2.sefaz.al.gov.br/sfz-gcs-api/api/documentos/visualizarDocumento?acess=1&key=abc"
+        doc = await scraper.fetch(
+            {
+                "year": 2022,
+                "numeroDocumento": 42,
+                "tipoDocumento": {"descricao": "Decreto"},
+                "textoEmenta": "Ementa teste.",
+                "document_url": url,
+            }
+        )
+        assert doc is not None
+        assert doc.year == 2022
+        assert doc.document_url == url
+        assert doc.situation == DEFAULT_VALID_SITUATION
+
+    async def test_fetch_fast_fails_deterministic_jhipster_500_in_single_attempt(
+        self, monkeypatch
+    ):
+        import json
+        from contextlib import asynccontextmanager
+
+        from legisbr.core.http import HttpClient
+        from legisbr.core.store import Store
+
+        jhipster_500 = json.dumps(
+            {
+                "title": "Internal Server Error",
+                "status": 500,
+                "path": "/api/documentos/visualizarDocumento",
+                "message": "error.http.500",
+            }
+        ).encode()
+        attempts = 0
+
+        class _FakeSession:
+            closed = False
+
+            @asynccontextmanager
+            async def request(self, _method: str, url: str, **_kwargs):
+                nonlocal attempts
+                attempts += 1
+                resp = MagicMock()
+                resp.url = url
+                resp.status = 500
+                resp.reason = "Internal Server Error"
+                resp.headers = {"Content-Type": "application/problem+json"}
+                resp.read = AsyncMock(return_value=jhipster_500)
+                yield resp
+
+            async def close(self) -> None:
+                self.closed = True
+
+        http = HttpClient(rps=1000, max_retries=5)
+        fake_session = _FakeSession()
+        monkeypatch.setattr(
+            http, "_ensure_session", AsyncMock(return_value=fake_session)
+        )
+        scraper = AlagoasSefazScraper(
+            store=Store(":memory:"), http=http, years=range(2020, 2021)
+        )
+
+        with pytest.raises(
+            ValueError, match=r"SEFAZ AL broken document key \(HTTP 500\)"
+        ):
+            await scraper.fetch(_sample_row(_year=2020))
+
+        assert attempts == 1
+        assert http.stats["requests"] == 1
+        assert http.stats["retries"] == 0
+
+    async def test_fetch_non_jhipster_500_raises_http_error(self):
+        from conftest import make_mock_response
+
+        from legisbr.core.http import HttpError
+
+        scraper = _make_scraper()
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_response("<html>500 Error</html>", status=500)
+        )
+
+        with pytest.raises(HttpError) as exc_info:
+            await scraper.fetch(_sample_row(_year=2020))
+
+        assert exc_info.value.status == 500
+        assert scraper.http.request.await_args.kwargs["ok_statuses"] == (500,)
+
+
+class TestAlagoasSearchRefs:
+    def test_declares_native_year_type_number_capabilities(self):
+        from legisbr.core.query import SearchCapabilities
+
+        assert "capabilities" in AlagoasSefazScraper.__dict__
+        assert AlagoasSefazScraper.capabilities == SearchCapabilities(
+            native_year=True, native_type=True, native_number=True
+        )
+
+    async def test_search_refs_sends_native_numero_and_especie_legislativa(self):
+        from legisbr.core.query import Query
+
+        scraper = _make_scraper()
+        row = _sample_row(
+            numeroDocumento=107,
+            tipoDocumento={"descricao": "Decreto"},
+            dataPublicacao="2024-03-10",
+            textoEmenta="DISPÕE SOBRE ICMS.",
+        )
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_json_response(
+                {"registrosTotais": 1, "registrosPorPagina": 10, "documentos": [row]}
+            )
+        )
+
+        refs = [
+            ref
+            async for ref in scraper.search_refs(
+                Query(years=2024, type="Decreto", number="00.107"), strict_native=True
+            )
+        ]
+
+        assert len(refs) == 1
+        assert refs[0]["number"] == 107
+        assert refs[0]["type"] == "Decreto"
+        assert refs[0]["year"] == 2024
+        call = scraper.http.request.await_args
+        assert call.args[0] == scraper.base_url
+        assert call.kwargs["method"] == "POST"
+        sent = call.kwargs["json"]
+        assert sent["numero"] == "107"
+        assert sent["especieLegislativa"] == "TIP002"
+        assert sent["periodoInicial"] == "2024-01-01T00:00:00.000-0300"
+        assert sent["periodoFinal"] == "2024-12-31T00:00:00.000-0300"
+
+    async def test_search_refs_without_year_infers_year_and_matches_diacritic_type(
+        self,
+    ):
+        from legisbr.core.query import Query
+
+        scraper = _make_scraper()
+        row = _sample_row(
+            numeroDocumento=9200,
+            tipoDocumento={"descricao": "Lei Ordinária"},
+            dataPublicacao="2024-04-05",
+            textoEmenta="CONSIDERA DE UTILIDADE PÚBLICA.",
+        )
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_json_response(
+                {"registrosTotais": 1, "registrosPorPagina": 10, "documentos": [row]}
+            )
+        )
+
+        refs = [
+            ref
+            async for ref in scraper.search_refs(
+                Query(number="9.200/2024", type="lei ordinaria"), strict_native=True
+            )
+        ]
+
+        assert len(refs) == 1
+        assert refs[0]["year"] == 2024
+        assert refs[0]["title"] == "Lei Ordinária 9200 de 2024"
+        sent = scraper.http.request.await_args.kwargs["json"]
+        assert sent["numero"] == "9200"
+        assert sent["especieLegislativa"] == "TIP043"
+        assert sent["periodoInicial"] is None
+        assert sent["periodoFinal"] is None
+
+    async def test_search_refs_enforces_strict_native_unknown_type_and_limit(self):
+        from legisbr.core.query import Query, UnsupportedQueryError
+
+        scraper = _make_scraper()
+        with pytest.raises(UnsupportedQueryError):
+            [
+                ref
+                async for ref in scraper.search_refs(
+                    Query(years=2024, text="icms"), strict_native=True
+                )
+            ]
+
+        # Unknown type returns empty with zero HTTP calls.
+        assert [
+            ref
+            async for ref in scraper.search_refs(
+                Query(years=2024, type="TipoInexistente"), strict_native=True
+            )
+        ] == []
+        scraper.http.request.assert_not_awaited()
+
+        # Non-strict text filter post-filters across pages and stops at limit.
+        page1 = make_mock_json_response(
+            {
+                "registrosTotais": 20,
+                "registrosPorPagina": 10,
+                "documentos": [
+                    _sample_row(numeroDocumento=1, textoEmenta="Outro assunto."),
+                    _sample_row(numeroDocumento=2, textoEmenta="Trata de ICMS."),
+                ],
+            }
+        )
+        page2 = make_mock_json_response(
+            {
+                "registrosTotais": 20,
+                "registrosPorPagina": 10,
+                "documentos": [
+                    _sample_row(numeroDocumento=3, textoEmenta="ICMS estadual."),
+                    _sample_row(numeroDocumento=4, textoEmenta="ICMS adicional."),
+                ],
+            }
+        )
+        scraper.http.request = AsyncMock(side_effect=[page1, page2])
+        refs = [
+            ref
+            async for ref in scraper.search_refs(
+                Query(years=2024, text="icms", limit=2), strict_native=False
+            )
+        ]
+        assert [r["number"] for r in refs] == [2, 3]
+        assert scraper.http.request.await_count == 2
+        assert (
+            "especieLegislativa"
+            not in scraper.http.request.await_args_list[0].kwargs["json"]
+        )
+
+    async def test_list_documents_recovers_from_duplicate_page_echo(self):
+        scraper = _make_scraper(workers=16)
+        row1 = _sample_row(numeroDocumento=1, link={"acess": "1", "key": "k1"})
+        row2 = _sample_row(numeroDocumento=2, link={"acess": "1", "key": "k2"})
+        page2_calls = 0
+
+        async def fake_request(url: str, **_kwargs):
+            nonlocal page2_calls
+            if "pagina=2" in url:
+                page2_calls += 1
+                # First call echoes page 1's row; serial retry returns the real page 2.
+                rows = [row1] if page2_calls == 1 else [row2]
+                return make_mock_json_response(
+                    {
+                        "registrosTotais": 20,
+                        "registrosPorPagina": 10,
+                        "documentos": rows,
+                    }
+                )
+            return make_mock_json_response(
+                {"registrosTotais": 20, "registrosPorPagina": 10, "documentos": [row1]}
+            )
+
+        scraper.http.request = AsyncMock(side_effect=fake_request)
+        refs = [r async for r in scraper.list_documents(2012)]
+        assert [r["number"] for r in refs] == [1, 2]
+        assert page2_calls == 2

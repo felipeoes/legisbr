@@ -137,6 +137,57 @@ async def test_fetch_without_text_link_fails_without_requests():
     scraper.http.request.assert_not_awaited()
 
 
+async def test_date_re_matches_non_trailing_dates_and_parse_row_guards_relative_and_missing_href():
+    from bs4 import BeautifulSoup
+
+    from legisbr.scrapers.states.ap import _year
+
+    assert _year("Lei Ordinária nº 1890, de 06/05/2015 (alterada)") == 2015
+    assert _year("06/05/15.") == 2015
+
+    scraper = make_scraper(AmapaAlapScraper)
+    rel_row = BeautifulSoup(
+        "<table><tr>"
+        "<td>Lei nº 1, de 06/05/2015 (alterada)</td>"
+        "<td>Ementa</td><td>100</td><td></td>"
+        '<td><a href="/portal/proposicao/99">PL 1</a></td>'
+        '<td><a href="/portal/legislacao/10">Texto Consolidado</a></td>'
+        "</tr></table>",
+        "lxml",
+    ).find("tr")
+    parsed = scraper._parse_row(rel_row, 2012, "Lei Ordinária")
+    assert parsed["year"] == 2015
+    assert parsed["document_url"] == "https://elegis.al.ap.leg.br/portal/proposicao/99"
+
+    bad_row = BeautifulSoup(
+        "<table><tr>"
+        "<td>Lei nº 1</td><td>E</td><td>1</td><td></td>"
+        "<td><a>Sem href</a></td><td></td>"
+        "</tr></table>",
+        "lxml",
+    ).find("tr")
+    with pytest.raises(ValueError, match="Unexpected eLegis listing row"):
+        scraper._parse_row(bad_row, 2012, "Lei Ordinária")
+
+
+async def test_fetch_passes_imprimir_url_as_base_url_for_inlining_images():
+    scraper = make_scraper(AmapaAlapScraper)
+    scraper.http.request = AsyncMock(return_value=_html("listing.html"))
+    ref = (await _list(scraper))[0]
+    scraper.http.request = AsyncMock(return_value=_html("consolidado_imprimir.html"))
+    captured: list[str | None] = []
+    orig_md = scraper.markdown
+
+    async def spy_md(*, html: str, base_url: str | None = None) -> str:
+        captured.append(base_url)
+        return await orig_md(html=html, base_url=base_url)
+
+    scraper.markdown = spy_md  # type: ignore[method-assign]
+    doc = await scraper.fetch(dict(ref))
+    assert captured == [f"{PORTAL}/legislacao/1660/imprimir"]
+    assert doc.document_url == f"{PORTAL}/legislacao/1660"
+
+
 @pytest.mark.integration
 async def test_live_2012_complementary_laws(integration_scraper_factory):
     async with integration_scraper_factory(AmapaAlapScraper, year=2012) as scraper:

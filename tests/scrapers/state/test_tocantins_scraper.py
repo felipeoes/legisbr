@@ -189,7 +189,7 @@ class TestPortalParsing:
             "Art. 1º Fica alterada a norma estadual. " * 5
         )
         with patch(
-            "legisbr.scrapers.states.to.bytes_to_markdown",
+            "legisbr.core.scraper.bytes_to_markdown",
             new=AsyncMock(return_value=valid_text),
         ) as mock_b2m:
             doc = await scraper.fetch(
@@ -206,7 +206,7 @@ class TestPortalParsing:
         assert mock_b2m.await_args.kwargs["pdf_workers"] == 3
 
     @pytest.mark.asyncio
-    async def test_fetch_preserves_valid_gfm_tables_and_chains_exception(self):
+    async def test_fetch_preserves_valid_gfm_tables_and_propagates_errors(self):
         scraper = _make_scraper()
         scraper.http.request = AsyncMock(
             return_value=make_mock_response(b"%PDF-1.5 fake")
@@ -222,7 +222,7 @@ class TestPortalParsing:
             f"{rows}\n"
         )
         with patch(
-            "legisbr.scrapers.states.to.bytes_to_markdown",
+            "legisbr.core.scraper.bytes_to_markdown",
             new=AsyncMock(return_value=gfm_markdown),
         ):
             doc = await scraper.fetch(
@@ -239,14 +239,14 @@ class TestPortalParsing:
         assert "| --- | --- | --- |" in doc.text_markdown
         assert "| 14 | Cargo Técnico Estadual 14 | R$ 14.000,00 |" in doc.text_markdown
 
-        # Verify exception chaining (`raise ValueError(...) from e`).
+        # Verify conversion errors propagate directly without wrapping or double-logging.
         orig = RuntimeError("pdf decode failure")
         with (
             patch(
-                "legisbr.scrapers.states.to.bytes_to_markdown",
+                "legisbr.core.scraper.bytes_to_markdown",
                 new=AsyncMock(side_effect=orig),
             ),
-            pytest.raises(ValueError, match="pdf decode failure") as exc_info,
+            pytest.raises(RuntimeError, match="pdf decode failure") as exc_info,
         ):
             await scraper.fetch(
                 {
@@ -257,7 +257,7 @@ class TestPortalParsing:
                     "_pdf_link": "https://www.al.to.leg.br/arquivo/31849",
                 }
             )
-        assert exc_info.value.__cause__ is orig
+        assert exc_info.value is orig
 
     @pytest.mark.asyncio
     async def test_search_refs_narrows_to_requested_type_only(self):
@@ -289,3 +289,78 @@ class TestPortalParsing:
         ]
         assert len(const) == 1 and "documento_68367.PDF" in const[0]["document_url"]
         scraper.http.request.assert_not_awaited()
+
+    def test_page_info_total_pages_not_misread_as_total_count(self):
+        scraper = _make_scraper()
+        html = _make_listing_html(
+            count_banner="",
+            nav_html=(
+                '<nav aria-label="Paginação" class="paginacao">'
+                '<p class="paginacao-info">Página 1 de 5</p>'
+                "</nav>"
+            ),
+        )
+        soup = BeautifulSoup(html, "lxml")
+        assert TocantinsScraper._extract_total_count(soup) is None
+        assert scraper._parse_total_pages(soup, first_page_size=20) == 5
+
+    @pytest.mark.asyncio
+    async def test_fetch_falls_back_to_document_url_does_not_mutate_ref_and_sniffs_pdf(
+        self,
+    ):
+        scraper = _make_scraper()
+        valid_text = "LEI Nº 2.699, DE 21 DE DEZEMBRO DE 2012.\n\n" + (
+            "Art. 1º Fica alterada a norma estadual do Tocantins. " * 4
+        )
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_response(
+                b"%PDF-1.5 fake", content_type="application/pdf"
+            )
+        )
+        ref = {
+            "year": 2012,
+            "type": "Lei Ordinária",
+            "title": "Lei nº 2699 de 2012",
+            "situation": "Não consta",
+            "document_url": "https://www.al.to.leg.br/arquivo/31849",
+        }
+        snapshot = dict(ref)
+        with patch(
+            "legisbr.core.scraper.bytes_to_markdown",
+            new=AsyncMock(return_value=valid_text),
+        ):
+            doc = await scraper.fetch(ref)
+        assert ref == snapshot
+        assert doc.document_url == "https://www.al.to.leg.br/arquivo/31849"
+        assert doc.raw_ext == ".pdf"
+
+        # Non-PDF HTML returned for a PDF endpoint must fail via magic-byte sniffing.
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_response(
+                b"<html><body>Erro 500</body></html>",
+                content_type="application/pdf",
+            )
+        )
+        with pytest.raises(ValueError, match="Expected PDF"):
+            await scraper.fetch(ref)
+
+    @pytest.mark.asyncio
+    async def test_listing_uses_response_soup_encoding(self):
+        scraper = _make_scraper()
+        html = (
+            '<html><body><p class="busca-contagem">1 resultado</p>'
+            '<article class="resultado">'
+            '<h2 class="resultado-titulo"><a href="/arquivo/1">Lei nº 1/2024</a></h2>'
+            '<p class="resultado-ementa">Dispõe sobre educação pública.</p>'
+            "</article></body></html>"
+        ).encode("iso-8859-1")
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_response(
+                html, content_type="text/html; charset=iso-8859-1"
+            )
+        )
+        refs = [
+            ref async for ref in scraper.list_type(2024, "Lei Ordinária", "ordinaria")
+        ]
+        assert len(refs) == 1
+        assert refs[0]["summary"] == "Dispõe sobre educação pública."

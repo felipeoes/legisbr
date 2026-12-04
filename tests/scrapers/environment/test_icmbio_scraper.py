@@ -5,14 +5,17 @@ from __future__ import annotations
 from unittest.mock import AsyncMock
 
 import pytest
-from conftest import make_mock_response, make_scraper
+from conftest import make_mock_json_response, make_mock_response, make_scraper
 from pdf_fixtures import make_digital_pdf
 
+from legisbr.core.http import HttpError
 from legisbr.scrapers.environment.icmbio import (
     COLUMNS,
     DATASET_ID,
+    GOVBR_PORTARIAS_URL,
     MODEL_ID,
     PAGE_SIZE,
+    QUERY_URL,
     REPORT_ID,
     VISUAL_ID,
     ICMBioScraper,
@@ -214,6 +217,55 @@ class TestICMBioParseDsrRows:
         rows = ICMBioScraper._parse_dsr_rows(ds, accumulated_dicts=accumulated)
         assert rows[1]["condicao"] == "em vigência com alteração"
 
+    def test_null_bitmask_clears_previous_row_value(self):
+        ds = self._make_ds(
+            [
+                {
+                    "C": [
+                        "em vigência",
+                        1609459200000,
+                        "DOU 1",
+                        "Ementa 1",
+                        "https://in.gov.br/1",
+                        "IN 1",
+                        "Fauna",
+                    ]
+                },
+                {
+                    # Ø=1<<3 clears ementa (col 3), R=1<<0 repeats condicao (col 0)
+                    "C": [
+                        1617235200000,
+                        "DOU 2",
+                        "https://in.gov.br/2",
+                        "IN 2",
+                        "Flora",
+                    ],
+                    "R": 1,
+                    "Ø": 1 << 3,
+                },
+            ]
+        )
+        rows = ICMBioScraper._parse_dsr_rows(ds)
+        assert rows[1]["condicao"] == "em vigência"
+        assert rows[1]["ementa"] == ""
+        assert rows[1]["link_dou"] == "https://in.gov.br/2"
+        assert rows[1]["ato"] == "IN 2"
+        assert rows[1]["assunto"] == "Flora"
+
+    def test_value_dict_ignores_bool_and_negative_indices(self):
+        schema_row = self._schema_row({0: "D0"})
+        ds = self._make_ds(
+            [
+                schema_row,
+                {"C": [-1, 1609459200000, "", "", "https://in.gov.br/a", "IN 1", ""]},
+                {"C": [True, 1609459200000, "", "", "https://in.gov.br/b", "IN 2", ""]},
+            ],
+            value_dicts={"D0": ["revogado", "em vigência"]},
+        )
+        rows = ICMBioScraper._parse_dsr_rows(ds)
+        assert rows[1]["condicao"] == ""
+        assert rows[2]["condicao"] is True
+
 
 class TestICMBioClassifyType:
     def test_instrucao_normativa_full_name(self):
@@ -346,10 +398,22 @@ class TestICMBioRowToDoc:
 
     def test_int_publicacao_does_not_crash(self):
         """Bug 4: if epoch-ms conversion fails, publicacao stays as int.
-        _row_to_doc must not raise AttributeError on int.strip()."""
+        _row_to_doc must return None instead of crashing or emitting a bogus year."""
         scraper = self._make_scraper()
         doc = scraper._row_to_doc(self._valid_row(publicacao=1609459200000))
-        assert doc is not None or doc is None
+        assert doc is None
+
+    @pytest.mark.parametrize("bad_date", ["2022", "01/01/1800", "01/01/2200"])
+    def test_rejects_dates_without_slash_or_out_of_range_year(self, bad_date):
+        scraper = self._make_scraper()
+        assert scraper._row_to_doc(self._valid_row(publicacao=bad_date)) is None
+
+    @pytest.mark.parametrize(
+        "bad_link", ["javascript:in.gov.br/x", "ftp://in.gov.br/doc", "in.gov.br/doc"]
+    )
+    def test_rejects_non_http_dou_links(self, bad_link):
+        scraper = self._make_scraper()
+        assert scraper._row_to_doc(self._valid_row(link_dou=bad_link)) is None
 
 
 class TestICMBioFetchPage:
@@ -564,6 +628,581 @@ class TestICMBioFetch:
         assert "VIII - implementar" in cleaned
         assert "IX - planejar" in cleaned
         assert "\n| 200.000 | 0 |" in cleaned
+
+
+def _powerbi_body(rows: list[list[object]]) -> dict:
+    return {
+        "results": [
+            {
+                "result": {
+                    "data": {
+                        "dsr": {
+                            "DS": [
+                                {
+                                    "IC": True,
+                                    "PH": [{"DM0": [{"C": r} for r in rows]}],
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        ]
+    }
+
+
+def _epoch_ms(year: int, month: int = 12, day: int = 20) -> int:
+    from datetime import datetime, timezone
+
+    return int(datetime(year, month, day, tzinfo=timezone.utc).timestamp() * 1000)
+
+
+class TestICMBioNormKeyExtraction:
+    @pytest.mark.parametrize(
+        ("text", "default_year", "is_filename", "expected"),
+        [
+            (
+                "Portaria nº 1.148, de 19 de dezembro de 2018",
+                None,
+                False,
+                ("portaria", "1148", 2018),
+            ),
+            (
+                "Portaria ICMBio 1118 de 2018",
+                2018,
+                False,
+                ("portaria", "1118", 2018),
+            ),
+            (
+                "Portaria ICMBio nº1270, de 29 de dezembro de 2022 -",
+                2022,
+                False,
+                ("portaria", "1270", 2022),
+            ),
+            (
+                "portaria_1148_19_de_dezembro_2018",
+                2018,
+                True,
+                ("portaria", "1148", 2018),
+            ),
+            (
+                "portaria_nº_1163_27_dezembro_2018",
+                2018,
+                True,
+                ("portaria", "1163", 2018),
+            ),
+            (
+                "port_02",
+                2011,
+                True,
+                ("portaria", "2", 2011),
+            ),
+            (
+                "Resolução 489 de 26/10/2018",
+                2018,
+                False,
+                ("resolucao", "489", 2018),
+            ),
+            (
+                "Portaria Conjunta MMA/ICMBio/MTUR 407 de 2018",
+                2018,
+                False,
+                ("portaria_conjunta", "407", 2018),
+            ),
+            (
+                "Portaria MMA 256 de 2020",
+                2020,
+                False,
+                ("portaria_externa", "256", 2020),
+            ),
+            (
+                "IN ICMBio 7 de 26/12/2018",
+                2018,
+                False,
+                ("instrucao_normativa", "7", 2018),
+            ),
+        ],
+    )
+    def test_extract_norm_key_variants(self, text, default_year, is_filename, expected):
+        assert (
+            ICMBioScraper._extract_norm_key(
+                text, default_year=default_year, is_filename=is_filename
+            )
+            == expected
+        )
+
+    def test_resolucao_never_matches_portaria_key(self):
+        res_key = ICMBioScraper._extract_norm_key(
+            "Resolução 489 de 26/10/2018", default_year=2018
+        )
+        port_key = ICMBioScraper._extract_norm_key(
+            "Portaria nº 489, de 16 de maio de 2018", default_year=2018
+        )
+        assert res_key == ("resolucao", "489", 2018)
+        assert port_key == ("portaria", "489", 2018)
+        assert res_key != port_key
+
+    def test_date_day_is_never_mistaken_for_norm_number(self):
+        assert (
+            ICMBioScraper._extract_norm_key(
+                "Portaria de 07 de Janeiro", default_year=2011
+            )
+            is None
+        )
+        assert (
+            ICMBioScraper._extract_norm_key("Portaria 08 de Maio", default_year=2012)
+            is None
+        )
+
+    def test_extract_dou_slug_key(self):
+        assert ICMBioScraper._extract_dou_slug_key(
+            "https://www.in.gov.br/web/dou/-/portaria-n-1-148-de-19-de-dezembro-de-2018-56412868",
+            default_year=2018,
+        ) == ("portaria", "1148", 2018)
+        assert ICMBioScraper._extract_dou_slug_key(
+            "https://www.in.gov.br/materia/-/asset_publisher/Kujrw0TZC2Mb/content/id/47542644/"
+            "do1-2018-10-29-resolucao-n-489-de-26-de-outubro-de-2018-47542603",
+            default_year=2018,
+        ) == ("resolucao", "489", 2018)
+        assert (
+            ICMBioScraper._extract_dou_slug_key(
+                "https://pesquisa.in.gov.br/imprensa/servlet/INPDFViewer?jornal=515",
+                default_year=2018,
+            )
+            is None
+        )
+
+
+class TestICMBioGovBrArchive:
+    async def test_filters_dead_legacy_portal_links_and_merges_split_anchors(self):
+        scraper = make_scraper(ICMBioScraper, years=range(2018, 2019))
+        page_url = GOVBR_PORTARIAS_URL.format(year=2018)
+        html = """
+        <html><body>
+          <table>
+            <tr>
+              <td><a href="https://www.icmbio.gov.br/portal/images/stories/portaria_948_13_de_novembro_2018.pdf">948/2018</a></td>
+              <td>Portaria de 13 de novembro</td>
+              <td>Dead legacy link with www</td>
+            </tr>
+            <tr>
+              <td><a href="http://icmbio.gov.br/portal/images/stories/portaria_947_13_de_novembro_2018.pdf">947/2018</a></td>
+              <td>Portaria de 13 de novembro</td>
+              <td>Dead legacy link without www</td>
+            </tr>
+            <tr>
+              <td><a href="https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2018/portaria_1148_19_de_dezembro_2018.pdf">1148/2018</a></td>
+              <td>Portaria de 19 de dezembro</td>
+              <td>Aprova o Rol de Oportunidades de Visitação.</td>
+            </tr>
+            <tr>
+              <td><a href="https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2018/portaria_489_de_16_de_maio_de_2018.pdf">489/2018</a></td>
+              <td>Portaria de 16 de maio</td>
+              <td>Aprova o Plano de Manejo da RPPN Bico do Javaés.</td>
+            </tr>
+          </table>
+          <p>
+            <a href="https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2018/portaria1257.pdf">Portaria</a>
+            <a href="https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2018/portaria1257.pdf">Nº 1.257, de 27 de dezembro de 2018</a>
+            - Institui política interna.
+          </p>
+          <a href="https://www.gov.br/icmbio/pt-br/not-a-pdf">Ignore non-PDF</a>
+        </body></html>
+        """
+        scraper.http.request = AsyncMock(return_value=make_mock_response(html))
+
+        archive = await scraper._get_govbr_archive(2018)
+        # Cached on instance: second call does not trigger another HTTP request.
+        archive_cached = await scraper._get_govbr_archive(2018)
+        assert archive_cached is archive
+        scraper.http.request.assert_awaited_once_with(page_url, timeout=60)
+
+        assert ("portaria", "948", 2018) not in archive
+        assert ("portaria", "947", 2018) not in archive
+        assert set(archive.keys()) == {
+            ("portaria", "1148", 2018),
+            ("portaria", "489", 2018),
+            ("portaria", "1257", 2018),
+        }
+        assert archive[("portaria", "1148", 2018)].url.endswith(
+            "portaria_1148_19_de_dezembro_2018.pdf"
+        )
+        assert (
+            archive[("portaria", "1148", 2018)].summary
+            == "Aprova o Rol de Oportunidades de Visitação."
+        )
+        assert (
+            archive[("portaria", "1257", 2018)].summary == "Institui política interna."
+        )
+
+    async def test_404_cached_gracefully_and_out_of_range_years_skip_http(self):
+        scraper = make_scraper(ICMBioScraper, years=range(2024, 2027))
+        scraper.http.request = AsyncMock(
+            side_effect=HttpError(
+                GOVBR_PORTARIAS_URL.format(year=2024), 404, "Not Found"
+            )
+        )
+        assert await scraper._get_govbr_archive(2024) == {}
+        assert await scraper._get_govbr_archive(2024) == {}
+        assert scraper.http.request.await_count == 1
+        # Years outside 2011..2024 never hit gov.br
+        assert await scraper._get_govbr_archive(2025) == {}
+        assert await scraper._get_govbr_archive(2010) == {}
+        assert scraper.http.request.await_count == 1
+
+
+class TestICMBioGovBrIntegrationPipeline:
+    async def test_empty_link_recovery_fallback_attachment_and_zero_duplicate_supplement(
+        self,
+    ):
+        scraper = make_scraper(ICMBioScraper, years=range(2018, 2019))
+        govbr_2018_url = GOVBR_PORTARIAS_URL.format(year=2018)
+        pdf_1161 = "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2018/portaria_1161_26_de_dezembro_2018.pdf"
+        pdf_1148 = "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2018/portaria_1148_19_de_dezembro_2018.pdf"
+        pdf_489 = "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2018/portaria_489_de_16_de_maio_de_2018.pdf"
+        pdf_1177 = "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2018/portaria_1177_28dezembro2018.pdf"
+        dead_948 = "https://www.icmbio.gov.br/portal/images/stories/portaria_948_13_de_novembro_2018.pdf"
+
+        govbr_html = f"""
+        <html><body><table>
+          <tr><td><a href="{pdf_1177}">1177/2018</a></td><td>Portaria de 28 de dezembro</td><td>Altera Plano de Manejo.</td></tr>
+          <tr><td><a href="{pdf_1161}">1161/2018</a></td><td>Portaria de 26 de dezembro</td><td>Interpretação Ambiental.</td></tr>
+          <tr><td><a href="{pdf_1148}">1148/2018</a></td><td>Portaria de 19 de dezembro</td><td>Rol de Oportunidades.</td></tr>
+          <tr><td><a href="{dead_948}">948/2018</a></td><td>Portaria de 13 de novembro</td><td>Dead legacy link.</td></tr>
+          <tr><td><a href="{pdf_489}">489/2018</a></td><td>Portaria de 16 de maio</td><td>Plano de Manejo RPPN Bico do Javaés.</td></tr>
+        </table></body></html>
+        """
+        pbi_rows = [
+            # 1) Empty link_dou -> recovered from gov.br/icmbio
+            [
+                "em vigência",
+                _epoch_ms(2018, 12, 28),
+                "DOU 249",
+                "Ementa PowerBI 1161",
+                "",
+                "Portaria ICMBio 1161 de 2018",
+                "Uso Público",
+            ],
+            # 2) Valid link_dou with title typo 1118 -> DOU slug 1-148 matches pdf_1148!
+            [
+                "em vigência",
+                _epoch_ms(2018, 12, 21),
+                "DOU 245",
+                "Ementa Rol de Oportunidades",
+                "https://www.in.gov.br/web/dou/-/portaria-n-1-148-de-19-de-dezembro-de-2018-56412868",
+                "Portaria ICMBio 1118 de 2018",
+                "Visitação",
+            ],
+            # 3) Resolução 489/2018 with DOU link -> MUST NOT match Portaria 489/2018!
+            [
+                "em vigência",
+                _epoch_ms(2018, 10, 29),
+                "DOU 208",
+                "Resolução sobre fauna",
+                "https://www.in.gov.br/materia/-/asset_publisher/Kujrw0TZC2Mb/content/id/47542644/"
+                "do1-2018-10-29-resolucao-n-489-de-26-de-outubro-de-2018-47542603",
+                "Resolução 489 de 26/10/2018",
+                "Fauna",
+            ],
+            # 4) Resolução 489/2018 with EMPTY link_dou -> MUST NOT recover from Portaria 489/2018!
+            [
+                "em vigência",
+                _epoch_ms(2018, 10, 29),
+                "DOU 208",
+                "Resolução sem link",
+                "",
+                "Resolução 489 de 26/10/2018",
+                "Fauna",
+            ],
+            # 5) Portaria 948/2018 with EMPTY link_dou -> dead legacy portal link ignored, stays dropped
+            [
+                "em vigência",
+                _epoch_ms(2018, 11, 13),
+                "DOU 218",
+                "Ementa 948",
+                "",
+                "Portaria ICMBio 948 de 2018",
+                "Gestão",
+            ],
+        ]
+
+        async def fake_request(url, method="GET", **kwargs):
+            if url == QUERY_URL:
+                return make_mock_json_response(_powerbi_body(pbi_rows))
+            if url == govbr_2018_url:
+                return make_mock_response(govbr_html)
+            raise HttpError(url, 404, "Not Found")
+
+        scraper.http.request = AsyncMock(side_effect=fake_request)
+        refs = [ref async for ref in scraper.list_documents(None)]
+
+        # Expected 5 unique refs:
+        # - Recovered PowerBI 1161 (gov.br PDF, preserving PowerBI metadata)
+        # - PowerBI 1118/1148 (DOU URL + _govbr_pdf_url=pdf_1148)
+        # - PowerBI Resolução 489/2018 (DOU URL, NO _govbr_pdf_url!)
+        # - Supplemented gov.br-only Portaria 1177/2018
+        # - Supplemented gov.br-only Portaria 489/2018 (NOT suppressed by Resolução 489!)
+        assert len(refs) == 5
+
+        by_url = {r["document_url"]: r for r in refs}
+        assert len(by_url) == 5  # zero duplicate URLs
+
+        # 1) Empty-link recovery kept PowerBI metadata
+        rec_1161 = by_url[pdf_1161]
+        assert rec_1161["title"] == "Portaria ICMBio 1161 de 2018"
+        assert rec_1161["summary"] == "Ementa PowerBI 1161"
+        assert rec_1161["subject"] == "Uso Público"
+        assert rec_1161["situation"] == "em vigência"
+
+        # 2) Slug-number fallback attached to DOU ref (1118 -> slug 1148)
+        dou_1148 = by_url[
+            "https://www.in.gov.br/web/dou/-/portaria-n-1-148-de-19-de-dezembro-de-2018-56412868"
+        ]
+        assert dou_1148["_govbr_pdf_url"] == pdf_1148
+        # Zero duplicate: pdf_1148 is NOT also yielded as a separate supplement entry
+        assert pdf_1148 not in by_url
+
+        # 3) Resolução 489/2018 did NOT match Portaria 489/2018
+        res_489 = by_url[
+            "https://www.in.gov.br/materia/-/asset_publisher/Kujrw0TZC2Mb/content/id/47542644/"
+            "do1-2018-10-29-resolucao-n-489-de-26-de-outubro-de-2018-47542603"
+        ]
+        assert "_govbr_pdf_url" not in res_489
+
+        # 4) gov.br-only supplements include 1177/2018 AND Portaria 489/2018, never dead 948
+        assert pdf_1177 in by_url
+        assert by_url[pdf_1177]["type"] == "Portaria"
+        assert by_url[pdf_1177]["summary"] == "Altera Plano de Manejo."
+        assert pdf_489 in by_url
+        assert by_url[pdf_489]["type"] == "Portaria"
+        assert dead_948 not in by_url
+
+    async def test_powerbi_works_identically_when_govbr_returns_404(self):
+        scraper = make_scraper(ICMBioScraper, years=range(2018, 2019))
+        pbi_rows = [
+            [
+                "em vigência",
+                _epoch_ms(2018, 12, 27),
+                "DOU 248",
+                "Ementa 1162",
+                "https://www.in.gov.br/web/dou/-/portaria-n-1-162-de-27-de-dezembro-de-2018-57217777",
+                "Portaria 1162 de 27/12/2018",
+                "Gestão",
+            ]
+        ]
+
+        async def fake_request(url, method="GET", **kwargs):
+            if url == QUERY_URL:
+                return make_mock_json_response(_powerbi_body(pbi_rows))
+            raise HttpError(url, 404, "Not Found")
+
+        scraper.http.request = AsyncMock(side_effect=fake_request)
+        refs = [ref async for ref in scraper.list_documents(None)]
+        assert len(refs) == 1
+        assert refs[0]["title"] == "Portaria 1162 de 27/12/2018"
+        assert "_govbr_pdf_url" not in refs[0]
+
+    async def test_pre_powerbi_year_supplements_all_govbr_portarias(self):
+        scraper = make_scraper(ICMBioScraper, years=range(2011, 2012))
+        govbr_2011_url = GOVBR_PORTARIAS_URL.format(year=2011)
+        pdf_01 = "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2011/26011000.pdf"
+        pdf_02 = "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2011/port_02.pdf"
+        html_2011 = f"""
+        <html><body><table>
+          <tr><td><a href="{pdf_01}">Portaria de 07 de Janeiro</a></td><td>01/2011</td></tr>
+          <tr><td><a href="{pdf_02}">Portaria de 12 de Janeiro</a></td><td>02/2011</td></tr>
+        </table></body></html>
+        """
+
+        async def fake_request(url, method="GET", **kwargs):
+            if url == QUERY_URL:
+                return make_mock_json_response(_powerbi_body([]))
+            if url == govbr_2011_url:
+                return make_mock_response(html_2011)
+            raise HttpError(url, 404, "Not Found")
+
+        scraper.http.request = AsyncMock(side_effect=fake_request)
+        refs = [ref async for ref in scraper.list_documents(None)]
+        assert len(refs) == 2
+        assert {r["document_url"] for r in refs} == {pdf_01, pdf_02}
+        assert all(r["year"] == 2011 and r["type"] == "Portaria" for r in refs)
+        # Titles include distinct numbers so two portarias on the same day never collide
+        assert refs[0]["title"] != refs[1]["title"]
+
+    async def test_fetch_falls_back_to_govbr_pdf_on_dou_404_and_az_botm(self):
+        pdf = _pdf()
+        dou_url = "https://www.in.gov.br/web/dou/-/portaria-n-1-148-de-19-de-dezembro-de-2018-56412868"
+        fallback_url = "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2018/portaria_1148_19_de_dezembro_2018.pdf"
+        ref = {
+            **_ref(dou_url),
+            "title": "Portaria ICMBio 1118 de 2018",
+            "_govbr_pdf_url": fallback_url,
+        }
+
+        # 1) DOU returns HTTP 404 -> falls back to _govbr_pdf_url via fetch_pdf
+        scraper_404 = make_scraper(ICMBioScraper)
+        scraper_404.http.request = AsyncMock(
+            side_effect=[
+                HttpError(dou_url, 404, "Not Found"),
+                make_mock_response(pdf, content_type="application/pdf"),
+            ]
+        )
+        doc_404 = await scraper_404.fetch(ref)
+        assert doc_404.document_url == fallback_url
+        assert (doc_404.raw, doc_404.raw_ext) == (pdf, ".pdf")
+        assert "plano de manejo" in doc_404.text_markdown
+        assert not any(k.startswith("_") for k in doc_404.model_dump())
+
+        # 2) DOU returns Azion az_botm block HTML (missing div.texto-dou) -> falls back to _govbr_pdf_url
+        scraper_bot = make_scraper(ICMBioScraper)
+        scraper_bot.http.request = AsyncMock(
+            side_effect=[
+                make_mock_response(
+                    "<html><body><div id='az_botm'>404</div></body></html>"
+                ),
+                make_mock_response(pdf, content_type="application/pdf"),
+            ]
+        )
+        doc_bot = await scraper_bot.fetch(ref)
+        assert doc_bot.document_url == fallback_url
+        assert (doc_bot.raw, doc_bot.raw_ext) == (pdf, ".pdf")
+        assert "plano de manejo" in doc_bot.text_markdown
+
+        # 3) DOU succeeds -> fallback PDF is never fetched and _govbr_pdf_url is stripped
+        scraper_ok = make_scraper(ICMBioScraper)
+        scraper_ok.http.request = AsyncMock(side_effect=[make_mock_response(_ARTICLE)])
+        doc_ok = await scraper_ok.fetch(ref)
+        assert doc_ok.document_url == dou_url
+        assert doc_ok.raw_ext == ".html"
+        assert scraper_ok.http.request.await_count == 1
+        assert not any(k.startswith("_") for k in doc_ok.model_dump())
+
+    async def test_fetch_direct_govbr_pdf_ref(self):
+        scraper = make_scraper(ICMBioScraper)
+        pdf = _pdf()
+        pdf_url = "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2018/portaria_1161_26_de_dezembro_2018.pdf"
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_response(pdf, content_type="application/pdf")
+        )
+        doc = await scraper.fetch(_ref(pdf_url))
+        assert doc.document_url == pdf_url
+        assert (doc.raw, doc.raw_ext) == (pdf, ".pdf")
+        assert "plano de manejo" in doc.text_markdown
+
+    async def test_anexo_does_not_hijack_portaria_and_ghost_anchor_is_ignored(self):
+        scraper = make_scraper(ICMBioScraper, years=range(2020, 2021))
+        anexo_url = "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2020/anexo_1_portaria_895_23set2020.pdf"
+        main_url = "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2020/portaria_895_23set2020.pdf"
+        ghost_url = "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2020/ghost.pdf"
+        real_row_url = "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2020/arie-port.pdf"
+        html = f"""
+        <html><body><table>
+          <tr><td><a href="{anexo_url}">Anexo I</a></td><td>Portaria de 23 de setembro</td></tr>
+          <tr><td><a href="{main_url}">895/2020</a></td><td>Portaria de 23 de setembro</td><td>Acordo de Gestão.</td></tr>
+          <tr><td><a href="{real_row_url}">Portaria de 05 de Janeiro</a><a href="{ghost_url}"></a></td><td>03/2020</td></tr>
+        </table></body></html>
+        """
+        scraper.http.request = AsyncMock(return_value=make_mock_response(html))
+        archive = await scraper._get_govbr_archive(2020)
+        assert archive[("portaria", "895", 2020)].url == main_url
+        assert archive[("portaria", "3", 2020)].url == real_row_url
+
+    async def test_portaria_conjunta_and_mma_do_not_match_icmbio_portaria(self):
+        scraper = make_scraper(ICMBioScraper, years=range(2020, 2021))
+        govbr_2020_url = GOVBR_PORTARIAS_URL.format(year=2020)
+        pdf_256 = "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2020/portaria_256_1abr2020.pdf"
+        pdf_407 = "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2020/portaria_407_10abr2020.pdf"
+        html_2020 = f"""
+        <html><body><table>
+          <tr><td><a href="{pdf_256}">256/2020</a></td><td>Portaria de 1 de abril</td></tr>
+          <tr><td><a href="{pdf_407}">407/2020</a></td><td>Portaria de 10 de abril</td></tr>
+        </table></body></html>
+        """
+        pbi_rows = [
+            # Portaria MMA whose DOU slug omits "MMA" -> MUST NOT attach ICMBio Portaria 256!
+            [
+                "em vigência",
+                _epoch_ms(2020, 6, 10),
+                "DOU 110",
+                "Ementa MMA",
+                "https://www.in.gov.br/en/web/dou/-/portaria-n-256-de-10-de-junho-de-2020-261279220",
+                "Portaria MMA 256 de 2020",
+                "Gestão",
+            ],
+            # Portaria Conjunta -> MUST NOT attach plain ICMBio Portaria 407!
+            [
+                "em vigência",
+                _epoch_ms(2020, 10, 25),
+                "DOU 205",
+                "Ementa Conjunta",
+                "https://www.in.gov.br/web/dou/-/portaria-conjunta-n-407-de-19-de-outubro-de-2020-47099425",
+                "Portaria Conjunta MMA/ICMBio 407 de 2020",
+                "Gestão",
+            ],
+        ]
+
+        async def fake_request(url, method="GET", **kwargs):
+            if url == QUERY_URL:
+                return make_mock_json_response(_powerbi_body(pbi_rows))
+            if url == govbr_2020_url:
+                return make_mock_response(html_2020)
+            raise HttpError(url, 404, "Not Found")
+
+        scraper.http.request = AsyncMock(side_effect=fake_request)
+        refs = [ref async for ref in scraper.list_documents(None)]
+        by_url = {r["document_url"]: r for r in refs}
+        assert (
+            "_govbr_pdf_url"
+            not in by_url[
+                "https://www.in.gov.br/en/web/dou/-/portaria-n-256-de-10-de-junho-de-2020-261279220"
+            ]
+        )
+        assert (
+            "_govbr_pdf_url"
+            not in by_url[
+                "https://www.in.gov.br/web/dou/-/portaria-conjunta-n-407-de-19-de-outubro-de-2020-47099425"
+            ]
+        )
+        # Both ICMBio Portarias 256 and 407 are still supplemented cleanly!
+        assert pdf_256 in by_url
+        assert pdf_407 in by_url
+
+    async def test_cloned_year_pages_deduplicate_and_post_2024_skips_govbr(self):
+        # Cloned portarias-2024 listing 2023 PDFs yields zero duplicates across 2023..2024
+        scraper = make_scraper(ICMBioScraper, years=range(2023, 2025))
+        pdf_231 = "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2023/arquivos/Portaria_ICMBio_n__231__de_23_de_janeiro_de_2023.pdf"
+        cloned_html = f'<html><body><p><a href="{pdf_231}">Portaria nº 231, de 23 de janeiro de 2023</a></p></body></html>'
+
+        async def fake_request(url, method="GET", **kwargs):
+            if url == QUERY_URL:
+                return make_mock_json_response(_powerbi_body([]))
+            return make_mock_response(cloned_html)
+
+        scraper.http.request = AsyncMock(side_effect=fake_request)
+        refs = [ref async for ref in scraper.list_documents(None)]
+        assert len(refs) == 1
+        assert refs[0]["year"] == 2023
+        assert refs[0]["document_url"] == pdf_231
+
+        # Requesting only 2025 makes zero gov.br HTTP requests
+        scraper_2025 = make_scraper(ICMBioScraper, years=range(2025, 2026))
+        pbi_2025 = [
+            [
+                "em vigência",
+                _epoch_ms(2025, 5, 1),
+                "DOU 80",
+                "Ementa 2025",
+                "https://www.in.gov.br/web/dou/-/portaria-n-10-de-1-de-maio-de-2025-12345",
+                "Portaria ICMBio 10 de 2025",
+                "Gestão",
+            ]
+        ]
+        scraper_2025.http.request = AsyncMock(
+            return_value=make_mock_json_response(_powerbi_body(pbi_2025))
+        )
+        refs_2025 = [ref async for ref in scraper_2025.list_documents(None)]
+        assert len(refs_2025) == 1
+        scraper_2025.http.request.assert_awaited_once()
 
 
 INTEGRATION_YEAR = 2026

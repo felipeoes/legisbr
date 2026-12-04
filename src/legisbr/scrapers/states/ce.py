@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import logging
 import re
@@ -7,7 +8,7 @@ from collections import defaultdict
 from collections.abc import AsyncIterator
 from datetime import datetime
 from typing import Any
-from urllib.parse import urlencode, urljoin
+from urllib.parse import parse_qs, urlencode, urljoin, urlparse
 
 from bs4 import BeautifulSoup, Tag
 
@@ -20,7 +21,11 @@ from legisbr.core.convert import (
 from legisbr.core.document import Document
 from legisbr.core.images import _get_image_source
 from legisbr.core.query import SearchCapabilities
-from legisbr.core.scraper import DEFAULT_VALID_SITUATION, BaseScraper
+from legisbr.core.scraper import (
+    DEFAULT_VALID_SITUATION,
+    BaseScraper,
+    _search_error_handler,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -65,9 +70,8 @@ class CearaAleceScraper(BaseScraper):
     types = TYPES
     situations = SITUATIONS
     base_url = "https://www.al.ce.gov.br/legislativo"
-    capabilities = SearchCapabilities(
-        native_year=False, fast_catalog=False, heavy_setup=True
-    )
+    parallel_types = True
+    capabilities = SearchCapabilities(native_year=True, native_type=True)
     PAGINATED_TYPES = {"Ato Deliberativo", "Ato Normativo", "Resolução"}
     STATIC_INDEX_TYPES = {
         "Emenda Constitucional",
@@ -78,14 +82,52 @@ class CearaAleceScraper(BaseScraper):
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.params = {"categoria": "", "page": 1}
+        self._lei_ordinaria_years: set[int] | None = None
         self._prefetched_docs: dict[int, dict[str, list]] = defaultdict(
             lambda: defaultdict(list)
         )
+        self._loaded_categories: set[str] = set()
+        self._category_locks: dict[str, asyncio.Lock] = {}
 
-    def _format_search_url(self, norm_type_id: str, page: int) -> str:
-        """Format url for search request"""
-        params = {**self.params, "categoria": norm_type_id, "page": page}
+    def _get_category_lock(self, key: str) -> asyncio.Lock:
+        lock = self._category_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._category_locks[key] = lock
+        return lock
+
+    def _format_search_url(
+        self, norm_type_id: str, page: int, *, texto: str | None = None
+    ) -> str:
+        """Format url for search request."""
+        params: dict[str, Any] = {
+            **self.params,
+            "categoria": norm_type_id,
+            "page": page,
+        }
+        if texto is not None:
+            params["texto"] = texto
         return f"{self.base_url}/leis-e-normativos-internos?{urlencode(params)}"
+
+    @staticmethod
+    def _extract_total_pages(soup: BeautifulSoup) -> int:
+        pagination = soup.find("ul", class_="pagination")
+        if not pagination:
+            return 1
+        page_nums: list[int] = []
+        for a_tag in pagination.find_all("a", href=True):
+            href = a_tag.get("href")
+            if not isinstance(href, str):
+                continue
+            vals = parse_qs(urlparse(href).query).get("page")
+            if vals and vals[0].isdigit():
+                page_nums.append(int(vals[0]))
+        return max(page_nums) if page_nums else 1
+
+    def _use_full_history_scan(self) -> bool:
+        if _search_error_handler.get() is not None:
+            return False
+        return len(self.years) > 30
 
     async def _get_docs_links(
         self, norm_type: str, url: str, soup: BeautifulSoup | None = None
@@ -102,38 +144,49 @@ class CearaAleceScraper(BaseScraper):
         if empty_tag and "nenhum dado localizado" in empty_tag.text.lower():
             return []
         tables = soup.find_all("table")
-        if len(tables) < 2:
-            table = tables[0]
-        else:
-            table = tables[1]
+        if not tables:
+            return []
+        table = tables[0] if len(tables) < 2 else tables[1]
         items = table.find_all("tr")
         for item in items:
             tds = item.find_all("td")
             if len(tds) != 6:
                 continue
             norm_number = tds[0].text.strip()
-            year = norm_number.split("/")[1]
+            parts = norm_number.split("/")
+            if len(parts) < 2 or not parts[1].strip().isdigit():
+                continue
+            year = parts[1].strip()
             title = norm_number
             summary = " ".join(tds[2].text.split())
-            document_url = tds[5].find("a")["href"]
+            a_tag = tds[5].find("a", href=True)
+            if not a_tag:
+                continue
+            document_url = a_tag.get("href")
+            if not isinstance(document_url, str) or not document_url.strip():
+                continue
             docs.append(
                 {
                     "title": f"{norm_type} {title}",
                     "year": year,
                     "norm_number": norm_number,
                     "summary": summary,
-                    "document_url": document_url,
+                    "document_url": document_url.strip(),
                 }
             )
         return docs
 
     async def fetch(self, doc_info: dict) -> Document | None:
         """Get document data from given document dict"""
+        doc_info = dict(doc_info)
         if doc_info["type"] not in self.PAGINATED_TYPES:
             return await self._get_laws_constitution_amendments_doc_data(
                 doc_info, doc_info["type"], doc_info["year"]
             )
-        visualizar_url = doc_info["document_url"].rstrip("/") + "/visualizar"
+        raw_url = doc_info["document_url"].rstrip("/")
+        visualizar_url = (
+            raw_url if raw_url.endswith("/visualizar") else f"{raw_url}/visualizar"
+        )
         doc_info["document_url"] = visualizar_url
         response = await self.http.request(visualizar_url)
         soup = response.soup()
@@ -162,13 +215,17 @@ class CearaAleceScraper(BaseScraper):
         if not soup:
             return []
         table = soup.find("table", {"class": "MsoNormalTable"})
+        if not table:
+            return []
         rows = table.find_all("tr")
         years = []
         for row in rows[1:]:
             for td in row.find_all("td"):
                 a = td.find("a")
                 if a:
-                    years.append(int(a.text))
+                    text = a.get_text(strip=True)
+                    if text.isdigit():
+                        years.append(int(text))
         years.sort()
         return years
 
@@ -182,24 +239,25 @@ class CearaAleceScraper(BaseScraper):
         if not soup:
             return []
         docs = []
-        table = soup.find_all("table")
-        if len(table) > 1:
-            table = table[1]
-        else:
-            table = table[0]
+        tables = soup.find_all("table")
+        if not tables:
+            return []
+        table = tables[1] if len(tables) > 1 else tables[0]
         items = table.find_all("tr")
         for item in items[1:]:
             tds = item.find_all("td")
+            if len(tds) < 2:
+                continue
             if norm_type == "Lei Ordinária" and len(tds) > 3:
                 continue
             title = tds[0].text.strip()
-            try:
-                summary = " ".join(tds[1].text.split())
-                html_link = tds[0].find("a")["href"]
-                html_link = html_link.replace("../", "")
-            except Exception:
+            a_tag = tds[0].find("a", href=True)
+            href = a_tag.get("href") if a_tag else None
+            if not isinstance(href, str) or not href.strip():
                 logger.debug(f"No link found for document '{title}' — skipping")
                 continue
+            summary = " ".join(tds[1].text.split())
+            html_link = href.strip().replace("../", "")
             year = None
             if norm_type != "Lei Ordinária":
                 year_match = re.search(
@@ -249,8 +307,12 @@ class CearaAleceScraper(BaseScraper):
             base_url = "https://www2.al.ce.gov.br/legislativo/legislacao5/"
             if norm_type == "Lei Ordinária":
                 if "leis" not in html_link:
-                    year = year if year >= 2000 else str(year)[2:]
-                    html_link = f"leis{year}/{html_link}"
+                    if year is None:
+                        raise ValueError(
+                            f"Year is required to construct Lei Ordinária URL for {html_link!r}"
+                        )
+                    year_folder = year if year >= 2000 else str(year)[2:]
+                    html_link = f"leis{year_folder}/{html_link}"
                 elif (
                     "legislacao5" in html_link
                     or "legislativo/legislacao5/" in html_link
@@ -268,7 +330,9 @@ class CearaAleceScraper(BaseScraper):
     ) -> dict | None:
         """Get document data from given document dict"""
         doc_info = dict(doc_info)
-        html_link = doc_info.pop("_html_link")
+        html_link = doc_info.pop("_html_link", None) or doc_info.get("document_url", "")
+        if not html_link:
+            raise ValueError("Missing Ceará document link")
         url = self.construct_url(norm_type, html_link, year)
         response = await self.http.request(url)
         soup = response.soup()
@@ -323,20 +387,119 @@ class CearaAleceScraper(BaseScraper):
         doc_info["raw_ext"] = ".html"
         return Document(**doc_info)
 
-    async def list_documents(self, year: int) -> AsyncIterator[dict]:
-        for norm_type, refs in self._prefetched_docs.get(year, {}).items():
-            for ref in refs:
-                url = ref.get("document_url") or self.construct_url(
-                    norm_type, ref["_html_link"], year
+    async def _ensure_paginated_category(
+        self, norm_type: str, norm_type_id: str
+    ) -> None:
+        async with self._get_category_lock(norm_type):
+            if norm_type in self._loaded_categories:
+                return
+            min_year = min(self.years) if self.years else 0
+            url = self._format_search_url(norm_type_id, 1)
+            soup = (await self.http.request(url, timeout=60)).soup()
+            pages = self._extract_total_pages(soup)
+            for page in range(1, pages + 1):
+                page_url = (
+                    url if page == 1 else self._format_search_url(norm_type_id, page)
                 )
+                refs = await self._get_docs_links(
+                    norm_type, page_url, soup=soup if page == 1 else None
+                )
+                page_years: list[int] = []
+                for ref in refs:
+                    try:
+                        ref_year = int(ref["year"])
+                    except (TypeError, ValueError):
+                        continue
+                    page_years.append(ref_year)
+                    self._prefetched_docs[ref_year][norm_type].append(ref)
+                if min_year and page_years and max(page_years) < min_year:
+                    break
+            self._loaded_categories.add(norm_type)
+
+    async def _ensure_static_category(self, norm_type: str, norm_type_id: str) -> None:
+        async with self._get_category_lock(norm_type):
+            if norm_type in self._loaded_categories:
+                return
+            url = f"https://www2.al.ce.gov.br/legislativo/{norm_type_id}"
+            for ref in await self._get_laws_constitution_amendments_docs_links(
+                url, norm_type
+            ):
+                ref_year = ref.get("year")
+                if isinstance(ref_year, int):
+                    self._prefetched_docs[ref_year][norm_type].append(ref)
+            self._loaded_categories.add(norm_type)
+
+    async def _ensure_lei_ordinaria_years(self) -> set[int]:
+        async with self._get_category_lock("Lei Ordinária"):
+            if self._lei_ordinaria_years is None:
+                self._lei_ordinaria_years = set(await self._fetch_lei_ordinaria_years())
+            return self._lei_ordinaria_years
+
+    async def list_type(
+        self, year: int | None, norm_type: str, norm_type_id: str
+    ) -> AsyncIterator[dict]:
+        if year is None:
+            return
+        if norm_type in self.PAGINATED_TYPES:
+            if norm_type in self._loaded_categories or self._use_full_history_scan():
+                await self._ensure_paginated_category(norm_type, norm_type_id)
+                for ref in self._prefetched_docs.get(year, {}).get(norm_type, []):
+                    yield {
+                        **ref,
+                        "year": year,
+                        "type": norm_type,
+                        "document_url": ref["document_url"],
+                        "situation": DEFAULT_VALID_SITUATION,
+                    }
+                return
+            texto = str(year)
+            url = self._format_search_url(norm_type_id, 1, texto=texto)
+            soup = (await self.http.request(url, timeout=60)).soup()
+            pages = self._extract_total_pages(soup)
+
+            async def fetch_page(page: int) -> list[dict]:
+                return (
+                    await self._get_docs_links(norm_type, url, soup=soup)
+                    if page == 1
+                    else await self._get_docs_links(
+                        norm_type,
+                        self._format_search_url(norm_type_id, page, texto=texto),
+                    )
+                )
+
+            async for ref in self.paginate(fetch_page, pages):
+                try:
+                    ref_year = int(ref["year"])
+                except (TypeError, ValueError):
+                    continue
+                if ref_year != year:
+                    continue
                 yield {
                     **ref,
                     "year": year,
                     "type": norm_type,
-                    "document_url": url,
+                    "document_url": ref["document_url"],
                     "situation": DEFAULT_VALID_SITUATION,
                 }
-        if year in self._lei_ordinaria_years:
+            return
+
+        if norm_type in self.STATIC_INDEX_TYPES:
+            await self._ensure_static_category(norm_type, norm_type_id)
+            for ref in self._prefetched_docs.get(year, {}).get(norm_type, []):
+                yield {
+                    **ref,
+                    "year": year,
+                    "type": norm_type,
+                    "document_url": ref.get("document_url")
+                    or self.construct_url(norm_type, ref["_html_link"], year),
+                    "situation": DEFAULT_VALID_SITUATION,
+                }
+            return
+
+        if norm_type == "Lei Ordinária":
+            available_years = await self._ensure_lei_ordinaria_years()
+            if year not in available_years:
+                return
             suffix = str(year) if year >= 2000 else str(year)[2:]
             filename = f"LEIS{year}" if year >= 2021 else f"e{suffix}"
             url = f"https://www2.al.ce.gov.br/legislativo/legislacao5/leis{suffix}/{filename}.htm"
@@ -354,37 +517,8 @@ class CearaAleceScraper(BaseScraper):
                 }
 
     async def setup(self) -> None:
-        self._lei_ordinaria_years = set(await self._fetch_lei_ordinaria_years())
-        for norm_type in self.PAGINATED_TYPES:
-            url = self._format_search_url(self.types[norm_type], 1)
-            soup = (await self.http.request(url, timeout=60)).soup()
-            pagination = soup.find("ul", class_="pagination")
-            pages = (
-                int(pagination.find_all("li")[-2].find("a")["href"].split("page=")[-1])
-                if pagination
-                else 1
-            )
-
-            async def fetch_page(page: int) -> list[dict]:
-                return (
-                    await self._get_docs_links(norm_type, url, soup=soup)
-                    if page == 1
-                    else await self._get_docs_links(
-                        norm_type, self._format_search_url(self.types[norm_type], page)
-                    )
-                )
-
-            async for ref in self.paginate(fetch_page, pages):
-                year = int(ref["year"])
-                if year in self.years:
-                    self._prefetched_docs[year][norm_type].append(ref)
-        for norm_type in self.STATIC_INDEX_TYPES:
-            url = f"https://www2.al.ce.gov.br/legislativo/{self.types[norm_type]}"
-            for ref in await self._get_laws_constitution_amendments_docs_links(
-                url, norm_type
-            ):
-                if ref.get("year") in self.years:
-                    self._prefetched_docs[ref["year"]][norm_type].append(ref)
+        """No-op: all category indexes are loaded lazily in ``list_type``."""
+        return
 
     async def _ocr_embedded_images(
         self, content: BeautifulSoup | Tag, base_url: str, rendered_markdown: str = ""

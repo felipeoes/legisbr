@@ -99,6 +99,7 @@ class ScraperSpec:
     pause_on_403: float = 0
     disable_cookies: bool = False
     insecure_tls: bool = False
+    legacy_tls_ciphers: bool = False
     capabilities: SearchCapabilities = _CAP_YEAR_ONLY
     _cls: type[BaseScraper] | None = field(default=None, repr=False, compare=False)
 
@@ -195,6 +196,7 @@ SCRAPERS: list[ScraperSpec] = [
         start_year=1808,
         uses_pdf=True,
         rps=100,
+        workers=48,
         capabilities=SearchCapabilities(
             native_year=True,
             native_type=True,
@@ -222,7 +224,7 @@ SCRAPERS: list[ScraperSpec] = [
         code=Source.ICMBIO,
         scope="environment",
         aliases=(),
-        start_year=2016,
+        start_year=2011,
         uses_pdf=True,
         disable_cookies=True,
         capabilities=SearchCapabilities(native_year=False),
@@ -245,8 +247,12 @@ SCRAPERS: list[ScraperSpec] = [
         1942,
         uses_pdf=True,
         needs_ocr=True,
-        rps=5,
-        capabilities=_CAP_YEAR_ONLY,
+        rps=60,
+        workers=64,
+        max_retries=3,
+        capabilities=SearchCapabilities(
+            native_year=True, native_type=True, native_number=True
+        ),
     ),
     _state(
         "AMAZONAS",
@@ -272,10 +278,12 @@ SCRAPERS: list[ScraperSpec] = [
         ("Bahia", "BA"),
         1891,
         max_retries=7,
-        rps=1,
-        # www.legislabahia.ba.gov.br offers TLS 1.2 static RSA only, rejected by
-        # OpenSSL 3.5+ default security level without DEFAULT@SECLEVEL=1.
-        insecure_tls=True,
+        workers=4,
+        rps=4,
+        # www.legislabahia.ba.gov.br presents a valid certificate but negotiates
+        # TLS 1.2 static RSA only, requiring DEFAULT@SECLEVEL=1 with full verification.
+        insecure_tls=False,
+        legacy_tls_ciphers=True,
         capabilities=_CAP_YEAR_ONLY,
     ),
     _state(
@@ -285,9 +293,9 @@ SCRAPERS: list[ScraperSpec] = [
         ("Ceara", "CE"),
         1968,
         needs_ocr=True,
-        capabilities=SearchCapabilities(
-            native_year=False, fast_catalog=False, heavy_setup=True
-        ),
+        rps=40,
+        workers=32,
+        capabilities=_CAP_YEAR_TYPE,
     ),
     _state(
         "DISTRITO_FEDERAL",
@@ -297,8 +305,9 @@ SCRAPERS: list[ScraperSpec] = [
         1922,
         uses_pdf=True,
         needs_ocr=True,
+        disable_cookies=True,
         rps=100,
-        workers=100,
+        workers=48,
         capabilities=_CAP_YEAR_ONLY,
     ),
     _state(
@@ -306,11 +315,19 @@ SCRAPERS: list[ScraperSpec] = [
         "ESAlesScraper",
         Source.ES,
         ("ES", "EspiritoSanto"),
-        1958,
+        1947,
         uses_pdf=True,
         needs_ocr=True,
+        disable_cookies=True,
+        workers=48,
         rps=50,
-        capabilities=_CAP_YEAR_ONLY,
+        capabilities=SearchCapabilities(
+            native_year=True,
+            native_type=True,
+            native_number=True,
+            native_situation=True,
+            native_text=True,
+        ),
     ),
     _state(
         "GOIAS",
@@ -321,6 +338,7 @@ SCRAPERS: list[ScraperSpec] = [
         uses_pdf=True,
         needs_ocr=True,
         rps=100,
+        workers=48,
         capabilities=_CAP_YEAR_ONLY,
     ),
     _state(
@@ -339,6 +357,8 @@ SCRAPERS: list[ScraperSpec] = [
         Source.MS,
         ("MS", "MatoGrossoDoSul"),
         1979,
+        rps=50,
+        workers=48,
         capabilities=_CAP_YEAR_TYPE,
     ),
     _state(
@@ -346,9 +366,10 @@ SCRAPERS: list[ScraperSpec] = [
         "MTAlmtScraper",
         Source.MT,
         ("MT", "MatoGrosso"),
-        2017,
-        needs_ocr=True,
-        rps=5,
+        1979,
+        # www.al.mt.gov.br enforces Traefik average=2.0 req/s, burst=10 per IP.
+        rps=1.8,
+        workers=4,
         capabilities=_CAP_YEAR_ONLY,
     ),
     _state(
@@ -359,6 +380,8 @@ SCRAPERS: list[ScraperSpec] = [
         1831,
         uses_pdf=True,
         needs_ocr=True,
+        rps=30,
+        workers=24,
         capabilities=SearchCapabilities(
             native_year=True, native_type=True, native_number=True, native_text=True
         ),
@@ -371,7 +394,8 @@ SCRAPERS: list[ScraperSpec] = [
         1990,
         uses_pdf=True,
         needs_ocr=True,
-        rps=5,
+        rps=15,
+        workers=6,
         capabilities=_CAP_YEAR_TYPE,
     ),
     _state(
@@ -382,8 +406,6 @@ SCRAPERS: list[ScraperSpec] = [
         1924,
         uses_pdf=True,
         needs_ocr=True,
-        workers=2,
-        rps=1,
         capabilities=_CAP_SAPL,
     ),
     _state(
@@ -391,7 +413,9 @@ SCRAPERS: list[ScraperSpec] = [
         "ParanaCVScraper",
         Source.PR,
         ("Parana", "PR"),
-        2025,
+        1947,
+        uses_pdf=True,
+        needs_ocr=True,
         # The site allows ~20 requests per rolling minute per IP; beyond that it answers
         # 403 and blocks the client for a fixed 21-30 min. 0.3 rps (18/min) stays under
         # it (180 requests tested clean), and a block pauses every direct request
@@ -413,6 +437,7 @@ SCRAPERS: list[ScraperSpec] = [
             native_year=True,
             native_type=True,
             native_number=True,
+            native_text=True,
             direct_id=True,
         ),
     ),
@@ -422,7 +447,11 @@ SCRAPERS: list[ScraperSpec] = [
         Source.PE,
         ("Pernambuco", "PE"),
         1835,
-        capabilities=_CAP_YEAR_ONLY,
+        disable_cookies=True,
+        rps=80,
+        workers=64,
+        max_retries=3,
+        capabilities=_CAP_YEAR_TYPE,
     ),
     _state(
         "PIAUI",
@@ -441,8 +470,10 @@ SCRAPERS: list[ScraperSpec] = [
         Source.RJ,
         ("RJ", "RioDeJaneiro"),
         1891,
+        rps=45,
+        workers=32,
         max_retries=3,
-        capabilities=SearchCapabilities(native_year=False, native_type=True),
+        capabilities=_CAP_YEAR_TYPE,
     ),
     _state(
         "RIO_GRANDE_DO_NORTE",
@@ -462,7 +493,9 @@ SCRAPERS: list[ScraperSpec] = [
         1830,
         uses_pdf=True,
         needs_ocr=True,
-        workers=32,
+        disable_cookies=True,
+        rps=25,
+        workers=10,
         capabilities=_CAP_YEAR_ONLY,
     ),
     _state(
@@ -473,6 +506,8 @@ SCRAPERS: list[ScraperSpec] = [
         1981,
         uses_pdf=True,
         needs_ocr=True,
+        rps=20,
+        workers=32,
         capabilities=_CAP_YEAR_TYPE,
     ),
     _state(
@@ -489,8 +524,10 @@ SCRAPERS: list[ScraperSpec] = [
         "SANTA_CATARINA",
         "SantaCatarinaScraper",
         Source.SC,
-        ("SC",),
+        ("SC", "SantaCatarina"),
         1946,
+        rps=25,
+        workers=24,
         capabilities=_CAP_YEAR_TYPE,
     ),
     _state(
@@ -501,6 +538,8 @@ SCRAPERS: list[ScraperSpec] = [
         1835,
         uses_pdf=True,
         needs_ocr=True,
+        rps=35,
+        workers=32,
         capabilities=SearchCapabilities(
             native_year=True,
             native_type=True,
@@ -516,7 +555,11 @@ SCRAPERS: list[ScraperSpec] = [
         1940,
         uses_pdf=True,
         needs_ocr=True,
-        capabilities=_CAP_YEAR_TYPE,
+        rps=25,
+        workers=16,
+        capabilities=SearchCapabilities(
+            native_year=True, native_type=True, native_number=True
+        ),
     ),
     _state(
         "TOCANTINS",

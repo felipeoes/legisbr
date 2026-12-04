@@ -23,8 +23,6 @@ def _make_scraper(**kwargs) -> CearaAleceScraper:
     defaults = {
         "params": {"categoria": "", "page": 1},
         "_prefetched_docs": defaultdict(lambda: defaultdict(list)),
-        "_lei_ordinaria_years": set(),
-        "years": [],
         "year_start": 1968,
         "year_end": 2026,
     }
@@ -83,6 +81,12 @@ class TestClassAttributes(ScraperClassTests):
             "Lei Complementar",
             "Decreto Legislativo",
         }
+
+    def test_parallel_types_enabled_without_overriding_list_documents(self):
+        from legisbr.core.scraper import BaseScraper
+
+        assert CearaAleceScraper.parallel_types is True
+        assert CearaAleceScraper.list_documents is BaseScraper.list_documents
 
 
 class TestFormatSearchUrl:
@@ -475,3 +479,252 @@ class TestFetchOverHttp:
                 )
             )
         ocr.images.assert_not_awaited()
+
+
+class TestCearaRegressions:
+    async def test_capabilities_and_setup_makes_zero_http_requests(self):
+        from legisbr.core.query import SearchCapabilities
+        from legisbr.core.scraper import BaseScraper
+
+        assert CearaAleceScraper.capabilities == SearchCapabilities(
+            native_year=True, native_type=True
+        )
+        assert CearaAleceScraper.capabilities.heavy_setup is False
+        assert CearaAleceScraper.list_documents is BaseScraper.list_documents
+
+        scraper = make_scraper(CearaAleceScraper)
+        scraper.http.request = AsyncMock(
+            side_effect=AssertionError("setup() must not perform HTTP requests")
+        )
+        await scraper.setup()
+        scraper.http.request.assert_not_awaited()
+
+    async def test_single_year_paginated_uses_texto_filter_and_drops_non_matching_years(
+        self,
+    ):
+        from legisbr.core.query import Query
+
+        scraper = make_scraper(CearaAleceScraper, years=range(2024, 2025))
+        page1_html = (
+            "<html><body><table><tr><th>Nr</th></tr>"
+            "<tr><td>0001/2024</td><td>2024-01-01</td><td>Ementa 2024</td>"
+            '<td>Ok</td><td>Ok</td><td><a href="https://www.al.ce.gov.br/doc/1">Ver</a></td></tr>'
+            "<tr><td>0009/2025</td><td>2025-01-01</td><td>Altera norma de 2024</td>"
+            '<td>Ok</td><td>Ok</td><td><a href="https://www.al.ce.gov.br/doc/9">Ver</a></td></tr>'
+            "</table>"
+            '<ul class="pagination">'
+            '<li><a href="?categoria=ato-normativo&amp;texto=2024&amp;page=2">2</a></li>'
+            '<li><a href="?categoria=ato-normativo&amp;texto=2024&amp;page=1">1</a></li>'
+            "</ul></body></html>"
+        )
+        page2_html = (
+            "<html><body><table><tr><th>Nr</th></tr>"
+            "<tr><td>0002/2024</td><td>2024-01-02</td><td>Ementa 2</td>"
+            '<td>Ok</td><td>Ok</td><td><a href="https://www.al.ce.gov.br/doc/2">Ver</a></td></tr>'
+            "</table></body></html>"
+        )
+        seen_urls: list[str] = []
+
+        async def fake_request(url: str, **_kw):
+            seen_urls.append(url)
+            if "page=2" in url:
+                return make_mock_response(page2_html)
+            return make_mock_response(page1_html)
+
+        scraper.http.request = AsyncMock(side_effect=fake_request)
+        refs = [
+            r async for r in scraper.list_type(2024, "Ato Normativo", "ato-normativo")
+        ]
+        assert [r["document_url"] for r in refs] == [
+            "https://www.al.ce.gov.br/doc/1",
+            "https://www.al.ce.gov.br/doc/2",
+        ]
+        assert all("texto=2024" in url for url in seen_urls)
+        assert len(seen_urls) == 2
+
+        # search_refs on a full-history scraper must ALSO use ?texto={year} and narrow type!
+        full_scraper = make_scraper(CearaAleceScraper, years=range(1968, 2027))
+        search_urls: list[str] = []
+
+        async def fake_search_req(url: str, **_kw):
+            search_urls.append(url)
+            return make_mock_response(page2_html)
+
+        full_scraper.http.request = AsyncMock(side_effect=fake_search_req)
+        found = [
+            r
+            async for r in full_scraper.search_refs(
+                Query(years=2024, type="Resolução"), strict_native=True
+            )
+        ]
+        assert len(found) == 1
+        assert found[0]["type"] == "Resolução"
+        assert len(search_urls) == 1
+        assert "categoria=resolucao" in search_urls[0]
+        assert "texto=2024" in search_urls[0]
+
+    async def test_full_history_paginated_stops_early_and_caches_per_category(self):
+        scraper = make_scraper(CearaAleceScraper, years=range(1990, 2025))
+        p1 = (
+            "<html><body><table><tr><th>Nr</th></tr>"
+            "<tr><td>0001/2024</td><td>2024-01-01</td><td>A</td>"
+            '<td>Ok</td><td>Ok</td><td><a href="https://www.al.ce.gov.br/doc/24">Ver</a></td></tr>'
+            "</table>"
+            '<ul class="pagination">'
+            '<li><a href="?categoria=ato-normativo&amp;page=3">3</a></li>'
+            "</ul></body></html>"
+        )
+        p2 = (
+            "<html><body><table><tr><th>Nr</th></tr>"
+            "<tr><td>0001/1989</td><td>1989-01-01</td><td>Old</td>"
+            '<td>Ok</td><td>Ok</td><td><a href="https://www.al.ce.gov.br/doc/89">Ver</a></td></tr>'
+            "</table></body></html>"
+        )
+        requested: list[str] = []
+
+        async def fake_request(url: str, **_kw):
+            requested.append(url)
+            if "page=1" in url:
+                return make_mock_response(p1)
+            if "page=2" in url:
+                return make_mock_response(p2)
+            raise AssertionError(f"Should have stopped before fetching {url}")
+
+        scraper.http.request = AsyncMock(side_effect=fake_request)
+        refs_2024 = [
+            r async for r in scraper.list_type(2024, "Ato Normativo", "ato-normativo")
+        ]
+        refs_2023 = [
+            r async for r in scraper.list_type(2023, "Ato Normativo", "ato-normativo")
+        ]
+        assert len(refs_2024) == 1
+        assert refs_2023 == []
+        # Page 3 never requested; second call served entirely from cache.
+        assert len(requested) == 2
+        assert all("texto=" not in u for u in requested)
+
+    async def test_static_and_lei_ordinaria_indexes_load_lazily_once_under_concurrency(
+        self,
+    ):
+        import asyncio
+
+        scraper = make_scraper(CearaAleceScraper, years=range(2023, 2025))
+        static_html = (
+            "<html><body><table><tr><th>T</th><th>E</th></tr>"
+            '<tr><td><a href="lc10.htm">LC Nº 10, de 01.06.2024</a></td><td>Ementa LC</td></tr>'
+            "</table></body></html>"
+        )
+        lei_years_html = (
+            '<table class="MsoNormalTable"><tr><th>Ano</th></tr>'
+            '<tr><td><a href="LEIS2024.htm">2024</a></td></tr></table>'
+        )
+        lei_2024_html = (
+            "<html><body><table><tr><th>T</th><th>E</th></tr>"
+            '<tr><td><a href="18000.htm">LEI 18.000</a></td><td>Ementa LO</td></tr>'
+            "</table></body></html>"
+        )
+        calls: list[str] = []
+
+        async def fake_request(url: str, **_kw):
+            calls.append(url)
+            await asyncio.sleep(0.01)
+            if "ementario/lc.htm" in url:
+                return make_mock_response(static_html)
+            if "lei_ordinaria.htm" in url:
+                return make_mock_response(lei_years_html)
+            if "LEIS2024.htm" in url:
+                return make_mock_response(lei_2024_html)
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        scraper.http.request = AsyncMock(side_effect=fake_request)
+
+        async def collect(year: int, norm_type: str, val: str) -> list[dict]:
+            return [r async for r in scraper.list_type(year, norm_type, val)]
+
+        r_lc1, r_lc2 = await asyncio.gather(
+            collect(2024, "Lei Complementar", TYPES["Lei Complementar"]),
+            collect(2023, "Lei Complementar", TYPES["Lei Complementar"]),
+        )
+        assert len(r_lc1) == 1 and r_lc2 == []
+        assert sum("ementario/lc.htm" in u for u in calls) == 1
+
+        r_lo1, r_lo2 = await asyncio.gather(
+            collect(2024, "Lei Ordinária", TYPES["Lei Ordinária"]),
+            collect(2023, "Lei Ordinária", TYPES["Lei Ordinária"]),
+        )
+        assert len(r_lo1) == 1 and r_lo2 == []
+        assert sum("lei_ordinaria.htm" in u for u in calls) == 1
+
+    async def test_fetch_does_not_mutate_input_guards_visualizar_and_falls_back_to_document_url(
+        self,
+    ):
+        scraper = _make_scraper()
+        body = f'<html><body><div class="card-body"><p>{_TEXT}</p></div></body></html>'.encode()
+        scraper.http.request = AsyncMock(return_value=make_mock_response(body))
+        orig_ref = _ref(
+            type="Resolução",
+            document_url="https://www.al.ce.gov.br/legislativo/leis-e-normativos-internos/1205/visualizar",
+        )
+        snapshot = dict(orig_ref)
+        doc = await scraper.fetch(orig_ref)
+        assert orig_ref == snapshot
+        assert doc.document_url.endswith("/1205/visualizar")
+        assert not doc.document_url.endswith("/visualizar/visualizar")
+
+        # Static doc fallback to document_url when _html_link is absent
+        static_body = f'<html><body><div class="Section1"><p>{_TEXT}</p></div></body></html>'.encode()
+        scraper.http.request = AsyncMock(return_value=make_mock_response(static_body))
+        static_url = "https://www2.al.ce.gov.br/legislativo/ementario/lc120.htm"
+        static_doc = await scraper.fetch(
+            _ref(type="Lei Complementar", document_url=static_url)
+        )
+        scraper.http.request.assert_awaited_once_with(static_url)
+        assert static_doc.document_url == static_url
+
+    async def test_guards_empty_tables_malformed_rows_and_none_year(self):
+        scraper = _make_scraper()
+        assert (
+            await scraper._get_docs_links(
+                "Ato Normativo",
+                "https://example.org",
+                soup=BeautifulSoup("<html><body></body></html>", "lxml"),
+            )
+            == []
+        )
+        bad_paginated = BeautifulSoup(
+            "<html><body><table>"
+            "<tr><td>sembarra</td><td>d</td><td>e</td><td>s</td><td>p</td><td><a>nohref</a></td></tr>"
+            "<tr><td>001/abc</td><td>d</td><td>e</td><td>s</td><td>p</td><td><a href='/x'>x</a></td></tr>"
+            "</table></body></html>",
+            "lxml",
+        )
+        assert (
+            await scraper._get_docs_links(
+                "Ato Normativo", "https://example.org", soup=bad_paginated
+            )
+            == []
+        )
+
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_response("<html><body></body></html>")
+        )
+        assert await scraper._fetch_lei_ordinaria_years() == []
+        assert (
+            await scraper._get_laws_constitution_amendments_docs_links(
+                "https://example.org", "Lei Ordinária"
+            )
+            == []
+        )
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_response(
+                "<html><body><table><tr><th>T</th><th>E</th></tr><tr><td>only1</td></tr></table></body></html>"
+            )
+        )
+        assert (
+            await scraper._get_laws_constitution_amendments_docs_links(
+                "https://example.org", "Lei Ordinária"
+            )
+            == []
+        )
+        with pytest.raises(ValueError, match="Year"):
+            scraper.construct_url("Lei Ordinária", "lei1.htm", None)

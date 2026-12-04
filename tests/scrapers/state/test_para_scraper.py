@@ -90,6 +90,25 @@ class TestParseRows:
         with pytest.raises(ValueError, match="Malformed listing row"):
             scraper._parse_rows(BeautifulSoup(html, "lxml"))
 
+    def test_span_wrapped_number_is_parsed_and_empty_number_raises(self):
+        scraper = make_scraper(ParaAlepaScraper)
+        html_wrapped = (
+            '<html><body><span id="result-count">1</span>'
+            '<table><tbody id="tbody-leis">'
+            '<tr><td class="td-num"><span>Nº 640</span><small>2012</small></td>'
+            '<td class="td-ementa">Dispõe sobre teste.</td>'
+            '<td><a class="btn-pdf-t" href="/arquivos/lei640.pdf">PDF</a></td></tr>'
+            "</tbody></table></body></html>"
+        )
+        rows = scraper._parse_rows(BeautifulSoup(html_wrapped, "lxml"))
+        assert len(rows) == 1
+        assert rows[0]["norm_number"] == "640"
+        assert rows[0]["year"] == 2012
+
+        html_empty_num = html_wrapped.replace("<span>Nº 640</span>", "")
+        with pytest.raises(ValueError, match="Malformed listing row"):
+            scraper._parse_rows(BeautifulSoup(html_empty_num, "lxml"))
+
 
 class TestListType:
     async def test_fetches_every_page_for_year_and_type(self):

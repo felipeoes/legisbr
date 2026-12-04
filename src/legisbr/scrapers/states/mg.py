@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import csv
+import html
+import io
 import logging
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import replace
-from urllib.parse import urlencode, urljoin
+from urllib.parse import quote, urlencode, urljoin
 
 from bs4 import BeautifulSoup
 from bs4.element import NavigableString, Tag
@@ -17,6 +20,7 @@ from legisbr.core.query import (
     UnsupportedQueryError,
     match_type_entry,
     matches_query,
+    normalize_number,
 )
 from legisbr.core.scraper import DEFAULT_VALID_SITUATION, BaseScraper
 
@@ -53,11 +57,14 @@ _COUNT_PATTERN = re.compile(
 _TYPE_CODE_MAP = {
     "ADT": "Ato das Disposições Constitucionais Transitórias",
     "CON": "Constituição Estadual",
+    "DCJ": "Decisão",
     "DCS": "Decisão",
+    "DNP": "Decisão",
     "DEC": "Decreto",
     "DNE": "Decreto",
     "DSN": "Decreto",
     "DEL": "Decreto-Lei",
+    "DCE": "Deliberação",
     "DLB": "Deliberação",
     "EMC": "Emenda Constitucional",
     "IDG": "Instrução Normativa",
@@ -66,11 +73,26 @@ _TYPE_CODE_MAP = {
     "LDL": "Lei Delegada",
     "OSV": "Ordem de Serviço",
     "PRT": "Portaria",
+    "PSN": "Portaria",
+    "PTC": "Portaria",
     "RAL": "Resolução",
 }
-_TYPE_NAME_TO_CODE: dict[str, str] = {}
+_CSV_DOWNLOAD_URL = (
+    "https://dadosabertos.almg.gov.br/arquivo/legislacao-mineira/download?ano={year}"
+)
+_CSV_TITLE_PREFIX = {
+    "ADT": "Ato das Disposições Constitucionais Transitórias",
+    "CON": "Constituição Estadual",
+    "DNE": "Decreto com Numeração Especial",
+    "DSN": "Decreto sem Número",
+    "EMC": "Emenda à Constituição",
+}
+_PT_LOWER_WORDS = frozenset({"de", "do", "da", "dos", "das", "e", "em", "a", "o"})
+_BR_TAG_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_TYPE_NAME_TO_CODES: dict[str, list[str]] = {}
 for _code, _type_name in _TYPE_CODE_MAP.items():
-    _TYPE_NAME_TO_CODE.setdefault(_type_name, _code)
+    _TYPE_NAME_TO_CODES.setdefault(_type_name, []).append(_code)
 _TYPE_PATTERNS = [
     (
         re.compile("^ato das disposições constitucionais transitórias\\b", re.I),
@@ -121,6 +143,20 @@ _TIMESTAMPED_SHARE_LINK_PATTERN = re.compile(
     "(\\(\\s*trecho\\s+a\\s+partir\\s+de\\s+\\d{1,2}:\\d{2}:\\d{2}s?)\\s*https?://.*?(\\)\\s*:?)",
     re.IGNORECASE | re.DOTALL,
 )
+_MAIN_OPEN_RE = re.compile(r"<main\b", re.IGNORECASE)
+_MAIN_CLOSE_RE = re.compile(r"</main\s*>", re.IGNORECASE)
+_WHITESPACE_RE = re.compile(r"[ \t\r\n\f]+")
+
+
+def _slice_main_html(html: str) -> str:
+    """Return the ``<main>...</main>`` slice when present, else *html*."""
+    start = _MAIN_OPEN_RE.search(html)
+    if start is None:
+        return html
+    end = _MAIN_CLOSE_RE.search(html, start.end())
+    if end is None:
+        return html
+    return html[start.start() : end.end()]
 
 
 class MGAlmgScraper(BaseScraper):
@@ -145,6 +181,22 @@ class MGAlmgScraper(BaseScraper):
     @staticmethod
     def _clean_text(value: str) -> str:
         return re.sub("\\s+", " ", value.replace("\xa0", " ")).strip()
+
+    def _index_labels(self, soup: BeautifulSoup) -> dict[str, Tag]:
+        """Build a first-seen normalized-text index over all ``<span>`` tags."""
+        index: dict[str, Tag] = {}
+        for tag in soup.find_all("span"):
+            key = self._clean_text(tag.get_text(" ", strip=True))
+            if key and key not in index:
+                index[key] = tag
+        return index
+
+    def _lookup_label(self, labels_index: dict[str, Tag], *labels: str) -> Tag | None:
+        for label in labels:
+            tag = labels_index.get(self._clean_text(label))
+            if tag is not None:
+                return tag
+        return None
 
     def _find_label(self, soup: BeautifulSoup, *labels: str) -> Tag | None:
         wanted = {self._clean_text(label) for label in labels}
@@ -180,7 +232,7 @@ class MGAlmgScraper(BaseScraper):
 
     def _normalize_type(self, title: str, html_link: str = "") -> str:
         clean_title = self._clean_text(title)
-        code_match = re.search("/legislacao-mineira/([A-Z]{3})/", html_link)
+        code_match = re.search("/legislacao-mineira/(?:texto/)?([A-Z]{3})/", html_link)
         if code_match:
             canonical_type = _TYPE_CODE_MAP.get(code_match.group(1))
             if canonical_type:
@@ -267,8 +319,14 @@ class MGAlmgScraper(BaseScraper):
                 parts.append(clean_text)
         return self._clean_text(" ".join(parts))
 
-    def _extract_origin_text(self, soup: BeautifulSoup) -> str:
-        origin_label = self._find_label(soup, "Origem", "Origens")
+    def _extract_origin_text(
+        self, soup: BeautifulSoup, *, labels: dict[str, Tag] | None = None
+    ) -> str:
+        origin_label = (
+            self._lookup_label(labels, "Origem", "Origens")
+            if labels is not None
+            else self._find_label(soup, "Origem", "Origens")
+        )
         if origin_label is None:
             return ""
         parent = origin_label.parent if isinstance(origin_label.parent, Tag) else None
@@ -316,8 +374,11 @@ class MGAlmgScraper(BaseScraper):
     @staticmethod
     def _normalize_situation_value(situation: str) -> str:
         normalized = re.sub("\\s+", " ", situation).strip().casefold()
+        if not normalized:
+            return DEFAULT_VALID_SITUATION
         return {
             DEFAULT_VALID_SITUATION.casefold(): DEFAULT_VALID_SITUATION,
+            "vigente": DEFAULT_VALID_SITUATION,
             "revogada": "Revogada",
             "declarada inconstitucional": "Declarada inconstitucional",
             "inconstitucional": "Declarada inconstitucional",
@@ -325,15 +386,151 @@ class MGAlmgScraper(BaseScraper):
             "efeitos cessados": "Efeitos cessados",
         }.get(normalized, situation.strip())
 
-    def _infer_situation(self, title: str, soup: BeautifulSoup) -> str:
-        situation = self._extract_labeled_text(self._find_label(soup, "Situação"))
-        if situation:
-            return self._normalize_situation_value(self._clean_text(situation))
-        clean_title = self._clean_text(title)
+    @classmethod
+    def _strip_html_tags(cls, value: str) -> str:
+        if not value:
+            return ""
+        text = _BR_TAG_RE.sub(" ", value)
+        text = _HTML_TAG_RE.sub("", text)
+        return cls._clean_text(html.unescape(text))
+
+    @classmethod
+    def _format_origin(cls, origin: str) -> str:
+        cleaned = cls._clean_text(origin)
+        if not cleaned or not cleaned.isupper():
+            return cleaned
+        words = cleaned.split()
+        formatted = [
+            word.lower()
+            if idx > 0 and word.lower() in _PT_LOWER_WORDS
+            else word.title()
+            for idx, word in enumerate(words)
+        ]
+        return " ".join(formatted)
+
+    @staticmethod
+    def _format_csv_date(raw_date: str) -> str:
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw_date):
+            y, m, d = raw_date.split("-")
+            return f"{d}/{m}/{y}"
+        if re.fullmatch(r"\d{8}", raw_date):
+            return f"{raw_date[6:8]}/{raw_date[4:6]}/{raw_date[0:4]}"
+        return raw_date
+
+    def _build_text_url(
+        self, tipo: str, numero: str, ano: str, complemento: str, variant: str
+    ) -> str:
+        encoded_tipo = quote(tipo, safe="")
+        encoded_num = quote(numero, safe="")
+        encoded_ano = quote(ano, safe="")
+        if complemento:
+            encoded_comp = quote(complemento, safe="")
+            return (
+                f"{self.base_url}/legislacao-mineira/texto/"
+                f"{encoded_tipo}/{encoded_num}/{encoded_ano}/{encoded_comp}/{variant}"
+            )
+        return (
+            f"{self.base_url}/legislacao-mineira/texto/"
+            f"{encoded_tipo}/{encoded_num}/{encoded_ano}/{variant}"
+        )
+
+    def _format_csv_title(
+        self,
+        tipo_code: str,
+        norm_type: str,
+        numero: str,
+        complemento: str,
+        ano: str,
+        raw_date: str,
+        situation: str,
+    ) -> str:
+        prefix = _CSV_TITLE_PREFIX.get(tipo_code, norm_type)
+        fmt_num = ""
+        if numero and numero != "0":
+            fmt_num = (
+                f"{int(numero):,}".replace(",", ".") if numero.isdigit() else numero
+            )
+        if complemento:
+            fmt_num = f"{fmt_num}-{complemento}" if fmt_num else complemento
+        fmt_date = self._format_csv_date(raw_date)
+        if fmt_num and fmt_date:
+            title = f"{prefix} nº {fmt_num}, de {fmt_date}"
+        elif fmt_num:
+            title = f"{prefix} nº {fmt_num}, de {ano}"
+        elif fmt_date:
+            title = f"{prefix}, de {fmt_date}"
+        else:
+            title = f"{prefix}, de {ano}"
+        if situation and situation != DEFAULT_VALID_SITUATION:
+            title = f"{title} ({situation})"
+        return title
+
+    def _parse_csv_row(
+        self, row: dict[str, str | None], default_year: int
+    ) -> dict | None:
+        link_atualizado = self._clean_text(row.get("LinkTextoAtualizado") or "")
+        link_original = self._clean_text(row.get("LinkTextoOriginal") or "")
+        if not link_atualizado and not link_original:
+            return None
+        tipo_code = self._clean_text(row.get("Tipo") or "").upper()
+        numero = self._clean_text(row.get("Numero") or "")
+        ano_str = self._clean_text(row.get("Ano") or "") or str(default_year)
+        complemento = self._clean_text(row.get("Complemento") or "")
+        if not tipo_code:
+            return None
+        variant = "atualizado" if link_atualizado else "original"
+        text_url = self._build_text_url(
+            tipo_code, numero, ano_str, complemento, variant
+        )
+        norm_type = _TYPE_CODE_MAP.get(tipo_code) or self._normalize_type(
+            tipo_code, text_url
+        )
+        situation = self._normalize_situation_value(row.get("Situacao") or "")
+        raw_date = self._clean_text(row.get("DataLegislacao") or "")
+        title = self._format_csv_title(
+            tipo_code, norm_type, numero, complemento, ano_str, raw_date, situation
+        )
+        ref: dict[str, object] = {
+            "year": int(ano_str) if ano_str.isdigit() else default_year,
+            "type": norm_type,
+            "title": title,
+            "summary": self._clean_text(row.get("Ementa") or ""),
+            "situation": situation,
+            "origin": self._format_origin(row.get("Origem") or ""),
+            "publication": self._strip_html_tags(row.get("Fonte") or ""),
+            "tags": self._clean_text(row.get("Resumo") or ""),
+            "subject": self._clean_text(row.get("AssuntoGeral") or ""),
+            "indexation": self._clean_text(row.get("Indexacao") or ""),
+            "date": raw_date,
+            "document_url": text_url,
+            "_direct_text_url": text_url,
+            "_from_csv": True,
+        }
+        if link_atualizado and link_original:
+            ref["_fallback_text_url"] = self._build_text_url(
+                tipo_code, numero, ano_str, complemento, "original"
+            )
+        return ref
+
+    def _infer_title_situation(self, title: str) -> str:
+        clean_title_text = self._clean_text(title)
         for pattern, canonical_situation in _TITLE_SITUATION_PATTERNS:
-            if pattern.search(clean_title):
+            if pattern.search(clean_title_text):
                 return canonical_situation
         return DEFAULT_VALID_SITUATION
+
+    def _infer_situation(
+        self, title: str, soup: BeautifulSoup, *, labels: dict[str, Tag] | None = None
+    ) -> str:
+        label = (
+            self._lookup_label(labels, "Situação")
+            if labels is not None
+            else self._find_label(soup, "Situação")
+        )
+        situation = self._extract_labeled_text(label)
+        if situation:
+            return self._normalize_situation_value(self._clean_text(situation))
+        return self._infer_title_situation(title)
 
     def _is_pdf_observation_block(self, text: str) -> bool:
         return bool(_PDF_OBSERVATION_PATTERN.search(self._clean_text(text)))
@@ -370,14 +567,8 @@ class MGAlmgScraper(BaseScraper):
     def _prepare_text_norma_html(
         self, text_norm_span: Tag, document_page_url: str
     ) -> tuple[str, str, list[str]]:
-        # ALMG's page script collapses textNorma whitespace; without that, html-to-markdown
-        # glues words split across <p>s in rowspan tables ("doParaíso").
-        span_soup = BeautifulSoup(
-            re.sub("[ \t\r\n\f]+", " ", str(text_norm_span)), "lxml"
-        )
-        clean_span = span_soup.find("span", class_="textNorma")
-        if clean_span is None:
-            clean_span = span_soup
+        # Detach from any outer page tree so find_parent() never escapes textNorma.
+        clean_span = text_norm_span.extract()
         pdf_links: list[str] = []
         for anchor in list(clean_span.find_all("a", href=True)):
             if anchor.decomposed:
@@ -423,7 +614,10 @@ class MGAlmgScraper(BaseScraper):
             if not remainder:
                 footer_block.decompose()
         self._strip_trailing_annex_stubs(clean_span)
-        html_string = _UPDATE_FOOTER_RE.sub("", str(clean_span))
+        # ALMG's page script collapses textNorma whitespace; without that, html-to-markdown
+        # glues words split across <p>s in rowspan tables ("doParaíso").
+        html_string = _WHITESPACE_RE.sub(" ", str(clean_span))
+        html_string = _UPDATE_FOOTER_RE.sub("", html_string)
         html_string = self._strip_malformed_share_links(html_string)
         plain_text = self._clean_text(clean_span.get_text(" ", strip=True))
         return (html_string, plain_text, pdf_links)
@@ -491,7 +685,9 @@ class MGAlmgScraper(BaseScraper):
                 raw_ext=content_ext or ".pdf",
             )
         html_string = wrap_html(html_string)
-        text_markdown = await self.markdown(html=html_string)
+        text_markdown = await self.markdown(
+            html=html_string, base_url=document_page_url
+        )
         valid, reason = valid_markdown(text_markdown)
         if not valid:
             raise ValueError(f"Invalid markdown: {reason}")
@@ -507,28 +703,74 @@ class MGAlmgScraper(BaseScraper):
     async def fetch(self, doc_info: dict) -> Document | None:
         """Get document data from a listing entry."""
         doc_info = dict(doc_info)
-        detail_link = doc_info.get("_html_link", "")
+        if doc_info.get("_from_csv") or doc_info.get("_direct_text_url"):
+            direct_url = str(
+                doc_info.get("_direct_text_url") or doc_info.get("document_url") or ""
+            )
+            if not direct_url:
+                raise ValueError("Missing Minas Gerais document link")
+            text_links = [direct_url]
+            fallback_url = str(doc_info.get("_fallback_text_url") or "")
+            if fallback_url and fallback_url != direct_url:
+                text_links.append(fallback_url)
+            title = doc_info.get("title", "Unknown")
+            doc_type = doc_info.get("type") or self._normalize_type(title, direct_url)
+            data = {
+                "title": title,
+                "summary": doc_info.get("summary", ""),
+                "type": doc_type,
+                "origin": doc_info.get("origin", ""),
+                "situation": self._normalize_situation_value(
+                    str(doc_info.get("situation") or "")
+                ),
+                "publication": doc_info.get("publication", ""),
+                "tags": doc_info.get("tags", ""),
+                "subject": doc_info.get("subject", ""),
+                "indexation": doc_info.get("indexation", ""),
+                "date": doc_info.get("date", ""),
+            }
+            (
+                document_page_url,
+                text_norm_span,
+                page_raw,
+                error,
+            ) = await self._resolve_mg_text_page(text_links)
+            if text_norm_span is None:
+                raise ValueError(error or "Failed to fetch document text page")
+            return await self._convert_mg_content(
+                text_norm_span,
+                document_page_url,
+                page_raw,
+                title,
+                data,
+                doc_info.get("year", 0),
+            )
+        detail_link = doc_info.get("_html_link") or doc_info.get("document_url", "")
+        if not detail_link:
+            raise ValueError("Missing Minas Gerais document link")
         title = doc_info.get("title", "Unknown")
         detail_url = urljoin(self.base_url, detail_link)
-        soup_data = (await self.http.request(detail_url)).soup()
+        detail_response = await self.http.request(detail_url)
+        soup_data = BeautifulSoup(_slice_main_html(detail_response.text), "lxml")
         if not soup_data:
             raise ValueError("Failed to fetch document page (soup is None)")
         text_links = self._get_text_links(soup_data)
         if not text_links:
             raise ValueError("No text link found (Texto atualizado/original)")
         doc_type = doc_info.get("type") or self._normalize_type(title, detail_link)
+        labels = self._index_labels(soup_data)
         data = {
             "title": title,
             "summary": doc_info.get("summary", ""),
             "type": doc_type,
-            "origin": self._extract_origin_text(soup_data),
-            "situation": self._infer_situation(title, soup_data),
+            "origin": self._extract_origin_text(soup_data, labels=labels),
+            "situation": self._infer_situation(title, soup_data, labels=labels),
             "publication": self._extract_labeled_text(
-                self._find_label(soup_data, "Fonte")
+                self._lookup_label(labels, "Fonte")
             ),
-            "tags": self._extract_labeled_text(self._find_label(soup_data, "Resumo")),
+            "tags": self._extract_labeled_text(self._lookup_label(labels, "Resumo")),
             "subject": self._extract_labeled_text(
-                self._find_label(soup_data, "Assunto Geral")
+                self._lookup_label(labels, "Assunto Geral")
             ),
         }
         (
@@ -538,9 +780,7 @@ class MGAlmgScraper(BaseScraper):
             error,
         ) = await self._resolve_mg_text_page(text_links)
         if text_norm_span is None:
-            if error:
-                raise ValueError(error)
-            return None
+            raise ValueError(error or "Failed to fetch document text page")
         return await self._convert_mg_content(
             text_norm_span,
             document_page_url,
@@ -551,27 +791,30 @@ class MGAlmgScraper(BaseScraper):
         )
 
     async def list_documents(self, year: int) -> AsyncIterator[dict]:
-        url = self._build_search_url(year, 1)
-        soup = (await self.http.request(url)).soup()
-
-        async def fetch_page(page: int) -> list[dict]:
-            return (
-                await self._get_docs_links(url, soup=soup)
-                if page == 1
-                else await self._get_docs_links(self._build_search_url(year, page))
-            )
-
-        async for ref in self.paginate(fetch_page, self._extract_total_pages(soup)):
-            yield {
-                "year": year,
-                "situation": DEFAULT_VALID_SITUATION,
-                **ref,
-                "document_url": urljoin(self.base_url, ref["_html_link"]),
-            }
+        url = _CSV_DOWNLOAD_URL.format(year=year)
+        response = await self.http.request(url)
+        csv_text = response.text.lstrip("\ufeff")
+        if not csv_text.strip():
+            return
+        reader = csv.DictReader(io.StringIO(csv_text))
+        fieldnames = set(reader.fieldnames or ())
+        if not {"Tipo", "Numero", "Ano"}.issubset(fieldnames):
+            raise ValueError(f"Malformed ALMG CSV for year {year}")
+        for row in reader:
+            ref = self._parse_csv_row(row, year)
+            if ref is not None:
+                yield ref
 
     @staticmethod
     def _infer_year(ref: dict) -> int:
-        for text in (ref.get("title", ""), ref.get("_html_link", "")):
+        url_text = str(ref.get("_html_link") or ref.get("document_url") or "")
+        url_match = re.search(
+            r"/legislacao-mineira/(?:texto/)?[A-Z]{3}/[^/]+/((?:18|19|20)\d{2})\b",
+            url_text,
+        )
+        if url_match:
+            return int(url_match.group(1))
+        for text in (ref.get("title", ""), url_text):
             matches = re.findall(r"\b((?:18|19|20)\d{2})\b", str(text))
             if matches:
                 return int(matches[-1])
@@ -593,13 +836,18 @@ class MGAlmgScraper(BaseScraper):
         # ALMG's `q=` parameter searches full norm bodies natively; trust native
         # text matching instead of dropping hits whose short ementa omits the term.
         filter_query = replace(query, text=None)
-        norm_type_code = ""
+        type_codes: list[str] = [""]
         if query.type is not None:
-            matched = match_type_entry(_TYPE_NAME_TO_CODE, query.type)
+            matched = match_type_entry(TYPES, query.type)
             if matched is None:
                 return
-            norm_type_code = matched[1]
+            canonical_type = matched[0]
+            filter_query = replace(filter_query, type=canonical_type)
+            type_codes = _TYPE_NAME_TO_CODES.get(canonical_type) or [""]
 
+        query_number = (
+            (normalize_number(query.number) or query.number) if query.number else ""
+        )
         target_years: list[int | None] = (
             [None]
             if query.years is None
@@ -607,64 +855,74 @@ class MGAlmgScraper(BaseScraper):
         )
 
         yielded = 0
+        seen_urls: set[str] = set()
         for year in target_years:
-            url = self._build_search_url(
-                year,
-                1,
-                number=query.number or "",
-                text=query.text or "",
-                norm_type_code=norm_type_code,
-            )
-            try:
-                first_soup = (await self.http.request(url)).soup()
-                total_pages = self._extract_total_pages(first_soup)
-            except Exception as exc:
-                await self._report_search_error(
-                    {"year": year, "document_url": url}, exc, on_error
-                )
-                continue
-
-            for page in range(1, total_pages + 1):
-                page_url = (
-                    url
-                    if page == 1
-                    else self._build_search_url(
-                        year,
-                        page,
-                        number=query.number or "",
-                        text=query.text or "",
-                        norm_type_code=norm_type_code,
-                    )
+            for norm_type_code in type_codes:
+                url = self._build_search_url(
+                    year,
+                    1,
+                    number=query_number,
+                    text=query.text or "",
+                    norm_type_code=norm_type_code,
                 )
                 try:
-                    items = await self._get_docs_links(
-                        page_url, soup=first_soup if page == 1 else None
-                    )
+                    first_soup = (await self.http.request(url)).soup()
+                    total_pages = self._extract_total_pages(first_soup)
                 except Exception as exc:
                     await self._report_search_error(
-                        {"year": year, "document_url": page_url}, exc, on_error
+                        {"year": year, "document_url": url}, exc, on_error
                     )
                     continue
-                for raw in items:
-                    ref: DocRef = {
-                        "year": year if year is not None else self._infer_year(raw),
-                        "situation": DEFAULT_VALID_SITUATION,
-                        **raw,
-                        "title": clean_title(raw["title"]),
-                        "document_url": urljoin(self.base_url, raw["_html_link"]),
-                    }
-                    if not matches_query(ref, filter_query):
+
+                for page in range(1, total_pages + 1):
+                    page_url = (
+                        url
+                        if page == 1
+                        else self._build_search_url(
+                            year,
+                            page,
+                            number=query_number,
+                            text=query.text or "",
+                            norm_type_code=norm_type_code,
+                        )
+                    )
+                    try:
+                        items = await self._get_docs_links(
+                            page_url, soup=first_soup if page == 1 else None
+                        )
+                    except Exception as exc:
+                        await self._report_search_error(
+                            {"year": year, "document_url": page_url}, exc, on_error
+                        )
                         continue
-                    yield ref
-                    yielded += 1
-                    if query.limit is not None and yielded >= query.limit:
-                        return
+                    for raw in items:
+                        doc_url = urljoin(self.base_url, raw["_html_link"])
+                        if doc_url in seen_urls:
+                            continue
+                        ref: DocRef = {
+                            "year": year if year is not None else self._infer_year(raw),
+                            "situation": self._infer_title_situation(
+                                raw.get("title", "")
+                            ),
+                            **raw,
+                            "title": clean_title(raw["title"]),
+                            "document_url": doc_url,
+                        }
+                        if not matches_query(ref, filter_query):
+                            continue
+                        seen_urls.add(doc_url)
+                        yield ref
+                        yielded += 1
+                        if query.limit is not None and yielded >= query.limit:
+                            return
 
     async def _try_fetch_text_norma(
         self, url: str
     ) -> tuple[Tag | None, bytes | None, str]:
         response = await self.http.request(url)
-        span = response.soup().find("span", class_="textNorma")
+        span = BeautifulSoup(_slice_main_html(response.text), "lxml").find(
+            "span", class_="textNorma"
+        )
         if span is not None:
-            return (span, response.content, "")
+            return (span.extract(), response.content, "")
         return (None, None, "Could not find span.textNorma in document page")

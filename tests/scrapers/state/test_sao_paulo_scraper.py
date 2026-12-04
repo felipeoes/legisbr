@@ -195,13 +195,21 @@ class TestFetch:
         assert "Lei complementar nº 802, de 7 de dezembro de 1995" in doc.text_markdown
 
     async def test_pdf_text_is_downloaded(self):
+        from unittest.mock import patch
+
         pdf_url = "https://www.al.sp.gov.br/repositorio/legislacao/decreto/2012/decreto-58791-21.12.2012.pdf"
         markdown = "Texto do decreto convertido do PDF. " * 5
         scraper = make_scraper(SaoPauloAlespScraper)
-        scraper.download = AsyncMock(return_value=(markdown, b"%PDF-1.5", ".pdf"))
-        doc = await scraper.fetch(_ref(type="Decreto", text_url=pdf_url))
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_response(b"%PDF-1.5", content_type="application/pdf")
+        )
+        with patch(
+            "legisbr.scrapers.states.sp.bytes_to_markdown",
+            new=AsyncMock(return_value=markdown),
+        ):
+            doc = await scraper.fetch(_ref(type="Decreto", text_url=pdf_url))
 
-        scraper.download.assert_awaited_once_with(pdf_url)
+        scraper.http.request.assert_awaited_once_with(pdf_url)
         assert doc.text_markdown == markdown.strip()
         assert (doc.raw, doc.raw_ext) == (b"%PDF-1.5", ".pdf")
         assert doc.document_url == "https://www.al.sp.gov.br/norma/169110"
@@ -243,6 +251,122 @@ class TestFetch:
         assert "Texto compilado" not in doc.text_markdown
         assert "Ficha informativa" not in doc.text_markdown
         assert "RESOLUÇÃO Nº 885" in doc.text_markdown
+
+    async def test_fetch_sniffs_pdf_with_query_params_in_single_request(self):
+        from unittest.mock import patch
+
+        pdf_url = "https://www.al.sp.gov.br/repositorio/decreto.pdf?token=abc123"
+        markdown = "Texto do decreto convertido do PDF paulista. " * 5
+        scraper = make_scraper(SaoPauloAlespScraper)
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_response(
+                b"%PDF-1.5 fake", content_type="application/pdf"
+            )
+        )
+        with patch(
+            "legisbr.scrapers.states.sp.bytes_to_markdown",
+            new=AsyncMock(return_value=markdown),
+        ):
+            doc = await scraper.fetch(_ref(type="Decreto", text_url=pdf_url))
+        scraper.http.request.assert_awaited_once_with(pdf_url)
+        assert doc.text_markdown == markdown.strip()
+        assert (doc.raw, doc.raw_ext) == (b"%PDF-1.5 fake", ".pdf")
+
+    async def test_missing_text_url_key_raises_value_error(self):
+        scraper = make_scraper(SaoPauloAlespScraper)
+        ref = _ref()
+        del ref["text_url"]
+        with pytest.raises(ValueError, match="no text"):
+            await scraper.fetch(ref)
+
+
+class TestSearchRefs:
+    async def test_normalizes_number_and_handles_situation_aliases_substrings_and_unknowns(
+        self,
+    ):
+        from legisbr.core.query import Query
+
+        scraper = make_scraper(SaoPauloAlespScraper)
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_json_response(
+                {**LISTING, "content": [LISTING["content"][0]], "totalElements": 1}
+            )
+        )
+        # Dotted number normalized + alias "Não consta revogação expressa" -> idsSituacao=1.
+        refs = [
+            ref
+            async for ref in scraper.search_refs(
+                Query(
+                    years=2012,
+                    number="14.924",
+                    situation="Não consta revogação expressa",
+                ),
+                strict_native=True,
+            )
+        ]
+        assert len(refs) == 1
+        q = _query(scraper.http.request.await_args.args[0])
+        assert q["numero"] == "14924"
+        assert q["idsSituacao"] == "1"
+
+        # Diacritic-insensitive substring matching multiple situations ("eficacia" -> 3 & 4).
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_json_response(
+                {**LISTING, "content": [LISTING["content"][0]], "totalElements": 1}
+            )
+        )
+        refs_multi = [
+            ref
+            async for ref in scraper.search_refs(
+                Query(years=2012, situation="eficacia"), strict_native=True
+            )
+        ]
+        called_sits = {
+            _query(call.args[0])["idsSituacao"]
+            for call in scraper.http.request.await_args_list
+        }
+        assert called_sits == {"3", "4"}
+        assert {r["situation"] for r in refs_multi} == {
+            "Eficácia suspensa",
+            "Eficácia exaurida",
+        }
+
+        # Non-matching situation returns early with 0 results and 0 HTTP calls.
+        scraper.http.request = AsyncMock()
+        refs_none = [
+            ref
+            async for ref in scraper.search_refs(
+                Query(years=2012, situation="SituacaoInexistente"), strict_native=True
+            )
+        ]
+        assert refs_none == []
+        scraper.http.request.assert_not_awaited()
+
+    async def test_empty_content_breaks_pagination_and_empty_ano_is_guarded(self):
+        from legisbr.core.query import Query
+
+        scraper = make_scraper(SaoPauloAlespScraper)
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_json_response({"content": [], "totalElements": 1500})
+        )
+        refs = [
+            ref
+            async for ref in scraper.search_refs(Query(years=2012), strict_native=True)
+        ]
+        assert refs == []
+        assert scraper.http.request.await_count == 1
+
+        row = {
+            "idNorma": 1,
+            "tipo": "Lei",
+            "nomeNorma": "Lei nº 1/2012",
+            "ano": "",
+            "data": "28/12/2012",
+        }
+        parsed = SaoPauloAlespScraper._row_to_ref(
+            row, year=None, situation="Sem revogação expressa"
+        )
+        assert parsed["year"] == 2012
 
 
 @pytest.mark.integration

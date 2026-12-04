@@ -43,6 +43,8 @@ class TestTypesConstant(TypesConstantTests):
         for key, val in TYPES.items():
             if key != "Constituição Estadual":
                 assert "view_name" in val
+                assert "ano_view" in val
+                assert "int_view_unid" in val
                 assert "page_id" in val
 
     def test_page_ids_are_integers(self):
@@ -60,6 +62,17 @@ class TestSituationsConstant(SituationsConstantTests):
 class TestClassAttributes(ScraperClassTests):
     SCRAPER_CLS = RJAlerjScraper
     STATE_NAME = "Rio de Janeiro"
+
+    def test_parallel_types_and_native_year_capabilities(self):
+        from legisbr.core.query import SearchCapabilities
+        from legisbr.core.scraper import BaseScraper
+
+        assert RJAlerjScraper.parallel_types is True
+        assert RJAlerjScraper.yearless is False
+        assert RJAlerjScraper.list_documents is BaseScraper.list_documents
+        assert RJAlerjScraper.capabilities == SearchCapabilities(
+            native_year=True, native_type=True
+        )
 
 
 class TestExtractDocNumberAndYear:
@@ -204,27 +217,216 @@ class TestCleanConstitutionSectionSoup:
         assert soup.find("div", id="barraBotoes") is None
 
 
-_ROW = '<tr><td><a data-role="/contlei.nsf/abc/def?OpenDocument" href="#">42</a></td><td>2023</td><td>Gov</td><td>Dispõe sobre algo.</td></tr>'
+def _make_ano_index_html(ano_view: str, categories: list[tuple[str, str]]) -> str:
+    """Build a Domino ``*AnoInt`` collapsed category table with nested category rows."""
+    rows = []
+    for label, pos in categories:
+        rows.append(
+            '<tr><td colspan="5"><table><tr>'
+            f'<td><a data-role="/contlei.nsf/{ano_view}?OpenForm&amp;Start=1&amp;Count=1000&amp;Expand={pos}" href="#">'
+            f'<img alt="Show details for {label}"/></a></td>'
+            f"<td><b><font>{label}</font></b></td>"
+            "</tr></table></td><td></td></tr>"
+        )
+    return f'<html><body><div id="divConteudo"><table>{"".join(rows)}</table></div></body></html>'
+
+
+def _make_ano_expanded_html(
+    ano_view: str,
+    ano_view_unid: str,
+    rows: list[tuple[str, str, str, str, str]],
+    *,
+    next_category: tuple[str, str] | None = None,
+) -> str:
+    """Build a Domino ``*AnoInt`` expanded category HTML table.
+
+    Each item in ``rows`` is ``(unid, number, date_str, author, summary)``.
+    """
+    html_rows = []
+    for unid, number, date_str, author, summary in rows:
+        html_rows.append(
+            "<tr><td></td>"
+            f'<td><a data-role="/contlei.nsf/{ano_view_unid}/{unid}?OpenDocument" href="#">{number}</a></td>'
+            f"<td>{date_str}</td><td>{author}</td><td>{summary}</td><td></td></tr>"
+        )
+    if next_category is not None:
+        next_label, next_pos = next_category
+        html_rows.append(
+            '<tr><td colspan="5"><table><tr>'
+            f'<td><a data-role="/contlei.nsf/{ano_view}?OpenForm&amp;Start=1&amp;Count=1000&amp;Expand={next_pos}" href="#"></a></td>'
+            f"<td><b>{next_label}</b></td>"
+            "</tr></table></td><td></td></tr>"
+        )
+    return f'<html><body><div id="divConteudo"><table>{"".join(html_rows)}</table></div></body></html>'
 
 
 class TestListType:
-    async def test_title_and_type_use_canonical_name(self):
+    async def test_title_type_and_canonical_int_document_url(self):
+        import base64
+        import urllib.parse
+
         scraper = _make_scraper()
+        spec = TYPES["Lei Ordinária"]
+        idx_html = _make_ano_index_html("LeiOrdAnoInt", [("2023", "4")])
+        exp_html = _make_ano_expanded_html(
+            "LeiOrdAnoInt",
+            "b24a2da5a077847c032564f4005d4bf2",
+            [
+                (
+                    "0123456789abcdef0123456789abcdef",
+                    "42",
+                    "10/05/2023",
+                    "Gov",
+                    "Dispõe sobre algo.",
+                )
+            ],
+            next_category=("2022", "5"),
+        )
         scraper.http.request.side_effect = [
-            make_mock_response(f"<html><body><table>{_ROW}</table></body></html>")
+            make_mock_response(idx_html),
+            make_mock_response(exp_html),
         ]
-        refs = [
-            ref
-            async for ref in scraper.list_type(
-                None, "Lei Ordinária", TYPES["Lei Ordinária"]
-            )
+        refs = [ref async for ref in scraper.list_type(2023, "Lei Ordinária", spec)]
+        assert [(r["title"], r["type"], r["year"], r["date"]) for r in refs] == [
+            ("Lei Ordinária 42/2023", "Lei Ordinária", 2023, "2023")
         ]
-        assert [(r["title"], r["type"], r["year"]) for r in refs] == [
-            ("Lei Ordinária 42/2023", "Lei Ordinária", 2023)
-        ]
+        expected_url = (
+            f"http://alerjln1.alerj.rj.gov.br/contlei.nsf/{spec['int_view_unid']}/"
+            "0123456789abcdef0123456789abcdef"
+        )
+        assert refs[0]["document_url"] == expected_url
+        parsed_qs = urllib.parse.parse_qs(
+            urllib.parse.urlsplit(refs[0]["_html_link"]).query
+        )
+        decoded_role = base64.b64decode(parsed_qs["url"][0]).decode("utf-8")
         assert (
-            refs[0]["document_url"]
-            == "http://alerjln1.alerj.rj.gov.br/contlei.nsf/abc/def"
+            decoded_role
+            == f"/contlei.nsf/{spec['int_view_unid']}/0123456789abcdef0123456789abcdef?OpenDocument"
+        )
+
+    async def test_category_header_year_overrides_domino_typo_dates_and_recovers_short_and_pre1970_years(
+        self,
+    ):
+        scraper = _make_scraper()
+        spec = TYPES["Lei Ordinária"]
+        idx_html = _make_ano_index_html(
+            "LeiOrdAnoInt",
+            [("2012", "15"), ("2007", "20"), ("1968", "53"), ("7", "54")],
+        )
+        exp_2012 = _make_ano_expanded_html(
+            "LeiOrdAnoInt",
+            "b24a2da5a077847c032564f4005d4bf2",
+            [
+                (
+                    "0748d40387023e0f83257af60057a107",
+                    "6372",
+                    "14/01/2013",
+                    "Poder Executivo",
+                    "Ementa 6372",
+                ),
+                (
+                    "640a9262d54f92f78325798200711fb0",
+                    "6145",
+                    "05/01/2011",
+                    "Miguel Jeovani",
+                    "Ementa 6145",
+                ),
+            ],
+            next_category=("2011", "16"),
+        )
+        exp_2007_a = _make_ano_expanded_html(
+            "LeiOrdAnoInt",
+            "b24a2da5a077847c032564f4005d4bf2",
+            [
+                (
+                    "aaaa0000000000000000000000002007",
+                    "5100",
+                    "15/08/2007",
+                    "Gov",
+                    "Ementa 5100",
+                )
+            ],
+            next_category=("2006", "21"),
+        )
+        exp_2007_b = _make_ano_expanded_html(
+            "LeiOrdAnoInt",
+            "b24a2da5a077847c032564f4005d4bf2",
+            [
+                (
+                    "bbbb0000000000000000000000005005",
+                    "5005",
+                    "22/03/2007",
+                    "Poder Judiciário",
+                    "Ementa 5005",
+                )
+            ],
+        )
+        exp_1968 = _make_ano_expanded_html(
+            "LeiOrdAnoInt",
+            "b24a2da5a077847c032564f4005d4bf2",
+            [
+                (
+                    "13a0b59db883f53f83256ce8004ce737",
+                    "1630",
+                    "26/06/1968",
+                    "",
+                    "Lei antiga",
+                )
+            ],
+            next_category=("7", "54"),
+        )
+        scraper.http.request.side_effect = [
+            make_mock_response(idx_html),
+            make_mock_response(exp_2012),
+            make_mock_response(exp_2007_a),
+            make_mock_response(exp_2007_b),
+            make_mock_response(exp_1968),
+        ]
+
+        refs_2012 = [r async for r in scraper.list_type(2012, "Lei Ordinária", spec)]
+        assert [(r["title"], r["year"], r["date"]) for r in refs_2012] == [
+            ("Lei Ordinária 6372/2012", 2012, "2012"),
+            ("Lei Ordinária 6145/2012", 2012, "2012"),
+        ]
+
+        # Year 2007 merges both category "2007" (pos 20) and typo category "7" (pos 54), reusing cached index!
+        refs_2007 = [r async for r in scraper.list_type(2007, "Lei Ordinária", spec)]
+        assert [(r["title"], r["year"]) for r in refs_2007] == [
+            ("Lei Ordinária 5100/2007", 2007),
+            ("Lei Ordinária 5005/2007", 2007),
+        ]
+
+        # Pre-1970 category "1968" works natively.
+        refs_1968 = [r async for r in scraper.list_type(1968, "Lei Ordinária", spec)]
+        assert [(r["title"], r["year"]) for r in refs_1968] == [
+            ("Lei Ordinária 1630/1968", 1968)
+        ]
+
+        # Missing year (0 entries in *AnoInt) makes zero additional HTTP requests.
+        refs_1970 = [r async for r in scraper.list_type(1970, "Lei Ordinária", spec)]
+        assert refs_1970 == []
+        assert scraper.http.request.await_count == 5
+
+    async def test_two_digit_emenda_category_95_maps_to_1995(self):
+        scraper = _make_scraper()
+        spec = TYPES["Emenda Constitucional"]
+        idx_html = _make_ano_index_html("EmendaAnoInt", [("95", "29"), ("1991", "30")])
+        exp_1995 = _make_ano_expanded_html(
+            "EmendaAnoInt",
+            "76a8aa46cc9c8b6f03256500004a1ca3",
+            [("90483e91e0544068032566f00079e64e", "1", "05/01/95", "", "Emenda 1/95")],
+            next_category=("1991", "30"),
+        )
+        scraper.http.request.side_effect = [
+            make_mock_response(idx_html),
+            make_mock_response(exp_1995),
+        ]
+        refs = [r async for r in scraper.list_type(1995, "Emenda Constitucional", spec)]
+        assert [(r["title"], r["year"], r["date"]) for r in refs] == [
+            ("Emenda Constitucional 1/1995", 1995, "1995")
+        ]
+        assert refs[0]["document_url"].endswith(
+            f"/{spec['int_view_unid']}/90483e91e0544068032566f00079e64e"
         )
 
 
@@ -408,3 +610,212 @@ class TestFetch:
         assert "Ficha Técnica" not in doc.text_markdown
         assert "Texto solto de rodapé" not in doc.text_markdown
         assert "Mais texto solto" not in doc.text_markdown
+
+    def test_constitution_preserves_substantive_images_and_drops_icons(self):
+        scraper = _make_scraper()
+        html = (
+            '<html><body><div id="divConteudo">'
+            '<img src="http://alerjln1.alerj.rj.gov.br/icons/collapse.gif"/>'
+            '<img src="/images/brasao_rj.png" alt="Brasão"/>'
+            "<p>Art. 1º Constituição do Estado do Rio de Janeiro.</p>"
+            "</div></body></html>"
+        )
+        soup = BeautifulSoup(html, "lxml")
+        scraper._clean_constitution_section_soup(soup)
+        imgs = soup.find_all("img")
+        assert len(imgs) == 1
+        assert imgs[0]["src"] == "/images/brasao_rj.png"
+
+    def test_clean_norm_content_root_does_not_decompose_content_root(self):
+        scraper = _make_scraper()
+        soup = BeautifulSoup(
+            '<div id="divConteudo">Por nº<p>Art. 1º Norma preservada.</p></div>',
+            "lxml",
+        )
+        root = soup.find("div", id="divConteudo")
+        scraper._clean_norm_content_root(root)
+        assert not root.decomposed
+        assert "Art. 1º Norma preservada." in root.get_text()
+
+    async def test_fetch_strips_private_keys_and_resolves_images_against_doc_html_link(
+        self,
+    ):
+        from unittest.mock import AsyncMock
+
+        from legisbr.core.http import HttpError
+
+        scraper = _make_scraper()
+        doc_html_link = (
+            "https://www3.alerj.rj.gov.br/lotus_notes/default.asp?id=53&url=x"
+        )
+        body = (
+            '<html><body><div class="pagina_central"><div id="divConteudo">'
+            "<p>LEI Nº 42, DE 1º DE JANEIRO DE 2023</p>"
+            '<p><img src="imagens/brasao.png"/>'
+            "Art. 1º Fica instituído o programa estadual de teste no Rio de Janeiro.</p>"
+            "</div></div></body></html>"
+        )
+        requested_urls: list[str] = []
+
+        async def request(url: str, **_):
+            requested_urls.append(url)
+            if url == doc_html_link:
+                return make_mock_response(body)
+            raise HttpError(url, 404, "Not Found")
+
+        scraper.http.request = AsyncMock(side_effect=request)
+        doc = await scraper.fetch(
+            {
+                "year": 2023,
+                "type": "Lei Ordinária",
+                "title": "Lei Ordinária 42/2023",
+                "date": "2023",
+                "summary": "",
+                "situation": "Não consta revogação expressa",
+                "_html_link": doc_html_link,
+                "document_url": "http://alerjln1.alerj.rj.gov.br/contlei.nsf/abc/def",
+            }
+        )
+        assert "_html_link" not in doc.model_dump()
+        assert (
+            "https://www3.alerj.rj.gov.br/lotus_notes/imagens/brasao.png"
+            in requested_urls
+        )
+
+    async def test_list_type_pagination_cycle_guard_malformed_and_https(self):
+        import pytest
+
+        spec = TYPES["Lei Ordinária"]
+        idx_html = _make_ano_index_html("LeiOrdAnoInt", [("2023", "4")])
+        page1 = _make_ano_expanded_html(
+            "LeiOrdAnoInt",
+            "b24a2da5a077847c032564f4005d4bf2",
+            [
+                (
+                    "unid0000000000000000000000000001",
+                    "42",
+                    "10/05/2023",
+                    "Gov",
+                    "Doc 1",
+                ),
+                (
+                    "unid0000000000000000000000000002",
+                    "43",
+                    "11/05/2023",
+                    "Gov",
+                    "Doc 2",
+                ),
+            ],
+        )
+        page2 = _make_ano_expanded_html(
+            "LeiOrdAnoInt",
+            "b24a2da5a077847c032564f4005d4bf2",
+            [
+                (
+                    "unid0000000000000000000000000003",
+                    "44",
+                    "12/05/2023",
+                    "Gov",
+                    "Doc 3",
+                ),
+            ],
+            next_category=("2022", "5"),
+        )
+        scraper = _make_scraper()
+        scraper.params = {"OpenForm": "", "Start": 1, "Count": 2}
+        scraper.http.request.side_effect = [
+            make_mock_response(idx_html),
+            make_mock_response(page1),
+            make_mock_response(page2),
+        ]
+        refs = [ref async for ref in scraper.list_type(2023, "Lei Ordinária", spec)]
+        assert [r["title"] for r in refs] == [
+            "Lei Ordinária 42/2023",
+            "Lei Ordinária 43/2023",
+            "Lei Ordinária 44/2023",
+        ]
+
+        # Cycle guard stops if server repeats the exact same UNIDs.
+        scraper_cycle = _make_scraper()
+        scraper_cycle.params = {"OpenForm": "", "Start": 1, "Count": 2}
+        scraper_cycle.http.request.side_effect = [
+            make_mock_response(idx_html),
+            make_mock_response(page1),
+            make_mock_response(page1),
+        ]
+        cycled = [
+            ref async for ref in scraper_cycle.list_type(2023, "Lei Ordinária", spec)
+        ]
+        assert len(cycled) == 2
+        assert scraper_cycle.http.request.await_count == 3
+
+        # Malformed index page (no table / 0 categories) raises ValueError.
+        scraper_bad = _make_scraper()
+        scraper_bad.http.request.side_effect = [
+            make_mock_response("<html><body><p>Erro</p></body></html>")
+        ]
+        with pytest.raises(ValueError, match="Malformed RJ listing"):
+            [ref async for ref in scraper_bad.list_type(2023, "Lei Ordinária", spec)]
+
+        # Constitution only yielded for 1989 (or None) and uses HTTPS.
+        const_2024 = [
+            ref
+            async for ref in scraper.list_type(
+                2024, "Constituição Estadual", TYPES["Constituição Estadual"]
+            )
+        ]
+        assert const_2024 == []
+        const_refs = [
+            ref
+            async for ref in scraper.list_type(
+                1989, "Constituição Estadual", TYPES["Constituição Estadual"]
+            )
+        ]
+        assert len(const_refs) == 1
+        assert const_refs[0]["year"] == 1989
+        assert const_refs[0]["document_url"].startswith("https://www3.alerj.rj.gov.br/")
+        assert scraper._build_constitution_section_url("/constest.nsf/x").startswith(
+            "https://www3.alerj.rj.gov.br/"
+        )
+
+    async def test_search_refs_uses_native_anoint_lookup_with_strict_native(self):
+        from legisbr.core.query import Query
+
+        spec = TYPES["Lei Ordinária"]
+        idx_html = _make_ano_index_html(
+            "LeiOrdAnoInt", [("2025", "1"), ("2024", "2"), ("2012", "15")]
+        )
+        exp_2012 = _make_ano_expanded_html(
+            "LeiOrdAnoInt",
+            "b24a2da5a077847c032564f4005d4bf2",
+            [
+                (
+                    "aaaa1111bbbb2222cccc3333dddd4444",
+                    "6376",
+                    "28/12/2012",
+                    "Gov",
+                    "Ementa 6376",
+                ),
+            ],
+            next_category=("2011", "16"),
+        )
+        full_scraper = _make_scraper(years=range(1891, 2027))
+        await full_scraper.setup()
+        full_scraper.http.request.side_effect = [
+            make_mock_response(idx_html),
+            make_mock_response(exp_2012),
+            AssertionError("Only 1 index + 1 expand request should be made"),
+        ]
+        found = [
+            ref
+            async for ref in full_scraper.search_refs(
+                Query(years=2012, type="Lei Ordinária"), strict_native=True
+            )
+        ]
+        assert len(found) == 1
+        assert found[0]["title"] == "Lei Ordinária 6376/2012"
+        assert found[0]["year"] == 2012
+        assert found[0]["document_url"].endswith(
+            f"/{spec['int_view_unid']}/aaaa1111bbbb2222cccc3333dddd4444"
+        )
+        assert full_scraper.http.request.await_count == 2

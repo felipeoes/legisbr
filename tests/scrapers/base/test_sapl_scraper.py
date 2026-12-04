@@ -266,3 +266,265 @@ class TestCleanSaplPdfMarkdownKeepsTheLaw:
         )
         assert cleaned.startswith("LEI Nº 13500, DE 15 DE MAIO DE 2024")
         assert "TEXTO DE ATO ANTERIOR" not in cleaned
+
+
+async def test_ensure_subjects_is_locked_and_atomic_on_failure():
+    import asyncio
+
+    from conftest import make_mock_json_response
+
+    scraper = _make_scraper(base_url="https://sapl.example.leg.br")
+    calls = 0
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def fake_request(url: str, **kwargs):
+        nonlocal calls
+        calls += 1
+        started.set()
+        await release.wait()
+        return make_mock_json_response(
+            {
+                "pagination": {"total_pages": 1},
+                "results": [{"id": 1, "assunto": "Saúde"}],
+            }
+        )
+
+    scraper.http.request = fake_request
+    t1 = asyncio.create_task(scraper._ensure_subjects())
+    t2 = asyncio.create_task(scraper._ensure_subjects())
+    await started.wait()
+    await asyncio.sleep(0)
+    release.set()
+    await asyncio.gather(t1, t2)
+    assert calls == 1
+    assert scraper.subjects == {1: "Saúde"}
+
+    # Failure on page 2 must NOT leave partial subjects or mark _subjects_loaded=True.
+    scraper2 = _make_scraper(base_url="https://sapl.example.leg.br")
+    scraper2.http.request = AsyncMock(
+        side_effect=[
+            make_mock_json_response(
+                {
+                    "pagination": {"total_pages": 2},
+                    "results": [{"id": 1, "assunto": "Parcial"}],
+                }
+            ),
+            RuntimeError("page 2 failed"),
+        ]
+    )
+    with pytest.raises(RuntimeError, match="page 2 failed"):
+        await scraper2._ensure_subjects()
+    assert scraper2.subjects == {}
+    assert scraper2._subjects_loaded is False
+
+
+async def test_ensure_subjects_fetches_remaining_pages_concurrently_in_deterministic_order():
+    import asyncio
+
+    from conftest import make_mock_json_response
+
+    scraper = _make_scraper(base_url="https://sapl.example.leg.br")
+    in_flight_pages: set[int] = set()
+    all_remaining_started = asyncio.Event()
+
+    async def fake_request(url: str, **kwargs):
+        if "page=1&" in url:
+            return make_mock_json_response(
+                {
+                    "pagination": {"total_pages": 4},
+                    "results": [{"id": 1, "assunto": "Saúde"}],
+                }
+            )
+        page = int(url.split("page=")[1].split("&")[0])
+        in_flight_pages.add(page)
+        if in_flight_pages == {2, 3, 4}:
+            all_remaining_started.set()
+        await asyncio.wait_for(all_remaining_started.wait(), timeout=2.0)
+        # Complete page 4 before page 2 to verify deterministic page-order merge.
+        if page == 2:
+            await asyncio.sleep(0.02)
+            return make_mock_json_response(
+                {
+                    "pagination": {"total_pages": 4},
+                    "results": [
+                        {"id": 2, "assunto": "Educação"},
+                        {"id": 99, "assunto": "FromPage2"},
+                    ],
+                }
+            )
+        if page == 3:
+            await asyncio.sleep(0.01)
+            return make_mock_json_response(
+                {
+                    "pagination": {"total_pages": 4},
+                    "results": [{"id": 3, "assunto": "Cultura"}],
+                }
+            )
+        return make_mock_json_response(
+            {
+                "pagination": {"total_pages": 4},
+                "results": [
+                    {"id": 4, "assunto": "Transporte"},
+                    {"id": 99, "assunto": "FromPage4"},
+                ],
+            }
+        )
+
+    scraper.http.request = fake_request
+    await scraper._ensure_subjects()
+    assert scraper._subjects_loaded is True
+    assert scraper.subjects == {
+        1: "Saúde",
+        2: "Educação",
+        3: "Cultura",
+        4: "Transporte",
+        99: "FromPage4",
+    }
+
+
+async def test_get_docs_links_defensive_fields_and_filters_empty_subjects():
+    scraper = _make_scraper(
+        base_url="https://sapl.example.leg.br", subjects={10: "Educação"}
+    )
+    data = {
+        "pagination": None,
+        "results": [
+            _make_api_item(
+                doc_id=1,
+                assuntos=[10, 999],
+                link_detail_backend=None,
+                texto_integral=None,
+            ),
+            _make_api_item(doc_id=2, assuntos=None),
+            _make_api_item(doc_id=3, ano=None),
+            _make_api_item(doc_id=4, title_str=""),
+        ],
+    }
+    refs = await scraper._get_docs_links("https://sapl.example.leg.br/api/", data=data)
+    assert len(refs) == 2
+    assert refs[0]["subject"] == ["Educação"]
+    assert refs[0]["document_url"] == ""
+    assert refs[1]["subject"] == []
+
+
+async def test_list_documents_early_break_cancels_paginate_tasks():
+    import asyncio
+
+    from conftest import make_mock_json_response
+
+    scraper = _make_scraper(base_url="https://sapl.example.leg.br", workers=2)
+    page_2_cancelled = asyncio.Event()
+    page_2_started = asyncio.Event()
+
+    async def fake_request(url: str, **kwargs):
+        if "page=1&" in url:
+            return make_mock_json_response(
+                {
+                    "pagination": {"total_pages": 4},
+                    "results": [_make_api_item(doc_id=1)],
+                }
+            )
+        page_2_started.set()
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            page_2_cancelled.set()
+            raise
+        return make_mock_json_response(
+            {"pagination": {"total_pages": 4}, "results": []}
+        )
+
+    scraper.http.request = fake_request
+    before_tasks = set(asyncio.all_tasks())
+    gen = scraper.list_documents(2023)
+    try:
+        async for ref in gen:
+            await asyncio.wait_for(page_2_started.wait(), timeout=2.0)
+            assert ref["id"] == 1
+            break
+    finally:
+        await gen.aclose()
+    assert page_2_cancelled.is_set()
+    assert not (set(asyncio.all_tasks()) - before_tasks)
+
+
+async def test_sapl_search_refs_normalizes_number_and_applies_page_size_floor():
+    from conftest import make_mock_json_response
+
+    from legisbr.core.query import Query
+
+    scraper = _make_scraper(base_url="https://sapl.example.leg.br", types=TYPES)
+    seen_urls: list[str] = []
+
+    async def fake_request(url: str, **kwargs):
+        seen_urls.append(url)
+        return make_mock_json_response(
+            {
+                "pagination": None,
+                "results": [
+                    _make_api_item(
+                        doc_id=14133,
+                        title_str="Lei Ordinária nº 14.133/2023",
+                        ano=2023,
+                    )
+                ],
+            }
+        )
+
+    scraper.http.request = fake_request
+    refs = [
+        ref
+        async for ref in scraper.search_refs(
+            Query(years=2023, number="14.133", limit=1)
+        )
+    ]
+    assert len(refs) == 1
+    assert "numero=14133" in seen_urls[0]
+    assert "page_size=20" in seen_urls[0]
+
+
+async def test_sapl_fetch_validation_error_does_not_retry_and_strips_underscore_keys():
+    from pydantic import ValidationError
+
+    scraper = _make_scraper(base_url="https://sapl.example.leg.br")
+    # Short invalid markdown triggers Pydantic ValidationError on Document(...)
+    scraper.download = AsyncMock(return_value=("too short", b"%PDF-1.4", ".pdf"))
+    ref = {
+        "year": 2023,
+        "title": "Lei 1",
+        "type": "Lei Ordinária",
+        "situation": "Vigente",
+        "document_url": "http://sapl.example.leg.br/media/lei.pdf",
+        "_pdf_link": "http://sapl.example.leg.br/media/lei.pdf",
+    }
+    with pytest.raises(ValidationError):
+        await scraper.fetch(ref)
+    # Must NOT fall back to the HTTP variant after HTTPS already downloaded & failed validation!
+    assert scraper.download.await_count == 1
+
+    # Valid markdown succeeds, sets document_url to the winning URL, strips _pdf_link,
+    # and works when _pdf_link is absent (fallback to document_url attachment).
+    valid_md = "LEI ORDINÁRIA Nº 1/2023\n\n" + "Art. 1º Texto completo da norma. " * 4
+    scraper.download = AsyncMock(return_value=(valid_md, b"%PDF-1.4", ".pdf"))
+    doc = await scraper.fetch(
+        {
+            "year": 2023,
+            "title": "Lei 1",
+            "type": "Lei Ordinária",
+            "situation": "Vigente",
+            "document_url": "http://sapl.example.leg.br/media/lei.pdf",
+        }
+    )
+    assert doc.document_url == "https://sapl.example.leg.br/media/lei.pdf"
+    assert not hasattr(doc, "_pdf_link")
+
+    # Detail-page fallback URL without attachment must fail clearly.
+    with pytest.raises(ValueError, match="texto_integral"):
+        await scraper.fetch(
+            {
+                "year": 2023,
+                "title": "Lei 1",
+                "document_url": "https://sapl.example.leg.br/norma/123",
+            }
+        )

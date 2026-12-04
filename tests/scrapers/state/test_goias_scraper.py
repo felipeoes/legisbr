@@ -352,3 +352,74 @@ class TestPrepareInlineHtml:
         assert "– regras gerais." in doc.summary
         assert "regras gerais" not in doc.text_markdown
         assert "Art. 1º" in doc.text_markdown
+
+
+class TestGoiasRegressions:
+    @pytest.mark.asyncio
+    async def test_list_documents_handles_nulls_and_populates_summary_and_situation(
+        self,
+    ):
+        from legisbr.core.scraper import DEFAULT_VALID_SITUATION
+
+        scraper = _make_scraper()
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_json_response(
+                {"total_resultados": 0, "resultados": None}
+            )
+        )
+        assert [r async for r in scraper.list_documents(2020)] == []
+
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_json_response(
+                {
+                    "total_resultados": 2,
+                    "resultados": [
+                        {
+                            "id": 10,
+                            "numero": "10",
+                            "ano": 2020,
+                            "tipo_legislacao": None,
+                            "ementa": "Dispõe sobre A.",
+                            "estado_legislacao": {"nome": "Revogada"},
+                        },
+                        {
+                            "id": 11,
+                            "numero": "11",
+                            "ano": 2020,
+                            "tipo_legislacao": {"id": 2, "nome": "Lei Ordinária"},
+                            "ementa": None,
+                            "estado_legislacao": None,
+                        },
+                    ],
+                }
+            )
+        )
+        refs = [r async for r in scraper.list_documents(2020)]
+        assert len(refs) == 2
+        assert refs[0]["summary"] == "Dispõe sobre A."
+        assert refs[0]["situation"] == "Revogada"
+        assert refs[1]["summary"] == ""
+        assert refs[1]["situation"] == DEFAULT_VALID_SITUATION
+
+    @pytest.mark.asyncio
+    async def test_fetch_defaults_missing_situation_and_process_pdf_link_raises_on_blank(
+        self,
+    ):
+        from legisbr.core.scraper import DEFAULT_VALID_SITUATION
+
+        scraper = _make_scraper()
+        detail = _make_doc_detail(
+            doc_id=55,
+            conteudo="<p>Art. 1º Esta Lei estabelece normas gerais de administração pública estadual.</p>",
+        )
+        detail["estado_legislacao"] = None
+        scraper.http.request = AsyncMock(return_value=make_mock_json_response(detail))
+        search_row = _make_search_result(doc_id=55)
+        search_row["estado_legislacao"] = None
+        search_row["tipo_legislacao"] = None
+        doc = await scraper.fetch(search_row)
+        assert doc is not None
+        assert doc.situation == DEFAULT_VALID_SITUATION
+
+        with pytest.raises(ValueError, match="Missing PDF link"):
+            await scraper._process_pdf_link("   ", 55, {"year": 2020, "title": "Lei 1"})

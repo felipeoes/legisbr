@@ -10,6 +10,8 @@ from bs4 import BeautifulSoup
 from legisbr.core.convert import (
     bytes_to_markdown,
     calc_pages,
+    detect_extension,
+    sniff_extension,
     strip_html_chrome,
     valid_markdown,
 )
@@ -259,14 +261,24 @@ class ConamaScraper(BaseScraper):
         https://conama.mma.gov.br/?option=com_sisconama&task=arquivo.download&id={id}
         """
         doc_id = doc_info.get("aid")
-        doc_number = doc_info.get("numero", "")
-        doc_type = doc_info.get("nomeato", "")
-        doc_year = doc_info.get("ano", "")
-        title = f"{doc_type} CONAMA Nº {doc_number}/{doc_year}"
-        doc_url = urllib.parse.urljoin(
-            self.base_url, f"?option=com_sisconama&task=arquivo.download&id={doc_id}"
+        doc_number = (
+            doc_info["numero"]
+            if doc_info.get("numero") is not None
+            else doc_info.get("number", "")
         )
-        doc_description = doc_info.get("descricao", "")
+        doc_type = doc_info.get("nomeato") or doc_info.get("type") or ""
+        doc_year = doc_info.get("year") or doc_info.get("ano") or ""
+        title = doc_info.get("title") or f"{doc_type} CONAMA Nº {doc_number}/{doc_year}"
+        if doc_id is not None:
+            doc_url = urllib.parse.urljoin(
+                self.base_url,
+                f"?option=com_sisconama&task=arquivo.download&id={doc_id}",
+            )
+        else:
+            doc_url = doc_info.get("document_url", "")
+        if not doc_url:
+            raise ValueError("Missing CONAMA document URL or aid")
+        doc_description = doc_info.get("descricao") or doc_info.get("summary") or ""
         doc_status = doc_info.get("status")
         doc_keyword = doc_info.get("palavra_chave", "")
         doc_origin = doc_info.get("porigem", "")
@@ -283,8 +295,8 @@ class ConamaScraper(BaseScraper):
             body = resp.content
             text_markdown = await bytes_to_markdown(
                 body,
-                "",
-                self.base_url,
+                resp.content_type,
+                doc_url,
                 self.http,
                 self.ocr,
                 pdf_executor=self.pdf_executor,
@@ -292,15 +304,17 @@ class ConamaScraper(BaseScraper):
             )
             text_markdown = self._clean_pdf_markdown(text_markdown)
             raw = body
-            content_ext = ".pdf"
+            content_ext = sniff_extension(body) or detect_extension(
+                resp.content_type, resp.filename
+            )
         text_markdown = text_markdown.strip() if text_markdown else text_markdown
         if text_markdown is None or not text_markdown.strip():
             logger.warning(
                 f"Empty markdown for {doc_type} CONAMA Nº {doc_number}/{doc_year}"
             )
             raise ValueError("Empty markdown after conversion")
-        situation = DEFAULT_VALID_SITUATION
-        if doc_status and self._situation_regex.search(doc_status):
+        situation = doc_info.get("situation") or DEFAULT_VALID_SITUATION
+        if doc_status and self._situation_regex.search(str(doc_status)):
             situation = DEFAULT_INVALID_SITUATION
         is_valid, reason = valid_markdown(text_markdown, 200)
         if not is_valid:
@@ -353,7 +367,7 @@ class ConamaScraper(BaseScraper):
             )
 
         async for ref in self.paginate(
-            fetch_page, calc_pages(data["total"], limit) - 1, start=0
+            fetch_page, calc_pages(int(data["total"]), limit) - 1, start=0
         ):
             if ref.get("aid") is None:
                 logger.info(f"Skipping CONAMA {ref.get('numero')}/{year}: no file")
@@ -362,11 +376,18 @@ class ConamaScraper(BaseScraper):
                 self.base_url,
                 f"?option=com_sisconama&task=arquivo.download&id={ref.get('aid')}",
             )
+            doc_status = ref.get("status")
+            situation = (
+                DEFAULT_INVALID_SITUATION
+                if doc_status and self._situation_regex.search(str(doc_status))
+                else DEFAULT_VALID_SITUATION
+            )
             yield {
                 **ref,
                 "year": year,
                 "title": f"{ref.get('nomeato', '')} CONAMA Nº {ref.get('numero', '')}/{year}",
                 "type": ref.get("nomeato", ""),
+                "summary": ref.get("descricao") or "",
                 "document_url": url,
-                "situation": DEFAULT_VALID_SITUATION,
+                "situation": situation,
             }

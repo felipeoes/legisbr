@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import logging
 import re
 from collections.abc import AsyncIterator
 from typing import Any
@@ -8,12 +7,10 @@ from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup, Tag
 
-from legisbr.core.convert import bytes_to_markdown, calc_pages, valid_markdown
+from legisbr.core.convert import calc_pages
 from legisbr.core.document import Document
 from legisbr.core.query import SearchCapabilities
 from legisbr.core.scraper import DEFAULT_VALID_SITUATION, BaseScraper
-
-logger = logging.getLogger(__name__)
 
 TYPES = {
     "Constituição Estadual": "/arquivos/documento_68367.PDF#dados",
@@ -71,7 +68,7 @@ class TocantinsScraper(BaseScraper):
         """Get document links from a single page."""
         payload = self._format_search_payload(norm_type_id, year, page)
         response = await self.http.request(self.search_url, method="POST", data=payload)
-        soup = BeautifulSoup(response.content, "lxml")
+        soup = response.soup()
         docs = self._extract_docs_from_soup_obj(soup)
         if not docs:
             total_count = self._extract_total_count(soup)
@@ -168,7 +165,10 @@ class TocantinsScraper(BaseScraper):
                 return int(match.group(1).replace(".", ""))
         pag_info = soup.find(class_="paginacao-info")
         if isinstance(pag_info, Tag):
-            match = _PAGE_INFO_COUNT_RE.search(pag_info.get_text(" ", strip=True))
+            pag_info_text = _PAGE_INFO_TOTAL_PAGES_RE.sub(
+                "", pag_info.get_text(" ", strip=True)
+            )
+            match = _PAGE_INFO_COUNT_RE.search(pag_info_text)
             if match:
                 return int(match.group(1).replace(".", ""))
         return None
@@ -214,39 +214,9 @@ class TocantinsScraper(BaseScraper):
                     max_page = max(max_page, int(m.group(1)))
         return max_page
 
-    async def fetch(self, doc_info: dict) -> Document | None:
-        """Get document data by downloading PDF and converting to markdown"""
-        pdf_link = doc_info.get("_pdf_link")
-        title = doc_info.get("title", "")
-        if not pdf_link:
-            raise ValueError("Missing PDF link")
-        try:
-            pdf_response = await self.http.request(pdf_link)
-            pdf_content = pdf_response.content
-            text_markdown = await bytes_to_markdown(
-                pdf_content,
-                "",
-                pdf_link,
-                self.http,
-                self.ocr,
-                pdf_executor=self.pdf_executor,
-                pdf_workers=self.pdf_workers,
-            )
-            valid, reason = valid_markdown(text_markdown)
-            if not valid:
-                raise ValueError(f"Invalid markdown: {reason}")
-            doc_info.update(
-                {
-                    "text_markdown": text_markdown,
-                    "document_url": pdf_link,
-                    "raw": pdf_content,
-                    "raw_ext": ".pdf",
-                }
-            )
-            return Document(**doc_info)
-        except Exception as e:
-            logger.error(f"Error processing document {title}: {e}")
-            raise ValueError(f"Exception processing document: {e}") from e
+    async def fetch(self, doc_info: dict) -> Document:
+        """Get document data by downloading PDF and converting to markdown."""
+        return await self.fetch_pdf(doc_info)
 
     async def list_type(
         self, year: int, norm_type: str, norm_type_id: str
@@ -269,7 +239,7 @@ class TocantinsScraper(BaseScraper):
             return
         payload = self._format_search_payload(norm_type_id, year, 1)
         response = await self.http.request(self.search_url, method="POST", data=payload)
-        soup = BeautifulSoup(response.content, "lxml")
+        soup = response.soup()
         first_docs = self._extract_docs_from_soup_obj(soup)
         pages = self._parse_total_pages(soup, len(first_docs))
         if pages <= 0:

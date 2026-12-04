@@ -11,7 +11,7 @@ from test_store import document
 
 from legisbr.core.document import Document
 from legisbr.core.http import HttpError
-from legisbr.core.scraper import DEFAULT_VALID_SITUATION
+from legisbr.core.scraper import DEFAULT_VALID_SITUATION, BaseScraper
 from legisbr.registry import SCRAPERS
 from legisbr.scrapers.environment.conama import ConamaScraper
 from legisbr.scrapers.environment.icmbio import ICMBioScraper
@@ -50,11 +50,24 @@ async def test_all_scrapers_record_listing_transport_failures(spec):
         )
 
 
-@pytest.mark.parametrize(
-    "alias", ["MS", "PR", "SC", "RO", "SE", "TO", "MA", "AM", "RJ"]
-)
-async def test_failing_type_does_not_stop_other_types(alias):
-    spec = next(spec for spec in SCRAPERS if alias.lower() in spec.names)
+_LIST_TYPE_SPECS = [
+    spec
+    for spec in SCRAPERS
+    if spec.load_cls().list_documents is BaseScraper.list_documents
+]
+
+
+def test_registry_capabilities_match_all_scraper_classes():
+    assert len(SCRAPERS) == 30
+    for spec in SCRAPERS:
+        assert spec.capabilities == spec.load_cls().capabilities, (
+            f"Capabilities mismatch for {spec.name}: "
+            f"spec={spec.capabilities!r} vs cls={spec.load_cls().capabilities!r}"
+        )
+
+
+@pytest.mark.parametrize("spec", _LIST_TYPE_SPECS, ids=lambda s: s.name)
+async def test_failing_type_does_not_stop_other_types(spec):
     scraper = make_scraper(spec.cls, years=range(2024, 2025), workers=1)
     scraper.http.request = AsyncMock(
         side_effect=HttpError("listing", 503, "unavailable")
@@ -64,6 +77,19 @@ async def test_failing_type_does_not_stop_other_types(alias):
         await scraper.run()
         rows = scraper.store.connection.execute("SELECT type FROM errors")
         assert len({row[0] for row in rows}) >= 2
+
+
+async def test_integration_scraper_factory_respects_insecure_tls(
+    integration_scraper_factory,
+):
+    async with integration_scraper_factory(AcreLegisScraper, year=2024) as ac:
+        assert ac.http.verify_ssl is False
+    async with integration_scraper_factory(BahiaLegislaScraper, year=2024) as ba:
+        assert ba.http.verify_ssl is True
+        assert ba.http.legacy_tls_ciphers is True
+    async with integration_scraper_factory(AmapaAlapScraper, year=2024) as ap:
+        assert ap.http.verify_ssl is True
+        assert ap.http.legacy_tls_ciphers is False
 
 
 @pytest.mark.parametrize(
@@ -116,6 +142,7 @@ async def test_html_fetch_returns_validated_document(cls, html, extra):
     assert "Art." in result.text_markdown
     assert result.year == 2024 and result.type and result.situation
     assert result.raw and result.raw_ext == ".html"
+    assert not any(k.startswith("_") for k in result.model_dump())
 
 
 async def test_rs_single_page_without_pagination_yields_records():
@@ -222,6 +249,7 @@ async def test_pdf_fetch_contracts(alias):
     result = await scraper.fetch(ref)
     assert isinstance(result, Document) and result.raw == pdf
     assert result.raw_ext == ".pdf" and "Art." in result.text_markdown
+    assert not any(k.startswith("_") for k in result.model_dump())
 
 
 @pytest.mark.parametrize(
@@ -259,6 +287,7 @@ async def test_other_html_fetch_contracts(alias, html, extra):
     assert isinstance(result, Document) and result.raw
     assert result.type and result.situation and result.year == 2024
     assert "Art." in result.text_markdown
+    assert not any(k.startswith("_") for k in result.model_dump())
 
 
 @pytest.mark.parametrize("alias", ["AL", "GO", "SE"])
@@ -311,6 +340,21 @@ async def test_api_fetch_contracts(alias):
     result = await scraper.fetch(ref)
     assert isinstance(result, Document) and result.raw
     assert result.year == 2024 and "Art." in result.text_markdown
+    assert not any(k.startswith("_") for k in result.model_dump())
+
+
+def test_document_strips_underscore_internal_keys():
+    data = {
+        **document().model_dump(),
+        "custom_field": "kept",
+        "_pdf_link": "https://example.org/secret.pdf",
+        "_html_link": "https://example.org/secret.html",
+        "_internal_id": 123,
+    }
+    doc = Document(**data)
+    dumped = doc.model_dump()
+    assert dumped["custom_field"] == "kept"
+    assert not any(k.startswith("_") for k in dumped)
 
 
 async def test_rs_fetch_defaults_status_and_resolves_relative_pdf():
