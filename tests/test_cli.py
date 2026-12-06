@@ -1227,3 +1227,110 @@ async def test_run_in_processes_scales_llm_concurrency_across_ocr_specs(
     for spec in ocr_specs:
         assert env_by_name[spec.name]["LLM_CONCURRENCY"] == "12"
     assert "LLM_CONCURRENCY" not in env_by_name["PLAIN"]
+
+    # Explicit low LLM_CONCURRENCY (e.g. 2) must NEVER be raised up to 4!
+    calls.clear()
+    cfg_low = Settings(llm_model="", save_dir=tmp_path, llm_concurrency=2)
+    assert await cli.async_main(["run", "--all", "--jobs", "5"], settings=cfg_low) == 0
+    env_by_name_low = {argv[argv.index("-s") + 1]: env for argv, env in calls}
+    for spec in ocr_specs:
+        assert env_by_name_low[spec.name]["LLM_CONCURRENCY"] == "2"
+    assert "LLM_CONCURRENCY" not in env_by_name_low["PLAIN"]
+
+
+async def test_run_scraper_binds_active_pdf_runner_for_direct_ocr_without_process_pool(
+    tmp_path, monkeypatch
+):
+    import io
+
+    import pypdf
+    from pydantic_ai.messages import ModelResponse, TextPart
+    from pydantic_ai.models.function import FunctionModel
+
+    from legisbr.core import pdf as pdf_mod
+    from legisbr.core.ocr import OCR
+
+    async def real_run_pdf_task(
+        function, *args, executor="auto", max_workers=None, **kwargs
+    ):
+        runner = pdf_mod._resolve_runner(executor, max_workers)
+        return await runner.run(function, *args, **kwargs)
+
+    def fail_process_pool(*args, **kwargs):
+        raise AssertionError("ProcessPoolExecutor must not be spawned in thread mode")
+
+    monkeypatch.setattr(pdf_mod, "run_pdf_task", real_run_pdf_task)
+    monkeypatch.setattr(pdf_mod, "ProcessPoolExecutor", fail_process_pool)
+
+    writer = pypdf.PdfWriter()
+    writer.add_blank_page(width=595, height=842)
+    buf = io.BytesIO()
+    writer.write(buf)
+    sample_pdf = buf.getvalue()
+
+    seen_runners: list[pdf_mod.PdfRunner | None] = []
+
+    class DirectOcrScraper(BaseScraper):
+        name = "DIRECT_OCR"
+        base_url = "https://example.org"
+
+        async def list_documents(self, year):
+            yield {
+                "year": year,
+                "type": "Lei",
+                "title": f"Lei {year}",
+                "document_url": f"https://example.org/{year}/1.pdf",
+            }
+
+        async def fetch(self, ref):
+            seen_runners.append(pdf_mod.active_pdf_runner.get())
+            assert self.ocr is not None
+            md = await self.ocr.pdf(sample_pdf)
+            return document(
+                year=ref["year"],
+                title=ref["title"],
+                document_url=ref["document_url"],
+                text_markdown=md,
+            )
+
+    spec = ScraperSpec(
+        name="DIRECT_OCR",
+        cls_name="DirectOcrScraper",
+        cls_path="tests.test_cli:DirectOcrScraper",
+        code="docr",
+        scope="state",
+        aliases=("docr",),
+        start_year=2024,
+        uses_pdf=True,
+        needs_ocr=True,
+        _cls=DirectOcrScraper,
+    )
+    ocr = OCR("test", batch_size=1, concurrency=2)
+
+    async def respond(messages, info):
+        return ModelResponse(
+            parts=[TextPart("Art. 1º Norma transcrita diretamente em modo thread.")]
+        )
+
+    cfg = Settings(llm_model="", save_dir=tmp_path, pdf_workers=4)
+    with ocr.agent.override(model=FunctionModel(respond)):
+        for flag_argv in (
+            ["run", "-s", "docr", "--year", "2024", "--low-memory"],
+            [
+                "run",
+                "-s",
+                "docr",
+                "--year",
+                "2024",
+                "--pdf-executor",
+                "thread",
+                "--overwrite",
+            ],
+        ):
+            args = cli.parse_args(flag_argv)
+            ok = await cli.run_scraper(spec, args, ocr, settings=cfg)
+            assert ok is True
+            assert pdf_mod.active_pdf_runner.get() is None
+
+    assert len(seen_runners) == 2
+    assert all(r is not None and r.executor_mode == "thread" for r in seen_runners)

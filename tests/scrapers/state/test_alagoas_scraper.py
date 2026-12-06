@@ -369,21 +369,113 @@ class TestAlagoasRegressions:
         assert http.stats["requests"] == 1
         assert http.stats["retries"] == 0
 
-    async def test_fetch_non_jhipster_500_raises_http_error(self):
-        from conftest import make_mock_response
+    async def test_fetch_transient_non_jhipster_500_retries_via_http_client_and_recovers(
+        self, monkeypatch
+    ):
+        import json
+        from contextlib import asynccontextmanager
 
-        from legisbr.core.http import HttpError
+        from legisbr.core.http import HttpClient, HttpError
+        from legisbr.core.store import Store
+        from legisbr.scrapers.states import al as al_mod
 
-        scraper = _make_scraper()
-        scraper.http.request = AsyncMock(
-            return_value=make_mock_response("<html>500 Error</html>", status=500)
+        fake_b2m = AsyncMock(
+            return_value="Art. 1º " + "Texto da norma alagoana válido. " * 4
         )
+        monkeypatch.setattr(al_mod, "bytes_to_markdown", fake_b2m)
 
+        ok_payload = json.dumps(
+            {
+                "arquivo": {
+                    "base64": base64.b64encode(b"%PDF-1.4 fake").decode(),
+                    "nomeArquivo": "decreto_2020.pdf",
+                }
+            }
+        ).encode()
+
+        def _make_session(responses: list[tuple[int, str, bytes]]):
+            calls = 0
+
+            class _FakeSession:
+                closed = False
+
+                @asynccontextmanager
+                async def request(self, _method: str, url: str, **_kwargs):
+                    nonlocal calls
+                    idx = min(calls, len(responses) - 1)
+                    calls += 1
+                    status, content_type, body = responses[idx]
+                    resp = MagicMock()
+                    resp.url = url
+                    resp.status = status
+                    resp.reason = "OK" if status == 200 else "Internal Server Error"
+                    resp.headers = {"Content-Type": content_type}
+                    resp.read = AsyncMock(return_value=body)
+                    yield resp
+
+                async def close(self) -> None:
+                    self.closed = True
+
+                @property
+                def call_count(self) -> int:
+                    return calls
+
+            return _FakeSession()
+
+        # (a) Recovers on attempt 2 (first attempt of re-issued request without ok_statuses).
+        http = HttpClient(rps=1000, max_retries=3)
+        http._retry_wait = lambda _rs: 0.0
+        session = _make_session(
+            [
+                (500, "text/html", b"<html>500 Transient Error</html>"),
+                (200, "application/json", ok_payload),
+            ]
+        )
+        monkeypatch.setattr(http, "_ensure_session", AsyncMock(return_value=session))
+        scraper = AlagoasSefazScraper(
+            store=Store(":memory:"), http=http, years=range(2020, 2021)
+        )
+        doc = await scraper.fetch(_sample_row(_year=2020))
+        assert doc is not None
+        assert session.call_count == 2
+        assert http.stats["requests"] == 2
+
+        # (b) Transient 500 across attempt 2 triggers HttpClient backoff retry and recovers on attempt 3.
+        http_backoff = HttpClient(rps=1000, max_retries=3)
+        http_backoff._retry_wait = lambda _rs: 0.0
+        session_backoff = _make_session(
+            [
+                (500, "text/html", b"<html>500 Transient 1</html>"),
+                (500, "text/html", b"<html>500 Transient 2</html>"),
+                (200, "application/json", ok_payload),
+            ]
+        )
+        monkeypatch.setattr(
+            http_backoff, "_ensure_session", AsyncMock(return_value=session_backoff)
+        )
+        scraper_backoff = AlagoasSefazScraper(
+            store=Store(":memory:"), http=http_backoff, years=range(2020, 2021)
+        )
+        doc_backoff = await scraper_backoff.fetch(_sample_row(_year=2020))
+        assert doc_backoff is not None
+        assert session_backoff.call_count == 3
+        assert http_backoff.stats["retries"] == 1
+
+        # (c) Persistent non-JHipster 500 exhausts HttpClient retries and raises HttpError.
+        http_fail = HttpClient(rps=1000, max_retries=2)
+        http_fail._retry_wait = lambda _rs: 0.0
+        session_fail = _make_session([(500, "text/html", b"<html>500 Error</html>")])
+        monkeypatch.setattr(
+            http_fail, "_ensure_session", AsyncMock(return_value=session_fail)
+        )
+        scraper_fail = AlagoasSefazScraper(
+            store=Store(":memory:"), http=http_fail, years=range(2020, 2021)
+        )
         with pytest.raises(HttpError) as exc_info:
-            await scraper.fetch(_sample_row(_year=2020))
-
+            await scraper_fail.fetch(_sample_row(_year=2020))
         assert exc_info.value.status == 500
-        assert scraper.http.request.await_args.kwargs["ok_statuses"] == (500,)
+        assert session_fail.call_count == 3
+        assert http_fail.stats["retries"] == 1
 
 
 class TestAlagoasSearchRefs:
@@ -548,3 +640,49 @@ class TestAlagoasSearchRefs:
         refs = [r async for r in scraper.list_documents(2012)]
         assert [r["number"] for r in refs] == [1, 2]
         assert page2_calls == 2
+
+    async def test_list_documents_records_duplicate_page_retry_failure_without_aborting(
+        self,
+    ):
+        from legisbr.core.http import HttpError
+        from legisbr.core.sink import ErrorRecord, NullSink
+
+        recorded: list[ErrorRecord] = []
+        scraper = _make_scraper(workers=16, store=NullSink(on_error=recorded.append))
+        row1 = _sample_row(numeroDocumento=1, link={"acess": "1", "key": "k1"})
+        row3 = _sample_row(numeroDocumento=3, link={"acess": "1", "key": "k3"})
+        page2_calls = 0
+
+        async def fake_request(url: str, **_kwargs):
+            nonlocal page2_calls
+            if "pagina=2" in url:
+                page2_calls += 1
+                if page2_calls == 1:
+                    return make_mock_json_response(
+                        {
+                            "registrosTotais": 30,
+                            "registrosPorPagina": 10,
+                            "documentos": [row1],
+                        }
+                    )
+                raise HttpError(url, 503, "Service Unavailable")
+            if "pagina=3" in url:
+                return make_mock_json_response(
+                    {
+                        "registrosTotais": 30,
+                        "registrosPorPagina": 10,
+                        "documentos": [row3],
+                    }
+                )
+            return make_mock_json_response(
+                {"registrosTotais": 30, "registrosPorPagina": 10, "documentos": [row1]}
+            )
+
+        scraper.http.request = AsyncMock(side_effect=fake_request)
+        refs = [r async for r in scraper.list_documents(2012)]
+        assert [r["number"] for r in refs] == [1, 3]
+        assert page2_calls == 2
+        assert scraper._result.errors == 1
+        assert len(recorded) == 1
+        assert recorded[0].title == "listing page 2"
+        assert "503" in recorded[0].message

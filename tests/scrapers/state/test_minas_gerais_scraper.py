@@ -878,3 +878,109 @@ class TestMGCsvListingAndDirectFetch:
         )
         with pytest.raises(ValueError, match="Malformed ALMG CSV"):
             [r async for r in scraper.list_documents(2024)]
+
+    async def test_fetch_direct_text_url_without_private_keys(self):
+        """Round-tripped CSV refs (without _from_csv/_direct_text_url) fetch text directly in 1 request."""
+        scraper = _make_scraper()
+        text_url = (
+            "https://www.almg.gov.br/legislacao-mineira/texto/LEI/24678/2024/atualizado"
+        )
+        text_body = str(
+            _make_text_soup("Art. 1º Texto direto sem chaves privadas. " * 20)
+        ).encode()
+        scraper.http.request = AsyncMock(return_value=make_mock_response(text_body))
+
+        doc = await scraper.fetch(
+            {
+                "year": 2024,
+                "type": "Lei",
+                "title": "Lei nº 24.678, de 15/01/2024 (Revogada)",
+                "summary": "Ementa round-trip.",
+                "document_url": text_url,
+            }
+        )
+        scraper.http.request.assert_awaited_once_with(text_url)
+        assert doc is not None
+        assert doc.document_url == text_url
+        assert doc.situation == "Revogada"
+        assert "Texto direto sem chaves privadas" in doc.text_markdown
+
+    async def test_list_documents_falls_back_to_html_on_csv_error_404_and_empty(
+        self, caplog
+    ):
+        import logging
+
+        from legisbr.core.http import HttpError
+
+        html_page1 = str(
+            _make_listing_soup(
+                [
+                    (
+                        "/legislacao-mineira/LEI/101/2024/",
+                        "Lei nº 101, de 10/01/2024",
+                        "Ementa página 1.",
+                    )
+                ],
+                count_text="11 artigos encontrados",
+            )
+        )
+        html_page2 = str(
+            _make_listing_soup(
+                [
+                    (
+                        "/legislacao-mineira/LEI/102/2024/",
+                        "Lei nº 102, de 11/01/2024 (Revogada)",
+                        "Ementa página 2.",
+                    )
+                ],
+                count_text="11 artigos encontrados",
+            )
+        )
+
+        def _make_html_router(csv_behavior):
+            async def route(url: str, **_kwargs):
+                if "dadosabertos.almg.gov.br" in url:
+                    return csv_behavior(url)
+                if "pagina=2" in url:
+                    return make_mock_response(html_page2)
+                return make_mock_response(html_page1)
+
+            return route
+
+        def _raise_503(url: str):
+            raise HttpError(url, 503, "Service Unavailable")
+
+        def _raise_404(url: str):
+            raise HttpError(url, 404, "Not Found")
+
+        scenarios = [
+            ("http_503", _raise_503),
+            ("http_404_exc", _raise_404),
+            ("status_404", lambda _u: make_mock_response("", status=404)),
+            ("empty_body", lambda _u: make_mock_response("", content_type="text/csv")),
+            (
+                "header_only_zero_rows",
+                lambda _u: make_mock_response(
+                    _CSV_HEADER + "\n", content_type="text/csv"
+                ),
+            ),
+            (
+                "malformed_csv_with_healthy_html",
+                lambda _u: make_mock_response("<html><body>Erro CSV</body></html>"),
+            ),
+        ]
+
+        for label, behavior in scenarios:
+            caplog.clear()
+            scraper = _make_scraper()
+            scraper.http.request = AsyncMock(side_effect=_make_html_router(behavior))
+            with caplog.at_level(logging.WARNING, logger="legisbr.scrapers.states.mg"):
+                refs = [r async for r in scraper.list_documents(2024)]
+            assert [r["document_url"] for r in refs] == [
+                "https://www.almg.gov.br/legislacao-mineira/LEI/101/2024/",
+                "https://www.almg.gov.br/legislacao-mineira/LEI/102/2024/",
+            ], label
+            assert refs[1]["situation"] == "Revogada", label
+            assert any(
+                "falling back to HTML listing" in rec.message for rec in caplog.records
+            ), label

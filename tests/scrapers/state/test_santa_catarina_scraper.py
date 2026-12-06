@@ -473,3 +473,80 @@ class TestFetch:
         ]
         assert unknown == []
         scraper.http.request.assert_not_awaited()
+
+    async def test_search_refs_routes_paginate_errors_to_on_error_and_resets_handler(
+        self,
+    ):
+        from urllib.parse import parse_qs, urlsplit
+
+        from legisbr.core.http import HttpError
+        from legisbr.core.scraper import _search_error_handler
+        from legisbr.core.sink import ErrorRecord, NullSink
+
+        store_errors: list[ErrorRecord] = []
+        search_errors: list[tuple[dict, Exception]] = []
+        scraper = _make_scraper(
+            years=range(1946, 2026),
+            workers=2,
+            store=NullSink(on_error=store_errors.append),
+        )
+
+        async def fake_request(url: str, **_kwargs: object):
+            page = int(parse_qs(urlsplit(url).query)["page"][0])
+            if page == 1:
+                # Include both a non-matching item (Lei Complementar) and a matching item (Lei)
+                # so the non-matching branch is exercised before paginating page 2+.
+                cards = _card(
+                    "/ato-normativo/legislativo/1",
+                    "LEI COMPLEMENTAR Nº 1, de 01 de janeiro de 2024",
+                ) + _card(
+                    "/ato-normativo/legislativo/2",
+                    "LEI Nº 10, de 02 de janeiro de 2024",
+                )
+                return make_mock_response(
+                    f"<html><body><p>Exibindo 1 - 50 de 150</p>{cards}{_FOOTER}</body></html>"
+                )
+            if page == 2:
+                raise HttpError(url, 503, "Service Unavailable")
+            cards = _card(
+                "/ato-normativo/legislativo/3",
+                "LEI Nº 30, de 03 de janeiro de 2024",
+            )
+            return make_mock_response(
+                f"<html><body><p>Exibindo 101 - 150 de 150</p>{cards}{_FOOTER}</body></html>"
+            )
+
+        scraper.http.request.side_effect = fake_request
+
+        refs: list[dict] = []
+        async for ref in scraper.search_refs(
+            Query(years=2024, type="Lei"),
+            strict_native=True,
+            on_error=lambda err_ref, exc: search_errors.append((err_ref, exc)),
+        ):
+            # ContextVar must be cleanly reset before yielding to caller.
+            assert _search_error_handler.get() is None
+            refs.append(ref)
+
+        assert _search_error_handler.get() is None
+        assert [r["title"] for r in refs] == [
+            "LEI Nº 10, de 02 de janeiro de 2024",
+            "LEI Nº 30, de 03 de janeiro de 2024",
+        ]
+        assert len(search_errors) == 1
+        assert search_errors[0][0] == {"title": "listing page 2"}
+        assert isinstance(search_errors[0][1], HttpError)
+        assert store_errors == []
+        assert scraper._result.errors == 0
+
+        # Early return via limit also leaves _search_error_handler cleanly reset.
+        limited = [
+            ref
+            async for ref in scraper.search_refs(
+                Query(years=2024, type="Lei", limit=1),
+                strict_native=True,
+                on_error=lambda err_ref, exc: search_errors.append((err_ref, exc)),
+            )
+        ]
+        assert len(limited) == 1
+        assert _search_error_handler.get() is None

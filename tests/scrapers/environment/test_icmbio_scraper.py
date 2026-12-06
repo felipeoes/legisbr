@@ -1204,6 +1204,121 @@ class TestICMBioGovBrIntegrationPipeline:
         assert len(refs_2025) == 1
         scraper_2025.http.request.assert_awaited_once()
 
+    async def test_govbr_503_degrades_gracefully_caches_and_isolates_search_errors(
+        self,
+    ):
+        from legisbr.core.query import Query
+        from legisbr.core.store import Store
+
+        govbr_2015_url = GOVBR_PORTARIAS_URL.format(year=2015)
+        govbr_2016_url = GOVBR_PORTARIAS_URL.format(year=2016)
+        pdf_2016 = "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2016/portaria_55_10_maio_2016.pdf"
+        html_2016 = f'<html><body><table><tr><td><a href="{pdf_2016}">55/2016</a></td><td>Portaria de 10 de maio</td><td>Suplemento 2016.</td></tr></table></body></html>'
+        dou_2015_a = (
+            "https://www.in.gov.br/web/dou/-/portaria-n-10-de-10-de-marco-de-2015-1"
+        )
+        dou_2015_b = (
+            "https://www.in.gov.br/web/dou/-/portaria-n-11-de-11-de-marco-de-2015-2"
+        )
+        dou_2016 = (
+            "https://www.in.gov.br/web/dou/-/portaria-n-20-de-20-de-abril-de-2016-3"
+        )
+        pbi_rows = [
+            [
+                "em vigência",
+                _epoch_ms(2015, 3, 10),
+                "DOU 46",
+                "Ementa 2015 A",
+                dou_2015_a,
+                "Portaria ICMBio 10 de 2015",
+                "Gestão",
+            ],
+            [
+                "em vigência",
+                _epoch_ms(2015, 3, 11),
+                "DOU 47",
+                "Ementa 2015 B",
+                dou_2015_b,
+                "Portaria ICMBio 11 de 2015",
+                "Gestão",
+            ],
+            [
+                "em vigência",
+                _epoch_ms(2016, 4, 20),
+                "DOU 75",
+                "Ementa 2016",
+                dou_2016,
+                "Portaria ICMBio 20 de 2016",
+                "Gestão",
+            ],
+        ]
+
+        # 1) Normal listing: 503 on portarias-2015 is reported once, cached as {},
+        #    and all 2015/2016 PowerBI/DOU norms + 2016 gov.br supplement still yield.
+        govbr_2015_hits = 0
+
+        async def fake_request(url, method="GET", **kwargs):
+            nonlocal govbr_2015_hits
+            if url == QUERY_URL:
+                return make_mock_json_response(_powerbi_body(pbi_rows))
+            if url == govbr_2015_url:
+                govbr_2015_hits += 1
+                raise HttpError(url, 503, "Service Unavailable")
+            if url == govbr_2016_url:
+                return make_mock_response(html_2016)
+            raise HttpError(url, 404, "Not Found")
+
+        store = Store(":memory:", save_raw=False)
+        scraper = make_scraper(ICMBioScraper, store=store, years=range(2015, 2017))
+        scraper.http.request = AsyncMock(side_effect=fake_request)
+        async with store:
+            refs = [ref async for ref in scraper.list_documents(None)]
+            assert govbr_2015_hits == 1
+            assert scraper._govbr_archives[2015] == {}
+            assert scraper._result.errors == 1
+            assert {r["document_url"] for r in refs} == {
+                dou_2015_a,
+                dou_2015_b,
+                dou_2016,
+                pdf_2016,
+            }
+            cur = store.connection.execute("SELECT year, url FROM errors")
+            assert [tuple(row) for row in cur.fetchall()] == [(2015, govbr_2015_url)]
+
+        # 2) search_refs(): 503 routes to on_error without polluting self.store!
+        govbr_2015_hits = 0
+        search_store = Store(":memory:", save_raw=False)
+        search_scraper = make_scraper(
+            ICMBioScraper, store=search_store, years=range(2015, 2017)
+        )
+        search_scraper.http.request = AsyncMock(side_effect=fake_request)
+        search_errors: list[tuple[dict, Exception]] = []
+        async with search_store:
+            found = [
+                ref
+                async for ref in search_scraper.search_refs(
+                    Query(years=range(2015, 2017)),
+                    on_error=lambda r, exc: search_errors.append((r, exc)),
+                )
+            ]
+            assert govbr_2015_hits == 1
+            assert len(search_errors) == 1
+            assert search_errors[0][0] == {"year": 2015, "document_url": govbr_2015_url}
+            assert isinstance(search_errors[0][1], HttpError)
+            assert {r["document_url"] for r in found} == {
+                dou_2015_a,
+                dou_2015_b,
+                dou_2016,
+                pdf_2016,
+            }
+            assert search_scraper._result.errors == 0
+            assert (
+                search_store.connection.execute(
+                    "SELECT COUNT(*) FROM errors"
+                ).fetchone()[0]
+                == 0
+            )
+
 
 INTEGRATION_YEAR = 2026
 EXPECTED_MIN_DOCS_2026 = 30

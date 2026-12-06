@@ -295,3 +295,61 @@ async def test_parallel_types_clean_cancellation_on_early_aclose():
     _ = await anext(gen2)
     await asyncio.wait_for(gen2.aclose(), timeout=2.0)
     assert closed == {"A", "B"}
+
+
+async def test_parallel_types_routes_errors_to_search_error_handler_without_touching_store():
+    from legisbr.core.query import Query
+
+    class ParallelSearchScraper(BaseScraper):
+        name = "PARALLEL_SEARCH"
+        base_url = "https://example.org"
+        parallel_types = True
+        types = {"Good": "good", "Broken": "broken"}
+
+        async def list_documents(self, year):
+            # Delegate to BaseScraper.list_documents() so search_refs() takes the
+            # list_documents() branch and exercises _list_types_parallel().
+            async for ref in super().list_documents(year):
+                yield ref
+
+        async def list_type(self, year, name, value):
+            if name == "Broken":
+                raise RuntimeError("broken type listing")
+            yield {
+                "year": year,
+                "type": name,
+                "title": f"{name} 1/{year}",
+                "document_url": f"https://example.org/{value}/{year}/1",
+            }
+
+        async def fetch(self, ref):
+            return document(
+                title=ref["title"],
+                year=ref["year"],
+                type=ref["type"],
+                document_url=ref["document_url"],
+            )
+
+    recorded_errors: list[tuple[dict, Exception]] = []
+
+    async with Store(":memory:", save_raw=False) as store:
+        scraper = ParallelSearchScraper(
+            store=store, http=HttpClient(), years=range(2024, 2025), workers=2
+        )
+        found = [
+            ref
+            async for ref in scraper.search_refs(
+                Query(years=2024),
+                on_error=lambda err_ref, exc: recorded_errors.append((err_ref, exc)),
+            )
+        ]
+        assert len(found) == 1
+        assert found[0]["title"] == "Good 1/2024"
+        assert len(recorded_errors) == 1
+        assert recorded_errors[0][0] == {"year": 2024, "type": "Broken"}
+        assert "broken type listing" in str(recorded_errors[0][1])
+        # Search errors must NOT touch scraper._result.errors or SQLite errors table.
+        assert scraper._result.errors == 0
+        assert (
+            store.connection.execute("SELECT COUNT(*) FROM errors").fetchone()[0] == 0
+        )

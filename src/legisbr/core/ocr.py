@@ -219,8 +219,8 @@ class OCR:
 
     def _doc_limit(self) -> int:
         if self._active_docs <= 1:
-            return max(4, self.concurrency)
-        return max(4, min(12, (self.concurrency * 3) // 4))
+            return max(1, self.concurrency)
+        return max(1, min(self.concurrency, 12, (self.concurrency * 3) // 4))
 
     def _notify_doc_waiters(self) -> None:
         for waiter in list(self._doc_waiters):

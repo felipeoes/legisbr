@@ -8,6 +8,7 @@ import os
 import sqlite3
 import sys
 import tracemalloc
+from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -1016,6 +1017,7 @@ async def test_archive_index_inode_swap_wal_warning_and_missing_fts_retry(
     tmp_path, monkeypatch, caplog
 ):
     import logging
+
     from legisbr.core import archive as archive_mod
 
     db_path = tmp_path / "ACRE" / "documents.db"
@@ -1051,19 +1053,52 @@ async def test_archive_index_inode_swap_wal_warning_and_missing_fts_retry(
         assert len(index.query("alfa")) == 1
         assert index.query("beta") == []
 
-        orig_st = os.stat(db_path)
-        os.replace(alt_db, db_path)
-        # Force identical mtime_ns (and verify size matches) so only st_ino differs!
-        os.utime(db_path, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
-        assert os.stat(db_path).st_mtime_ns == orig_st.st_mtime_ns
-        assert os.stat(db_path).st_size == orig_st.st_size
-        assert os.stat(db_path).st_ino != orig_st.st_ino
+        resolved = db_path.resolve()
+        if sys.platform == "win32":
+            # Windows disallows os.replace() over a file held open by SQLite; verify
+            # inode-only signature invalidation via a monkeypatched st_ino bump instead.
+            orig_entry = index._conn_cache[resolved]
+            real_stat = archive_mod.os.stat
 
-        assert len(index.query("beta")) == 1
-        assert index.query("alfa") == []
+            class _BumpedInoStat:
+                def __init__(self, wrapped: os.stat_result) -> None:
+                    self._wrapped = wrapped
+                    self.st_ino = wrapped.st_ino + 1
+
+                def __getattr__(self, name: str):
+                    return getattr(self._wrapped, name)
+
+            with monkeypatch.context() as mp:
+
+                def bumped_ino_stat(path, *args, **kwargs):
+                    st = real_stat(path, *args, **kwargs)
+                    if isinstance(path, (str, os.PathLike)) and Path(path) == resolved:
+                        return _BumpedInoStat(st)
+                    return st
+
+                mp.setattr(archive_mod.os, "stat", bumped_ino_stat)
+                bumped_sig = archive_mod._db_signature(resolved)
+                assert bumped_sig is not None
+                assert bumped_sig[0] != orig_entry.signature[0]
+                assert bumped_sig[1:] == orig_entry.signature[1:]
+                assert len(index.query("alfa")) == 1
+                assert index._conn_cache[resolved] is not orig_entry
+                assert orig_entry.closed is True
+            active_term = "alfa"
+        else:
+            orig_st = os.stat(db_path)
+            os.replace(alt_db, db_path)
+            # Force identical mtime_ns (and verify size matches) so only st_ino differs!
+            os.utime(db_path, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+            assert os.stat(db_path).st_mtime_ns == orig_st.st_mtime_ns
+            assert os.stat(db_path).st_size == orig_st.st_size
+            assert os.stat(db_path).st_ino != orig_st.st_ino
+
+            assert len(index.query("beta")) == 1
+            assert index.query("alfa") == []
+            active_term = "beta"
 
         # Cached entry encountering `no such table: documents_fts` invalidates and retries once.
-        resolved = db_path.resolve()
         cached_entry = index._conn_cache[resolved]
         assert cached_entry.has_fts is True
         # Drop documents_fts directly via a separate connection, then fake signature equality
@@ -1077,7 +1112,7 @@ async def test_archive_index_inode_swap_wal_warning_and_missing_fts_retry(
         new_sig = archive_mod._db_signature(resolved)
         assert new_sig is not None
         cached_entry.signature = new_sig
-        assert index.query("beta") == []
+        assert index.query(active_term) == []
         assert index._conn_cache[resolved].has_fts is False
 
     # Falling back to immutable=1 while a non-empty -wal exists must emit a WARNING.

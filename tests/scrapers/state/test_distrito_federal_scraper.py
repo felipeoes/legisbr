@@ -730,6 +730,32 @@ class TestGetDocsLinks:
         with pytest.raises(ValueError, match="chrome|Could not extract"):
             await scraper_bad.fetch(dict(doc_ref))
 
+        # (d) Parse error inside last-resort HTML fallback never masks the primary PDF error.
+        from legisbr.core.http import HttpError
+
+        scraper_err = _make_scraper()
+        primary_err = HttpError(
+            "https://www.sinj.df.gov.br/sinj/Norma/78208/arquivo",
+            503,
+            "primary pdf backend down",
+        )
+
+        async def req_primary_fails(url: str, **_kw):
+            if "/Norma/78208/arquivo" in url:
+                raise primary_err
+            if "TextoArquivoNorma.aspx" in url:
+                return make_mock_response(text_html, content_type="text/html")
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        scraper_err.http.request = AsyncMock(side_effect=req_primary_fails)
+        scraper_err._try_text_html_last_resort = AsyncMock(
+            side_effect=RuntimeError("fallback html parse crash")
+        )
+        with pytest.raises(ValueError, match="primary pdf backend down") as exc_info:
+            await scraper_err.fetch(dict(doc_ref))
+        assert "fallback html parse crash" not in str(exc_info.value)
+        assert exc_info.value.__cause__ is primary_err
+
     async def test_setup_is_noop_without_http_request(self):
         from unittest.mock import AsyncMock
 

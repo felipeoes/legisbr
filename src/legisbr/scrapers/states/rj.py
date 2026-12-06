@@ -136,17 +136,18 @@ class RJAlerjScraper(BaseScraper):
         """Parse a Domino ``*AnoInt`` category label into a 4-digit year.
 
         Handles standard 4-digit years (including pre-1970 years like ``1968``)
-        and 1- or 2-digit Domino typos such as ``7`` (2007) or ``95`` (1995).
+        and 1- or 2-digit Domino typos such as ``7`` (2007), ``00`` (2000), or
+        ``95`` (1995).
         """
         cleaned = label.strip()
         if re.fullmatch(r"\d{4}", cleaned):
             year = int(cleaned)
             return year if year > 0 else None
-        if re.fullmatch(r"\d{1,2}", cleaned):
+        if re.fullmatch(r"\d{2}", cleaned):
             short_year = int(cleaned)
-            if short_year <= 0:
-                return None
             return 2000 + short_year if short_year < 50 else 1900 + short_year
+        if re.fullmatch(r"[1-9]", cleaned):
+            return 2000 + int(cleaned)
         return None
 
     @classmethod
@@ -846,7 +847,6 @@ class RJAlerjScraper(BaseScraper):
         if not target_years:
             return
 
-        count = int(self.params["Count"])
         for cat_year in target_years:
             seen_unids: set[str] = set()
             for pos in year_map[cat_year]:
@@ -874,12 +874,7 @@ class RJAlerjScraper(BaseScraper):
                         seen_unids.add(unid)
                         new_in_page += 1
                         yield doc
-                    if (
-                        hit_next_category
-                        or raw_doc_rows == 0
-                        or new_in_page == 0
-                        or raw_doc_rows < count
-                    ):
+                    if hit_next_category or raw_doc_rows == 0 or new_in_page == 0:
                         break
                     start_offset += raw_doc_rows
 

@@ -868,13 +868,25 @@ def _ole2_extract_word97_streams(data: bytes) -> tuple[bytes, bytes]:
             raise ValueError("Truncated OLE2 sector")
         return data[off:end]
 
-    fat_sids = [
-        sid
-        for sid in struct.unpack_from("<109I", data, 0x4C)
-        if sid != _OLE2_FREESECT and sid != _OLE2_ENDOFCHAIN
-    ]
     max_sectors = max(1, len(data) // sector_size)
-    difat_limit = num_difat if num_difat > 0 else max_sectors
+    fat_sids: list[int] = []
+    seen_fat_sids: set[int] = set()
+
+    def add_fat_sid(sid: int) -> None:
+        if sid == _OLE2_FREESECT or sid == _OLE2_ENDOFCHAIN:
+            return
+        if sid > _OLE2_MAXREGSECT:
+            raise ValueError(f"Invalid OLE2 FAT sector id: {sid:#x}")
+        if sid in seen_fat_sids:
+            raise ValueError(f"Duplicate OLE2 FAT sector id: {sid:#x}")
+        if len(fat_sids) >= max_sectors:
+            raise ValueError("OLE2 FAT sector count exceeds file size")
+        seen_fat_sids.add(sid)
+        fat_sids.append(sid)
+
+    for sid in struct.unpack_from("<109I", data, 0x4C):
+        add_fat_sid(sid)
+    difat_limit = min(num_difat, max_sectors) if num_difat > 0 else max_sectors
     difat_sid = first_difat
     seen_difat: set[int] = set()
     while difat_sid <= _OLE2_MAXREGSECT and len(seen_difat) < difat_limit:
@@ -883,10 +895,11 @@ def _ole2_extract_word97_streams(data: bytes) -> tuple[bytes, bytes]:
         seen_difat.add(difat_sid)
         entries = struct.unpack(f"<{ints_per_sector}I", read_sector(difat_sid))
         for sid in entries[:-1]:
-            if sid != _OLE2_FREESECT and sid != _OLE2_ENDOFCHAIN:
-                fat_sids.append(sid)
+            add_fat_sid(sid)
         difat_sid = entries[-1]
     if num_fat_sectors > 0:
+        if num_fat_sectors > max_sectors:
+            raise ValueError("OLE2 FAT sector count exceeds file size")
         fat_sids = fat_sids[:num_fat_sectors]
     if not fat_sids:
         raise ValueError("OLE2 file has no FAT sectors")
@@ -1010,8 +1023,9 @@ def _ole2_extract_word97_streams(data: bytes) -> tuple[bytes, bytes]:
                 off = msid * mini_size
                 if off >= len(mini_stream):
                     raise ValueError("Truncated OLE2 MiniStream")
-                chunks.append(mini_stream[off : off + mini_size])
-                total += mini_size
+                chunk = mini_stream[off : off + mini_size]
+                chunks.append(chunk)
+                total += len(chunk)
                 if total >= size:
                     break
                 msid = minifat[msid]
@@ -1047,6 +1061,11 @@ def doc_bytes_to_markdown(data: bytes) -> str:
     """Extract clean Markdown text and GFM tables from a Word 97–2003 OLE2 ``.doc`` binary."""
     word_doc, table_stream = _ole2_extract_word97_streams(data)
     ccp_text = struct.unpack_from("<I", word_doc, 0x004C)[0]
+    max_chars = max(len(word_doc) * 2, 1024)
+    if ccp_text > max_chars:
+        raise ValueError(
+            f"Word97 ccpText ({ccp_text}) exceeds safe maximum ({max_chars})"
+        )
     fc_clx, lcb_clx = struct.unpack_from("<II", word_doc, 0x01A2)
     if lcb_clx == 0 or fc_clx + lcb_clx > len(table_stream):
         raise ValueError("Invalid or truncated Word97 CLX piece table")
@@ -1072,6 +1091,7 @@ def doc_bytes_to_markdown(data: bytes) -> str:
     cps = struct.unpack_from(f"<{n_pieces + 1}I", clx, pcdt_start)
     pcd_base = pcdt_start + 4 * (n_pieces + 1)
     parts: list[str] = []
+    extracted_chars = 0
     for i in range(n_pieces):
         cp_start = cps[i]
         cp_end = cps[i + 1]
@@ -1084,6 +1104,11 @@ def doc_bytes_to_markdown(data: bytes) -> str:
         char_count = cp_end - cp_start
         if char_count == 0:
             continue
+        extracted_chars += char_count
+        if extracted_chars > max_chars:
+            raise ValueError(
+                f"Word97 piece table text length ({extracted_chars}) exceeds safe maximum ({max_chars})"
+            )
         fc = struct.unpack_from("<I", clx, pcd_base + i * 8 + 2)[0]
         raw_fc = fc & 0x3FFFFFFF
         if fc & 0x40000000:

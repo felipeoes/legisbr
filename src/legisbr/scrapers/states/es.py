@@ -64,6 +64,7 @@ _CONSLEGIS_ID_TO_TYPE: dict[int, str] = {v: k for k, v in _CONSLEGIS_TYPES.items
 _CONSLEGIS_OVERLAP_TYPES: frozenset[str] = frozenset(
     {
         normalize_search_text("Lei Complementar"),
+        normalize_search_text("Lei Delegada"),
         normalize_search_text("Lei Ordinária"),
     }
 )
@@ -255,7 +256,7 @@ def _infer_conslegis_situation(descricao: str) -> str:
 class ESAlesScraper(BaseScraper):
     """Webscraper for Espirito Santo state legislation (ALES + Conslegis SEG).
 
-    Year start (earliest on source): 1958
+    Year start (earliest on source): 1947
 
     Combines the ALES portal (``https://www3.al.es.gov.br/legislacao``) for all
     legislative norms and administrative acts with the Conslegis SEG REST API

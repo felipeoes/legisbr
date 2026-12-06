@@ -263,17 +263,24 @@ class TestFetch:
                 return self._body
 
         class _FakeSession:
-            def __init__(self, body: bytes) -> None:
-                self.body = body
+            def __init__(self, responses: list[tuple[int, bytes]]) -> None:
+                self.responses = responses
                 self.calls = 0
 
             def request(self, _method: str, url: str, **_kwargs: object) -> _FakeResp:
+                idx = min(self.calls, len(self.responses) - 1)
                 self.calls += 1
-                return _FakeResp(url, 500, self.body)
+                status, body = self.responses[idx]
+                return _FakeResp(url, status, body)
 
         http = HttpClient(rps=1000, max_retries=3)
         session = _FakeSession(
-            b'{"error":"Minio.Exceptions.ObjectNotFoundException: Object does not exist"}'
+            [
+                (
+                    500,
+                    b'{"error":"Minio.Exceptions.ObjectNotFoundException: Object does not exist"}',
+                )
+            ]
         )
         http._ensure_session = AsyncMock(return_value=session)
         scraper = SergipeLegsonScraper(
@@ -285,9 +292,35 @@ class TestFetch:
         assert http.stats["requests"] == 1
         assert http.stats["retries"] == 0
 
-        # Non-MinIO 500 still raises HttpError.
+        # Transient non-MinIO 500 re-issues without ok_statuses=(500,) and recovers via HttpClient retries.
+        act_bytes = json.dumps(_load("act_263.json")).encode()
+        http_recover = HttpClient(rps=1000, max_retries=3)
+        http_recover._retry_wait = lambda _rs: 0.0
+        session_recover = _FakeSession(
+            [
+                (500, b"Database timeout"),
+                (500, b"Database timeout"),
+                (200, act_bytes),
+            ]
+        )
+        http_recover._ensure_session = AsyncMock(return_value=session_recover)
+        scraper_recover = SergipeLegsonScraper(
+            store=Store(":memory:"), http=http_recover, years=range(2012, 2013)
+        )
+        scraper_recover.download = AsyncMock(
+            return_value=(PDF_TEXT, b"%PDF-1.4", ".pdf")
+        )
+        recovered = await scraper_recover.fetch(_ref(263))
+        assert isinstance(recovered, Document)
+        assert recovered.document_url == f"{API_URL}/263/act"
+        assert session_recover.calls == 3
+        assert http_recover.stats["requests"] == 3
+        assert http_recover.stats["retries"] == 1
+
+        # Persistent non-MinIO 500 exhausts full HttpClient retries and raises HttpError.
         http2 = HttpClient(rps=1000, max_retries=3)
-        session2 = _FakeSession(b"Database timeout")
+        http2._retry_wait = lambda _rs: 0.0
+        session2 = _FakeSession([(500, b"Database timeout")])
         http2._ensure_session = AsyncMock(return_value=session2)
         scraper2 = SergipeLegsonScraper(
             store=Store(":memory:"), http=http2, years=range(2012, 2013)
@@ -295,7 +328,9 @@ class TestFetch:
         with pytest.raises(HttpError) as exc_info:
             await scraper2.fetch(_ref(998))
         assert exc_info.value.status == 500
-        assert session2.calls == 1
+        assert session2.calls == 4
+        assert http2.stats["requests"] == 4
+        assert http2.stats["retries"] == 2
 
     async def test_minio_download_concurrency_capped_at_6_under_16_workers(self):
         import asyncio

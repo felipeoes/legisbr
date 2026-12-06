@@ -1569,3 +1569,47 @@ class TestScannedSpeedRevocationAndDirectPageOcr:
             md_real = await pdf_to_markdown(pdf, ocr=ocr, executor="thread")
         assert seen_image_counts == [2]
         assert "Art. 1º" in md_real and "Texto real OCR" in md_real
+
+    async def test_pdf_to_markdown_thread_executor_never_spawns_process_pool_during_ocr(
+        self, monkeypatch
+    ):
+        from pydantic_ai.messages import ModelResponse, TextPart
+        from pydantic_ai.models.function import FunctionModel
+
+        from legisbr.core.ocr import OCR
+
+        async def real_run_pdf_task(
+            function, *args, executor="auto", max_workers=None, **kwargs
+        ):
+            runner = pdf_mod._resolve_runner(executor, max_workers)
+            return await runner.run(function, *args, **kwargs)
+
+        def fail_process_pool(*args, **kwargs):
+            raise AssertionError(
+                "ProcessPoolExecutor must not be spawned in thread mode"
+            )
+
+        monkeypatch.setattr(pdf_mod, "run_pdf_task", real_run_pdf_task)
+        monkeypatch.setattr(pdf_mod, "ProcessPoolExecutor", fail_process_pool)
+
+        # Test both full-document scanned PDF OCR AND selective per-page OCR.
+        scanned_pdf = make_scanned_pdf(full_bleed=True)
+        partial_pdf = make_partial_ocr_pdf(image_only_pages=1)
+        ocr = OCR("test", batch_size=2, concurrency=2)
+
+        async def respond(messages, info):
+            return ModelResponse(
+                parts=[TextPart("Art. 1º Transcrição OCR sem pool de processos.")]
+            )
+
+        assert pdf_mod.active_pdf_runner.get() is None
+        with ocr.agent.override(model=FunctionModel(respond)):
+            md_full = await pdf_to_markdown(
+                scanned_pdf, ocr=ocr, executor="thread", max_workers=1
+            )
+            md_partial = await pdf_to_markdown(
+                partial_pdf, ocr=ocr, executor="thread", max_workers=1
+            )
+        assert "Transcrição OCR" in md_full
+        assert "Transcrição OCR" in md_partial
+        assert pdf_mod.active_pdf_runner.get() is None

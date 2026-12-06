@@ -485,12 +485,19 @@ def _parse_dioe_entry(entry: dict[str, Any], eid_str: str) -> _DioeEntry | None:
     mtit = str(mat.get("titulo") or mat.get("Titulo") or "").strip()
     if not mtit:
         return None
+    mtit_n = _norm_dioe_text(mtit)
 
     # 1. Decreto entries live strictly in Categoria 18555.
     raw_cat_id = cat.get("id")
     if raw_cat_id == _DIOE_DECRETO_CATEGORIA or str(raw_cat_id) == str(
         _DIOE_DECRETO_CATEGORIA
     ):
+        if _has_multiple_act_numbers(mtit):
+            return None
+        if _RE_DIOE_NON_ACT.search(mtit):
+            return None
+        if any(w in mtit_n for w in ("REPUBLICA", "RETIFIC", "ERRATA")):
+            return None
         m_dec = _RE_DIOE_DECRETO_TITLE.match(mtit)
         if not m_dec:
             return None
@@ -510,7 +517,6 @@ def _parse_dioe_entry(entry: dict[str, Any], eid_str: str) -> _DioeEntry | None:
     cfull = _norm_dioe_text(str(cat.get("nome_completo") or ""))
     cl_nf = _norm_dioe_text(str(cl.get("nome_fantasia") or ""))
     cl_nm = _norm_dioe_text(str(cl.get("nome") or ""))
-    mtit_n = _norm_dioe_text(mtit)
 
     kind = ""
     if "RESOLU" in cname:
@@ -621,6 +627,35 @@ def _match_cc_row_to_dioe(
     if cand.act_year and parsed.act_year and cand.act_year != parsed.act_year:
         return None
     return (cand.eid, cand.proto)
+
+
+def _match_cc_decreto_to_dioe(
+    title: str,
+    iso_date: str | None,
+    norm_num: str | None,
+    cc_date_num_counts: Counter[tuple[str, str]],
+    cc_num_counts: Counter[str],
+    dioe_by_date_num: dict[tuple[str, str], list[tuple[str, str]]],
+    dioe_by_num: dict[str, list[tuple[str, str]]],
+) -> tuple[str, str] | None:
+    """Return ``(eid, proto)`` only on unambiguous 1-to-1 Decreto match."""
+    if not norm_num:
+        return None
+    title_norm = _norm_dioe_text(title)
+    if any(w in title_norm for w in ("NAO PUBLICAD", "REPUBLICA", "RETIFIC", "ERRATA")):
+        return None
+    if iso_date is not None:
+        date_cands = dioe_by_date_num.get((iso_date, norm_num), [])
+        if date_cands:
+            if len(date_cands) == 1 and cc_date_num_counts[(iso_date, norm_num)] == 1:
+                return date_cands[0]
+            return None
+    if cc_num_counts[norm_num] != 1:
+        return None
+    num_cands = dioe_by_num.get(norm_num, [])
+    if len(num_cands) == 1:
+        return num_cands[0]
+    return None
 
 
 def _reflow_dioe_plain_text(texto: str) -> str:
@@ -969,7 +1004,7 @@ class ParanaCVScraper(BaseScraper):
         text_markdown = (
             await bytes_to_markdown(
                 pdf_bytes,
-                "application/pdf",
+                "application/pdf" if ext == ".pdf" else "application/octet-stream",
                 download_url,
                 self.http,
                 self.ocr,
@@ -1680,8 +1715,12 @@ class ParanaCVScraper(BaseScraper):
 
         # Hybrid DIOE acceleration for 2023+ Decretos, Resoluções, and Portarias
         # using a shared per-date unfiltered edition cache.
-        dioe_by_date_num: dict[tuple[str, str], tuple[str, str]] = {}
-        dioe_by_num: dict[str, tuple[str, str]] = {}
+        dioe_by_date_num: dict[tuple[str, str], list[tuple[str, str]]] = defaultdict(
+            list
+        )
+        dioe_by_num: dict[str, list[tuple[str, str]]] = defaultdict(list)
+        cc_dec_date_num_counts: Counter[tuple[str, str]] = Counter()
+        cc_dec_num_counts: Counter[str] = Counter()
         dioe_by_dan: dict[tuple[str, str, str, str], list[_DioeEntry]] = defaultdict(
             list
         )
@@ -1703,8 +1742,17 @@ class ParanaCVScraper(BaseScraper):
                                 if entry.kind != "Decreto":
                                     continue
                                 pair = (entry.eid, entry.proto)
-                                dioe_by_date_num[(iso_date, entry.num)] = pair
-                                dioe_by_num[entry.num] = pair
+                                dioe_by_date_num[(iso_date, entry.num)].append(pair)
+                                dioe_by_num[entry.num].append(pair)
+                        if dioe_by_date_num or dioe_by_num:
+                            for row in rows:
+                                dec_num = _extract_norm_number(row["title"])
+                                if dec_num is None:
+                                    continue
+                                cc_dec_num_counts[dec_num] += 1
+                                row_iso = _parse_iso_date(row.get("date"))
+                                if row_iso is not None:
+                                    cc_dec_date_num_counts[(row_iso, dec_num)] += 1
                     else:
                         for iso_date, entries in entries_by_date.items():
                             for entry in entries:
@@ -1752,11 +1800,15 @@ class ParanaCVScraper(BaseScraper):
                 and (dioe_by_date_num or dioe_by_num)
             ):
                 iso_date = _parse_iso_date(row.get("date"))
-                dioe_match = (
-                    dioe_by_date_num.get((iso_date, norm_num))
-                    if iso_date is not None
-                    else None
-                ) or dioe_by_num.get(norm_num)
+                dioe_match = _match_cc_decreto_to_dioe(
+                    row["title"],
+                    iso_date,
+                    norm_num,
+                    cc_dec_date_num_counts,
+                    cc_dec_num_counts,
+                    dioe_by_date_num,
+                    dioe_by_num,
+                )
                 if dioe_match is not None:
                     ref["_dioe_eid"], ref["_dioe_proto"] = dioe_match
             elif dioe_by_dan and row["id"] in parsed_cc_by_id:

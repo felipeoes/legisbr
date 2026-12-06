@@ -6,6 +6,7 @@ import logging
 import re
 from collections import defaultdict
 from collections.abc import AsyncIterator
+from contextvars import ContextVar
 from datetime import datetime
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urljoin, urlparse
@@ -21,13 +22,10 @@ from legisbr.core.convert import (
 from legisbr.core.document import Document
 from legisbr.core.images import _get_image_source
 from legisbr.core.query import SearchCapabilities
-from legisbr.core.scraper import (
-    DEFAULT_VALID_SITUATION,
-    BaseScraper,
-    _search_error_handler,
-)
+from legisbr.core.scraper import DEFAULT_VALID_SITUATION, BaseScraper
 
 logger = logging.getLogger(__name__)
+_in_bulk_scrape: ContextVar[bool] = ContextVar("_ce_in_bulk_scrape", default=False)
 
 _MD_BASE64_IMAGE_RE = re.compile(r"!\[[^\]]*\]\(data:image/[^;]+;base64,([^)]+)\)")
 _CEARA_DISCLAIMER_RE = re.compile(
@@ -125,9 +123,14 @@ class CearaAleceScraper(BaseScraper):
         return max(page_nums) if page_nums else 1
 
     def _use_full_history_scan(self) -> bool:
-        if _search_error_handler.get() is not None:
-            return False
-        return len(self.years) > 30
+        return _in_bulk_scrape.get() and len(self.years) > 30
+
+    async def _scrape(self, *args: Any, **kwargs: Any) -> None:
+        token = _in_bulk_scrape.set(True)
+        try:
+            await super()._scrape(*args, **kwargs)
+        finally:
+            _in_bulk_scrape.reset(token)
 
     async def _get_docs_links(
         self, norm_type: str, url: str, soup: BeautifulSoup | None = None
@@ -441,7 +444,9 @@ class CearaAleceScraper(BaseScraper):
         if year is None:
             return
         if norm_type in self.PAGINATED_TYPES:
-            if norm_type in self._loaded_categories or self._use_full_history_scan():
+            if (
+                norm_type in self._loaded_categories and year in self.years
+            ) or self._use_full_history_scan():
                 await self._ensure_paginated_category(norm_type, norm_type_id)
                 for ref in self._prefetched_docs.get(year, {}).get(norm_type, []):
                     yield {

@@ -9,7 +9,6 @@ from urllib.parse import urlencode
 
 from legisbr.core.convert import clean_markdown
 from legisbr.core.document import DocRef, Document, clean_title
-from legisbr.core.http import HttpError
 from legisbr.core.query import (
     Query,
     SearchCapabilities,
@@ -230,7 +229,7 @@ class SergipeLegsonScraper(BaseScraper):
         if response.status == 500:
             if "ObjectNotFoundException" in response.text:
                 raise ValueError(f"Sergipe act PDF missing in MinIO: {url}")
-            raise HttpError(url, 500, response.text[:200] or "Internal Server Error")
+            response = await self.http.request(url)
         payload = response.json()
         act = payload.get("data") if isinstance(payload, dict) else None
         if not isinstance(act, dict):

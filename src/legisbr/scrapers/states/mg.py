@@ -703,10 +703,13 @@ class MGAlmgScraper(BaseScraper):
     async def fetch(self, doc_info: dict) -> Document | None:
         """Get document data from a listing entry."""
         doc_info = dict(doc_info)
-        if doc_info.get("_from_csv") or doc_info.get("_direct_text_url"):
-            direct_url = str(
-                doc_info.get("_direct_text_url") or doc_info.get("document_url") or ""
-            )
+        raw_doc_url = str(doc_info.get("document_url") or "")
+        if (
+            doc_info.get("_from_csv")
+            or doc_info.get("_direct_text_url")
+            or "/legislacao-mineira/texto/" in raw_doc_url
+        ):
+            direct_url = str(doc_info.get("_direct_text_url") or raw_doc_url)
             if not direct_url:
                 raise ValueError("Missing Minas Gerais document link")
             text_links = [direct_url]
@@ -720,8 +723,10 @@ class MGAlmgScraper(BaseScraper):
                 "summary": doc_info.get("summary", ""),
                 "type": doc_type,
                 "origin": doc_info.get("origin", ""),
-                "situation": self._normalize_situation_value(
-                    str(doc_info.get("situation") or "")
+                "situation": (
+                    self._normalize_situation_value(str(doc_info["situation"]))
+                    if doc_info.get("situation")
+                    else self._infer_title_situation(title)
                 ),
                 "publication": doc_info.get("publication", ""),
                 "tags": doc_info.get("tags", ""),
@@ -790,20 +795,81 @@ class MGAlmgScraper(BaseScraper):
             doc_info.get("year", 0),
         )
 
+    async def _list_documents_html(
+        self, year: int, *, csv_error: Exception | None = None
+    ) -> AsyncIterator[dict]:
+        """Paginated HTML fallback when the Dados Abertos CSV endpoint is unavailable or empty."""
+        url = self._build_search_url(year, 1)
+        soup = (await self.http.request(url)).soup()
+        total_pages = self._extract_total_pages(soup)
+        if total_pages == 0 and csv_error is not None:
+            has_count_marker = (
+                soup.find(
+                    string=re.compile(r"artigo(?:s)?\s*encontrado(?:s)?", re.IGNORECASE)
+                )
+                is not None
+            )
+            if not has_count_marker:
+                raise csv_error
+
+        async def fetch_page(page: int) -> list[dict]:
+            return (
+                await self._get_docs_links(url, soup=soup)
+                if page == 1
+                else await self._get_docs_links(self._build_search_url(year, page))
+            )
+
+        async for ref in self.paginate(fetch_page, total_pages):
+            yield {
+                "year": year,
+                "situation": self._infer_title_situation(ref.get("title", "")),
+                **ref,
+                "title": clean_title(ref["title"]),
+                "document_url": urljoin(self.base_url, ref["_html_link"]),
+            }
+
     async def list_documents(self, year: int) -> AsyncIterator[dict]:
         url = _CSV_DOWNLOAD_URL.format(year=year)
-        response = await self.http.request(url)
-        csv_text = response.text.lstrip("\ufeff")
-        if not csv_text.strip():
+        csv_error: Exception | None = None
+        yielded_csv = 0
+        fallback_reason = ""
+        try:
+            response = await self.http.request(url)
+            if response.status == 404:
+                fallback_reason = "HTTP 404"
+            else:
+                csv_text = response.text.lstrip("\ufeff")
+                if not csv_text.strip():
+                    fallback_reason = "empty response"
+                else:
+                    reader = csv.DictReader(io.StringIO(csv_text))
+                    fieldnames = set(reader.fieldnames or ())
+                    if not {"Tipo", "Numero", "Ano"}.issubset(fieldnames):
+                        raise ValueError(f"Malformed ALMG CSV for year {year}")
+                    for row in reader:
+                        ref = self._parse_csv_row(row, year)
+                        if ref is not None:
+                            yielded_csv += 1
+                            yield ref
+                    if yielded_csv == 0:
+                        fallback_reason = "0 rows"
+        except Exception as exc:
+            if yielded_csv > 0:
+                raise
+            csv_error = exc
+            fallback_reason = str(exc) or type(exc).__name__
+
+        if yielded_csv > 0:
             return
-        reader = csv.DictReader(io.StringIO(csv_text))
-        fieldnames = set(reader.fieldnames or ())
-        if not {"Tipo", "Numero", "Ano"}.issubset(fieldnames):
-            raise ValueError(f"Malformed ALMG CSV for year {year}")
-        for row in reader:
-            ref = self._parse_csv_row(row, year)
-            if ref is not None:
-                yield ref
+
+        logger.warning(
+            "MINAS_GERAIS: Dados Abertos CSV unavailable for year=%s (%s); "
+            "falling back to HTML listing",
+            year,
+            fallback_reason or "0 rows",
+        )
+        async for ref in self._list_documents_html(year, csv_error=csv_error):
+            yield ref
 
     @staticmethod
     def _infer_year(ref: dict) -> int:

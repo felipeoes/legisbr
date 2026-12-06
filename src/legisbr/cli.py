@@ -332,7 +332,7 @@ async def run_scraper(
 ) -> bool:
     from legisbr.core.http import HttpClient
     from legisbr.core.images import ImageCache
-    from legisbr.core.pdf import shutdown_pdf_pool
+    from legisbr.core.pdf import _resolve_runner, active_pdf_runner, shutdown_pdf_pool
     from legisbr.core.proxy import ProxyService
     from legisbr.core.store import Store
 
@@ -382,9 +382,14 @@ async def run_scraper(
             pdf_executor=pdf_executor,
             pdf_workers=pdf_workers,
         )
-        async with scraper:
-            result = await scraper.run(types=getattr(args, "types", None))
-            total = sum(row["documents"] for row in await store.summary())
+        runner = _resolve_runner(pdf_executor, pdf_workers)
+        pdf_token = active_pdf_runner.set(runner)
+        try:
+            async with scraper:
+                result = await scraper.run(types=getattr(args, "types", None))
+                total = sum(row["documents"] for row in await store.summary())
+        finally:
+            active_pdf_runner.reset(pdf_token)
         print(
             f"{name}: {result.docs} saved, {result.skipped} skipped, {result.errors} errors; {total} total"
         )
@@ -443,8 +448,11 @@ async def run_in_processes(
         # Most needs_ocr scrapers make 0–5 LLM calls per year; dividing by all
         # ocr_jobs (up to 17) crushed heavy OCR runs like RO/ES/SE/DF down to 4
         # slots for their entire runtime. Cap the divisor at 2 so two concurrent
-        # heavy OCR scrapers share base_llm cleanly without starving singletons.
-        scaled_llm_concurrency = max(4, base_llm // min(ocr_jobs, 2))
+        # heavy OCR scrapers share base_llm cleanly without starving singletons,
+        # while never raising an explicit low base_llm (1–3) above its configured cap.
+        scaled_llm_concurrency = max(
+            1, min(base_llm, max(4, base_llm // min(ocr_jobs, 2)))
+        )
     extra = [
         *(("--year", str(args.year)) if args.year is not None else ()),
         *(

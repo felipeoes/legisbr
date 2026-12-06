@@ -87,7 +87,7 @@ class RSAlrsScraper(BaseScraper):
         return None
 
     @staticmethod
-    def _extract_cookie_header(headers: Any) -> str:
+    def _extract_cookies(headers: Any) -> dict[str, str]:
         raw_values: list[str] = []
         if hasattr(headers, "getall"):
             raw_values.extend(str(v) for v in headers.getall("Set-Cookie", []))
@@ -98,12 +98,19 @@ class RSAlrsScraper(BaseScraper):
                         raw_values.extend(str(v) for v in val)
                     elif val:
                         raw_values.append(str(val))
-        pairs = [
-            part
-            for raw in raw_values
-            if (part := raw.split(";", 1)[0].strip()) and "=" in part
-        ]
-        return "; ".join(pairs)
+        cookies: dict[str, str] = {}
+        for raw in raw_values:
+            part = raw.split(";", 1)[0].strip()
+            name, sep, value = part.partition("=")
+            if sep and name.strip():
+                cookies[name.strip()] = value.strip()
+        return cookies
+
+    @classmethod
+    def _extract_cookie_header(cls, headers: Any) -> str:
+        return "; ".join(
+            f"{name}={value}" for name, value in cls._extract_cookies(headers).items()
+        )
 
     async def _get_docs_links(
         self,
@@ -277,18 +284,29 @@ class RSAlrsScraper(BaseScraper):
                 allow_redirects=False,
                 ok_statuses=(200, 301, 302, 303, 307, 308),
             )
-            session_headers: dict[str, str] | None = None
+            cookies = self._extract_cookies(response.headers)
             if response.status in _REDIRECT_STATUSES:
                 location = self._get_header(response.headers, "location")
                 if location:
-                    cookie_header = self._extract_cookie_header(response.headers)
-                    if cookie_header:
-                        session_headers = {"Cookie": cookie_header}
                     page1_url = urljoin(response.url, location)
                     req_kwargs: dict[str, Any] = (
-                        {"headers": session_headers} if session_headers else {}
+                        {
+                            "headers": {
+                                "Cookie": "; ".join(
+                                    f"{k}={v}" for k, v in cookies.items()
+                                )
+                            }
+                        }
+                        if cookies
+                        else {}
                     )
                     response = await self.http.request(page1_url, **req_kwargs)
+                    cookies.update(self._extract_cookies(response.headers))
+            session_headers: dict[str, str] | None = (
+                {"Cookie": "; ".join(f"{k}={v}" for k, v in cookies.items())}
+                if cookies
+                else None
+            )
             soup = response.soup()
             pages = 1
             last = soup.find("img", alt="Última Página")

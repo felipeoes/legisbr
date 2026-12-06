@@ -265,7 +265,12 @@ class BaseScraper:
                         async for ref in refs:
                             await queue.put(ref)
                 except Exception as exc:
-                    await self.error({"year": year, "type": name}, exc)
+                    error_ref: DocRef = {"year": year, "type": name}
+                    search_handler = _search_error_handler.get()
+                    if search_handler is not None:
+                        await search_handler(error_ref, exc)
+                    else:
+                        await self.error(error_ref, exc)
             except asyncio.CancelledError:
                 raise
             except BaseException as exc:
@@ -315,7 +320,12 @@ class BaseScraper:
                     async for ref in refs:
                         yield ref
             except Exception as exc:
-                await self.error({"year": year, "type": name}, exc)
+                error_ref: DocRef = {"year": year, "type": name}
+                search_handler = _search_error_handler.get()
+                if search_handler is not None:
+                    await search_handler(error_ref, exc)
+                else:
+                    await self.error(error_ref, exc)
 
     async def list_type(
         self, year: int | None, name: str, value: Any
@@ -660,7 +670,12 @@ class BaseScraper:
                         async for ref in refs:
                             yield ref
                 except Exception as exc:
-                    await self.error({"year": year, "type": name}, exc)
+                    error_ref: DocRef = {"year": year, "type": name}
+                    search_handler = _search_error_handler.get()
+                    if search_handler is not None:
+                        await search_handler(error_ref, exc)
+                    else:
+                        await self.error(error_ref, exc)
             return
         async with aclosing(self.list_documents(year)) as refs:
             async for ref in refs:

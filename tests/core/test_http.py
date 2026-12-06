@@ -1083,11 +1083,15 @@ async def test_socket_timeouts_direct_vs_proxy():
 
     await http.request("https://example.org/1", timeout=120)
     await http.request("https://example.org/2", timeout=10)
+    await http.request("https://example.org/3", timeout=300)
     assert seen_timeouts[0] == aiohttp.ClientTimeout(
         total=120, sock_connect=15.0, sock_read=45.0
     )
     assert seen_timeouts[1] == aiohttp.ClientTimeout(
         total=10, sock_connect=10, sock_read=10
+    )
+    assert seen_timeouts[2] == aiohttp.ClientTimeout(
+        total=300, sock_connect=15.0, sock_read=300.0
     )
 
 
@@ -1732,3 +1736,43 @@ async def test_proxied_429_suspends_only_proxy_and_never_touches_host_cooldowns(
     remaining_c = service2._resting["http://c:3"] - time.monotonic()
     assert 20.0 < remaining_c <= 30.5
     assert http2._host_cooldowns == {}
+
+
+async def test_set_host_rps_clears_aimd_cooldown_and_never_ramps_past_override(
+    monkeypatch,
+):
+    import legisbr.core.http as module
+
+    clock = 100.0
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock)
+    monkeypatch.setattr(module.random, "uniform", lambda a, b: 0.0)
+
+    http = HttpClient(rps=10.0, max_retries=1)
+    http._ensure_session = AsyncMock(return_value=_session())
+
+    # Trigger 429 on api.test so AIMD records base_rps=10.0 and drops to 6.0.
+    http._record_429(
+        "api.test", http._direct_limiter("https://api.test/1"), clock, None
+    )
+    assert "api.test" in http._host_cooldowns
+    assert http._host_cooldowns["api.test"].base_rps == pytest.approx(10.0)
+    assert http._direct_limiter(
+        "https://api.test/1"
+    ).requests_per_second == pytest.approx(6.0)
+
+    # Explicit set_host_rps() override clears stale AIMD cooldown state.
+    http.set_host_rps("  API.TEST ", 2.0)
+    assert "api.test" not in http._host_cooldowns
+    assert http._direct_limiter(
+        "https://api.test/1"
+    ).requests_per_second == pytest.approx(2.0)
+
+    # Subsequent OK responses must never ramp the limiter back toward old base_rps=10.0.
+    clock = 200.0
+    for _ in range(120):
+        await http.request("https://api.test/ok")
+        clock += 1.0
+    assert http._direct_limiter(
+        "https://api.test/ok"
+    ).requests_per_second == pytest.approx(2.0)
+    assert "api.test" not in http._host_cooldowns

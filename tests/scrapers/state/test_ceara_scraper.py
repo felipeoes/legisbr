@@ -564,7 +564,9 @@ class TestCearaRegressions:
         assert "texto=2024" in search_urls[0]
 
     async def test_full_history_paginated_stops_early_and_caches_per_category(self):
-        scraper = make_scraper(CearaAleceScraper, years=range(1990, 2025))
+        from legisbr.core.document import Document
+        from legisbr.core.sink import NullSink
+
         p1 = (
             "<html><body><table><tr><th>Nr</th></tr>"
             "<tr><td>0001/2024</td><td>2024-01-01</td><td>A</td>"
@@ -580,28 +582,124 @@ class TestCearaRegressions:
             '<td>Ok</td><td>Ok</td><td><a href="https://www.al.ce.gov.br/doc/89">Ver</a></td></tr>'
             "</table></body></html>"
         )
-        requested: list[str] = []
 
-        async def fake_request(url: str, **_kw):
-            requested.append(url)
+        async def _fake_fetch(ref: dict) -> Document:
+            return Document(
+                year=int(ref["year"]),
+                title=ref["title"],
+                type=ref["type"],
+                situation=ref["situation"],
+                summary=ref.get("summary", ""),
+                document_url=ref["document_url"],
+                text_markdown=_TEXT,
+            )
+
+        # (a) run() with >30 years uses the descending full-catalog scan and caches across all years.
+        scraper_run = make_scraper(
+            CearaAleceScraper, years=range(1990, 2025), store=NullSink()
+        )
+        requested_run: list[str] = []
+
+        async def fake_request_run(url: str, **_kw):
+            requested_run.append(url)
             if "page=1" in url:
                 return make_mock_response(p1)
             if "page=2" in url:
                 return make_mock_response(p2)
             raise AssertionError(f"Should have stopped before fetching {url}")
 
-        scraper.http.request = AsyncMock(side_effect=fake_request)
-        refs_2024 = [
-            r async for r in scraper.list_type(2024, "Ato Normativo", "ato-normativo")
+        scraper_run.http.request = AsyncMock(side_effect=fake_request_run)
+        scraper_run.fetch = AsyncMock(side_effect=_fake_fetch)
+        result = await scraper_run.run(types=["Ato Normativo"])
+        assert result.docs == 1
+        assert result.errors == 0
+        # Page 3 never requested; remaining 34 years served entirely from cache.
+        assert len(requested_run) == 2
+        assert all("texto=" not in u for u in requested_run)
+
+        # (b) stream() with >30 years also uses the descending full-catalog cache.
+        scraper_stream = make_scraper(
+            CearaAleceScraper, years=range(1990, 2025), store=NullSink()
+        )
+        requested_stream: list[str] = []
+
+        async def fake_request_stream(url: str, **_kw):
+            requested_stream.append(url)
+            if "page=1" in url:
+                return make_mock_response(p1)
+            if "page=2" in url:
+                return make_mock_response(p2)
+            raise AssertionError(f"Should have stopped before fetching {url}")
+
+        scraper_stream.http.request = AsyncMock(side_effect=fake_request_stream)
+        scraper_stream.fetch = AsyncMock(side_effect=_fake_fetch)
+        async with scraper_stream.stream(types=["Ato Normativo"]) as docs:
+            streamed = [doc async for doc in docs]
+        assert len(streamed) == 1
+        assert len(requested_stream) == 2
+        assert all("texto=" not in u for u in requested_stream)
+
+    async def test_list_refs_and_direct_list_type_use_fast_texto_query_even_with_full_years(
+        self, monkeypatch
+    ):
+        from legisbr.client import AsyncClient
+        from legisbr.registry import get_spec
+
+        page_html = (
+            "<html><body><table><tr><th>Nr</th></tr>"
+            "<tr><td>0001/2024</td><td>2024-01-01</td><td>Ementa 2024</td>"
+            '<td>Ok</td><td>Ok</td><td><a href="https://www.al.ce.gov.br/doc/24">Ver</a></td></tr>'
+            "<tr><td>0009/2025</td><td>2025-01-01</td><td>Menciona 2024</td>"
+            '<td>Ok</td><td>Ok</td><td><a href="https://www.al.ce.gov.br/doc/25">Ver</a></td></tr>'
+            "</table></body></html>"
+        )
+
+        # Direct list_type() on a full-history scraper (>30 years) uses fast ?texto=2024.
+        full_scraper = make_scraper(CearaAleceScraper, years=range(1968, 2027))
+        direct_urls: list[str] = []
+
+        async def fake_direct(url: str, **_kw):
+            direct_urls.append(url)
+            return make_mock_response(page_html)
+
+        full_scraper.http.request = AsyncMock(side_effect=fake_direct)
+        direct_refs = [
+            r
+            async for r in full_scraper.list_type(
+                2024, "Ato Normativo", "ato-normativo"
+            )
         ]
-        refs_2023 = [
-            r async for r in scraper.list_type(2023, "Ato Normativo", "ato-normativo")
+        assert [r["document_url"] for r in direct_refs] == [
+            "https://www.al.ce.gov.br/doc/24"
         ]
-        assert len(refs_2024) == 1
-        assert refs_2023 == []
-        # Page 3 never requested; second call served entirely from cache.
-        assert len(requested) == 2
-        assert all("texto=" not in u for u in requested)
+        assert len(direct_urls) == 1
+        assert "texto=2024" in direct_urls[0]
+
+        # client.list_refs("ce", year=2024) constructs default spec.years (>30 years)
+        # and must also use fast ?texto=2024 rather than scanning the full catalog.
+        client_urls: list[str] = []
+
+        async def fake_client_req(url: str, **_kw):
+            client_urls.append(url)
+            return make_mock_response(page_html)
+
+        async with AsyncClient() as client:
+            ce_http = client._get_http_client(get_spec("ce"))
+            monkeypatch.setattr(
+                ce_http, "request", AsyncMock(side_effect=fake_client_req)
+            )
+            listed = [
+                ref
+                async for ref in client.list_refs(
+                    "ce", year=2024, types=["Ato Normativo"]
+                )
+            ]
+
+        assert len(listed) == 1
+        assert listed[0].url == "https://www.al.ce.gov.br/doc/24"
+        assert len(client_urls) == 1
+        assert "categoria=ato-normativo" in client_urls[0]
+        assert "texto=2024" in client_urls[0]
 
     async def test_static_and_lei_ordinaria_indexes_load_lazily_once_under_concurrency(
         self,

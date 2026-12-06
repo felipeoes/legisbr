@@ -1082,3 +1082,161 @@ async def test_async_client_get_blank_number_uses_limit_one(monkeypatch):
         doc = await client.get("blanknum", year=2024, number="   ")
         assert doc.year == 2024
         assert seen_limits == [1]
+
+
+async def test_async_client_ocr_dpi_default_low_memory_thread_ocr_and_aclosing(
+    monkeypatch,
+):
+    import io
+    from contextlib import aclosing
+
+    import pypdf
+    from pydantic_ai.messages import ModelResponse, TextPart
+    from pydantic_ai.models.function import FunctionModel
+
+    from legisbr.core import pdf as pdf_mod
+    from legisbr.core.ocr import OCR
+
+    # Default AsyncClient._ocr_dpi matches OCR's 120 DPI default (same as low_memory).
+    assert AsyncClient()._ocr_dpi == 120
+    assert AsyncClient(low_memory=True)._ocr_dpi == 120
+
+    # 1. Early break / aclose on list_refs() (both list_type and list_documents) and
+    # search_refs() deterministically runs inner generator finally blocks immediately.
+    closed: list[str] = []
+
+    class ClosingTypedScraper(BaseScraper):
+        name = "CLOSING_TYPED"
+        base_url = "https://closing.example"
+        types = {"Lei": "lei"}
+
+        async def list_type(self, year, name, value):
+            try:
+                for i in range(10):
+                    yield {
+                        "year": year,
+                        "type": name,
+                        "title": f"Lei {i}",
+                        "document_url": f"https://closing.example/{i}",
+                    }
+            finally:
+                closed.append("list_type")
+
+        async def fetch(self, ref):
+            return document(
+                title=ref["title"],
+                year=ref["year"],
+                document_url=ref["document_url"],
+            )
+
+    class ClosingDocsScraper(BaseScraper):
+        name = "CLOSING_DOCS"
+        base_url = "https://closing.example"
+
+        async def list_documents(self, year):
+            try:
+                for i in range(10):
+                    yield {
+                        "year": year,
+                        "type": "Lei",
+                        "title": f"Doc {i}",
+                        "document_url": f"https://closing.example/d/{i}",
+                    }
+            finally:
+                closed.append("list_documents")
+
+        async def search_refs(self, query, *, strict_native=False, on_error=None):
+            try:
+                for i in range(10):
+                    yield {
+                        "year": 2024,
+                        "type": "Lei",
+                        "title": f"Search {i}",
+                        "document_url": f"https://closing.example/s/{i}",
+                    }
+            finally:
+                closed.append("search_refs")
+
+        async def fetch(self, ref):
+            return document(
+                title=ref["title"],
+                year=ref["year"],
+                document_url=ref["document_url"],
+            )
+
+    typed_spec = _make_fake_spec(
+        ClosingTypedScraper, code="cltyped", name="CLOSING_TYPED"
+    )
+    docs_spec = _make_fake_spec(ClosingDocsScraper, code="cldocs", name="CLOSING_DOCS")
+
+    # 2. AsyncClient(low_memory=True) with OCR must NEVER spawn ProcessPoolExecutor.
+    writer = pypdf.PdfWriter()
+    writer.add_blank_page(width=595, height=842)
+    buf = io.BytesIO()
+    writer.write(buf)
+    sample_pdf = buf.getvalue()
+
+    class LowMemOcrScraper(BaseScraper):
+        name = "LOWMEM_OCR"
+        base_url = "https://ocr.example"
+
+        async def fetch(self, ref):
+            assert self.ocr is not None
+            md = await self.ocr.pdf(sample_pdf)
+            return document(
+                year=2024,
+                title=ref["title"],
+                document_url=ref["document_url"],
+                text_markdown=md,
+            )
+
+    ocr_spec = _make_fake_spec(
+        LowMemOcrScraper, code="lmocr", name="LOWMEM_OCR", needs_ocr=True
+    )
+    specs = {"cltyped": typed_spec, "cldocs": docs_spec, "lmocr": ocr_spec}
+    monkeypatch.setattr("legisbr.client.get_spec", lambda name: specs[str(name)])
+
+    async def real_run_pdf_task(
+        function, *args, executor="auto", max_workers=None, **kwargs
+    ):
+        runner = pdf_mod._resolve_runner(executor, max_workers)
+        return await runner.run(function, *args, **kwargs)
+
+    def fail_process_pool(*args, **kwargs):
+        raise AssertionError(
+            "ProcessPoolExecutor must not be spawned under low_memory=True"
+        )
+
+    monkeypatch.setattr(pdf_mod, "run_pdf_task", real_run_pdf_task)
+    monkeypatch.setattr(pdf_mod, "ProcessPoolExecutor", fail_process_pool)
+
+    ocr = OCR("test", batch_size=1, concurrency=2)
+
+    async def respond(messages, info):
+        return ModelResponse(
+            parts=[TextPart("Art. 1º Texto OCR em cliente low_memory sem processos.")]
+        )
+
+    with ocr.agent.override(model=FunctionModel(respond)):
+        async with AsyncClient(low_memory=True, ocr=ocr) as client:
+            async with aclosing(client.list_refs("cltyped", year=2024)) as gen:
+                first = await anext(gen)
+                assert first.title == "Lei 0"
+            assert closed == ["list_type"]
+
+            async with aclosing(client.list_refs("cldocs", year=2024)) as gen:
+                first = await anext(gen)
+                assert first.title == "Doc 0"
+            assert closed == ["list_type", "list_documents"]
+
+            async with aclosing(client.search_refs("cldocs", year=2024)) as gen:
+                first = await anext(gen)
+                assert first.title == "Search 0"
+            assert closed == ["list_type", "list_documents", "search_refs"]
+
+            doc = await client.fetch_ref(
+                "lmocr",
+                {"title": "Lei OCR", "document_url": "https://ocr.example/1.pdf"},
+            )
+            assert "low_memory" in doc.text_markdown
+            assert doc.raw is None

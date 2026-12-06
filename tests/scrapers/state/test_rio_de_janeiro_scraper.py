@@ -361,6 +361,11 @@ class TestListType:
                 )
             ],
         )
+        exp_2007_b_empty = _make_ano_expanded_html(
+            "LeiOrdAnoInt",
+            "b24a2da5a077847c032564f4005d4bf2",
+            [],
+        )
         exp_1968 = _make_ano_expanded_html(
             "LeiOrdAnoInt",
             "b24a2da5a077847c032564f4005d4bf2",
@@ -380,6 +385,7 @@ class TestListType:
             make_mock_response(exp_2012),
             make_mock_response(exp_2007_a),
             make_mock_response(exp_2007_b),
+            make_mock_response(exp_2007_b_empty),
             make_mock_response(exp_1968),
         ]
 
@@ -405,7 +411,8 @@ class TestListType:
         # Missing year (0 entries in *AnoInt) makes zero additional HTTP requests.
         refs_1970 = [r async for r in scraper.list_type(1970, "Lei Ordinária", spec)]
         assert refs_1970 == []
-        assert scraper.http.request.await_count == 5
+        # 1 index + 1 (2012) + 1 (2007 pos 20) + 2 (2007 trailing pos 54 + empty end) + 1 (1968)
+        assert scraper.http.request.await_count == 6
 
     async def test_two_digit_emenda_category_95_maps_to_1995(self):
         scraper = _make_scraper()
@@ -428,6 +435,110 @@ class TestListType:
         assert refs[0]["document_url"].endswith(
             f"/{spec['int_view_unid']}/90483e91e0544068032566f00079e64e"
         )
+
+    async def test_parse_category_year_maps_00_to_2000_and_rejects_single_zero(self):
+        assert RJAlerjScraper._parse_category_year("00") == 2000
+        assert RJAlerjScraper._parse_category_year("07") == 2007
+        assert RJAlerjScraper._parse_category_year("49") == 2049
+        assert RJAlerjScraper._parse_category_year("50") == 1950
+        assert RJAlerjScraper._parse_category_year("95") == 1995
+        assert RJAlerjScraper._parse_category_year("7") == 2007
+        assert RJAlerjScraper._parse_category_year("0") is None
+        assert RJAlerjScraper._parse_category_year("0000") is None
+        assert RJAlerjScraper._parse_category_year("1968") == 1968
+
+        scraper = _make_scraper()
+        spec = TYPES["Emenda Constitucional"]
+        idx_html = _make_ano_index_html("EmendaAnoInt", [("00", "24"), ("1999", "25")])
+        exp_2000 = _make_ano_expanded_html(
+            "EmendaAnoInt",
+            "76a8aa46cc9c8b6f03256500004a1ca3",
+            [
+                (
+                    "11112222333344445555666677778888",
+                    "15",
+                    "01/06/00",
+                    "",
+                    "Emenda 15/00",
+                )
+            ],
+            next_category=("1999", "25"),
+        )
+        scraper.http.request.side_effect = [
+            make_mock_response(idx_html),
+            make_mock_response(exp_2000),
+        ]
+        refs = [r async for r in scraper.list_type(2000, "Emenda Constitucional", spec)]
+        assert [(r["title"], r["year"], r["date"]) for r in refs] == [
+            ("Emenda Constitucional 15/2000", 2000, "2000")
+        ]
+
+    async def test_multipage_category_continues_when_raw_doc_rows_below_count(self):
+        """Domino header rows can reduce raw_doc_rows below Count without hitting next category; must not truncate."""
+        import base64
+        import urllib.parse
+
+        spec = TYPES["Lei Ordinária"]
+        idx_html = _make_ano_index_html("LeiOrdAnoInt", [("2023", "4")])
+        # Count is 10, but page 1 only has 2 doc rows (simulating header rows consuming Count slots)
+        # and hit_next_category is False -> must keep paging to page 2!
+        page1 = _make_ano_expanded_html(
+            "LeiOrdAnoInt",
+            "b24a2da5a077847c032564f4005d4bf2",
+            [
+                (
+                    "unid0000000000000000000000000101",
+                    "101",
+                    "10/05/2023",
+                    "Gov",
+                    "Doc 101",
+                ),
+                (
+                    "unid0000000000000000000000000102",
+                    "102",
+                    "11/05/2023",
+                    "Gov",
+                    "Doc 102",
+                ),
+            ],
+        )
+        page2 = _make_ano_expanded_html(
+            "LeiOrdAnoInt",
+            "b24a2da5a077847c032564f4005d4bf2",
+            [
+                (
+                    "unid0000000000000000000000000103",
+                    "103",
+                    "12/05/2023",
+                    "Gov",
+                    "Doc 103",
+                ),
+            ],
+            next_category=("2022", "5"),
+        )
+        scraper = _make_scraper()
+        scraper.params = {"OpenForm": "", "Start": 1, "Count": 10}
+        scraper.http.request.side_effect = [
+            make_mock_response(idx_html),
+            make_mock_response(page1),
+            make_mock_response(page2),
+        ]
+
+        refs = [ref async for ref in scraper.list_type(2023, "Lei Ordinária", spec)]
+        assert [r["title"] for r in refs] == [
+            "Lei Ordinária 101/2023",
+            "Lei Ordinária 102/2023",
+            "Lei Ordinária 103/2023",
+        ]
+        assert scraper.http.request.await_count == 3
+        # Verify page 2 requested Start=4.3 (1 + raw_doc_rows=2)
+        second_page_url = scraper.http.request.await_args_list[2].args[0]
+        decoded = base64.b64decode(
+            urllib.parse.parse_qs(urllib.parse.urlsplit(second_page_url).query)["url"][
+                0
+            ]
+        ).decode("utf-8")
+        assert "Start=4.3&" in decoded
 
 
 class TestFetch:

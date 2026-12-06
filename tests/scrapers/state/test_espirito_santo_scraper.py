@@ -1143,3 +1143,66 @@ class TestConslegisHybrid:
             result = await scraper2.run()
             assert result.docs == 1
             assert result.errors == 1
+
+    async def test_lei_delegada_deduplicated_between_ales_and_conslegis(self):
+        """ALES and Conslegis Lei Delegada acts deduplicate while keeping Conslegis-only extras."""
+        assert "Year start (earliest on source): 1947" in (ESAlesScraper.__doc__ or "")
+        scraper = _make_scraper()
+        ales_html = (
+            b"<html><body>"
+            b'<input type="hidden" id="__VIEWSTATE" value="vs1" />'
+            b'<input type="hidden" id="__EVENTVALIDATION" value="ev1" />'
+            b'<div class="kt-portlet__body">'
+            b'  <div class="kt-widget5__item">'
+            b'    <a class="kt-widget5__title">Lei Delegada\n001/2015</a>'
+            b'    <a class="kt-widget5__desc">Lei Delegada presente na ALES.</a>'
+            b'    <div class="kt-widget5__info"><span class="kt-font-info">10/01/2015</span><span class="kt-font-info">Em Vigor</span></div>'
+            b'    <a class="btn btn-label-info" href="/Arquivo/Documents/legislacao/html/LD001.html">Texto</a>'
+            b"  </div>"
+            b"</div>"
+            b'<a id="ContentPlaceHolder1_lbNext" class="aspNetDisabled" href="#">Pr\xc3\xb3xima</a>'
+            b"</body></html>"
+        )
+
+        async def route(url: str, **kwargs):
+            if "www3.al.es.gov.br" in url:
+                return make_mock_response(ales_html)
+            if kwargs["json"]["tipoAtoNormativo"] == 4:
+                return make_mock_json_response(
+                    [
+                        # Duplicate of ALES Lei Delegada 001/2015 -> must be skipped!
+                        _make_conslegis_item(
+                            "00000001/2015",
+                            "LEI DELEGADA",
+                            descricao="Lei Delegada presente na ALES.",
+                        ),
+                        # Missing from ALES -> must be yielded!
+                        _make_conslegis_item(
+                            "00000002/2015",
+                            "LEI DELEGADA",
+                            descricao="Lei Delegada apenas no Conslegis.",
+                        ),
+                    ]
+                )
+            return make_mock_response("", status=404)
+
+        scraper.http.request = AsyncMock(side_effect=route)
+
+        refs = [ref async for ref in scraper.list_documents(2015)]
+        ld_refs = [r for r in refs if r["type"] == "Lei Delegada"]
+        assert len(ld_refs) == 2
+        assert "LD001.html" in ld_refs[0]["document_url"]
+        assert ld_refs[1]["_conslegis"] is True
+        assert "2/2015" in ld_refs[1]["title"]
+
+        # Same deduplication holds under native search_refs()
+        search_refs = [
+            ref
+            async for ref in scraper.search_refs(
+                Query(years=2015, type="Lei Delegada"), strict_native=True
+            )
+        ]
+        assert len(search_refs) == 2
+        assert "LD001.html" in search_refs[0]["document_url"]
+        assert search_refs[1]["_conslegis"] is True
+        assert "2/2015" in search_refs[1]["title"]

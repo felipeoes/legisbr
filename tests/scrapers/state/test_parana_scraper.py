@@ -862,6 +862,87 @@ class TestAlepHybrid:
         assert doc5.raw == pdf_bytes
         assert doc5.raw_ext == ".pdf"
 
+    async def test_fetch_alep_handles_non_pdf_docx_and_html_attachments(self):
+        import io
+        import zipfile
+
+        # 1. Valid DOCX payload returned by ALEP imprimir/{codigo}
+        paragraph = (
+            "LEI ESTADUAL N. 22.300/2025 Art. 1 Dispoe sobre normas estaduais "
+            "de organizacao administrativa do Estado do Parana em formato Word."
+        )
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr(
+                "[Content_Types].xml",
+                '<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                '<Default Extension="xml" ContentType="application/xml"/>'
+                '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+                "</Types>",
+            )
+            zf.writestr(
+                "_rels/.rels",
+                '<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>'
+                "</Relationships>",
+            )
+            zf.writestr(
+                "word/document.xml",
+                f'<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                f"<w:body><w:p><w:r><w:t>{paragraph}</w:t></w:r></w:p></w:body></w:document>",
+            )
+        docx_bytes = buf.getvalue()
+        docx_b64 = base64.b64encode(docx_bytes).decode()
+
+        scraper_docx = _make_scraper()
+
+        async def route_docx(url: str, **kwargs):
+            if url.endswith("/norma-legal/63100"):
+                return make_mock_json_response(
+                    {
+                        "sucesso": True,
+                        "valor": {"codigo": 63100, "nomeArquivo": "22300.docx"},
+                    }
+                )
+            assert url.endswith("/norma-legal/imprimir/63100")
+            return make_mock_json_response({"sucesso": True, "arquivo": docx_b64})
+
+        scraper_docx.http.request = AsyncMock(side_effect=route_docx)
+        doc_docx = await scraper_docx.fetch({**TestFetch.REF, "_alep_codigo": "63100"})
+        assert doc_docx.raw == docx_bytes
+        assert doc_docx.raw_ext == ".docx"
+        assert "22.300/2025" in doc_docx.text_markdown
+        assert "formato Word" in doc_docx.text_markdown
+
+        # 2. Valid HTML payload returned by ALEP imprimir/{codigo}
+        html_bytes = (
+            "<!DOCTYPE html><html><body><h1>LEI Nº 22.301/2025</h1>"
+            "<p>Art. 1º Dispõe sobre a transparência legislativa no Estado do Paraná em formato HTML.</p>"
+            "</body></html>"
+        ).encode("utf-8")
+        html_b64 = base64.b64encode(html_bytes).decode()
+
+        scraper_html = _make_scraper()
+
+        async def route_html(url: str, **kwargs):
+            if url.endswith("/norma-legal/63101"):
+                return make_mock_json_response(
+                    {
+                        "sucesso": True,
+                        "valor": {"codigo": 63101, "nomeArquivo": "22301.html"},
+                    }
+                )
+            assert url.endswith("/norma-legal/imprimir/63101")
+            return make_mock_json_response({"sucesso": True, "arquivo": html_b64})
+
+        scraper_html.http.request = AsyncMock(side_effect=route_html)
+        doc_html = await scraper_html.fetch({**TestFetch.REF, "_alep_codigo": "63101"})
+        assert doc_html.raw == html_bytes
+        assert doc_html.raw_ext == ".html"
+        assert "22.301/2025" in doc_html.text_markdown
+        assert "formato HTML" in doc_html.text_markdown
+
 
 class TestDioeHybridAndConcurrency:
     @staticmethod
@@ -1587,3 +1668,140 @@ class TestDioeHybridAndConcurrency:
         ]
         assert refs == []
         assert len(fake_http.calls) == 1
+
+    async def test_dioe_decreto_filters_retificacao_multi_act_and_enforces_strict_uniqueness(
+        self,
+    ):
+        """Decreto DIOE matching rejects retificação/multi-act entries, CC non-canonical markers, and any collision."""
+        scraper = _make_scraper()
+        cc_html = self._make_decreto_cc_html(
+            [
+                # 1. Clean 1-to-1 match on 2025-01-10 -> MUST attach
+                (1101, "Decreto 9001 - 10 de janeiro de 2025", "10/01/2025"),
+                # 2. DIOE has Decreto nº 9002 - Retificação -> rejected in _parse_dioe_entry
+                (1102, "Decreto 9002 - 10 de janeiro de 2025", "10/01/2025"),
+                # 3. DIOE has Decreto nº 9003 (Republicado) -> rejected
+                (1103, "Decreto 9003 - 10 de janeiro de 2025", "10/01/2025"),
+                # 4. DIOE has Decreto nº 9004 - Errata -> rejected
+                (1104, "Decreto 9004 - 10 de janeiro de 2025", "10/01/2025"),
+                # 5. DIOE has multi-act bundle "Decreto nº 9005 e 9006" -> rejected
+                (1105, "Decreto 9005 - 10 de janeiro de 2025", "10/01/2025"),
+                # 6. CC row with Republicado / Não publicado / Retificado / Errata markers -> fallback to CC
+                (
+                    1106,
+                    "Decreto 9007 (Republicado) - 10 de janeiro de 2025",
+                    "10/01/2025",
+                ),
+                (
+                    1107,
+                    "Decreto 9008 (Não publicado) - 10 de janeiro de 2025",
+                    "10/01/2025",
+                ),
+                (
+                    1108,
+                    "Decreto 9009 (Retificado) - 10 de janeiro de 2025",
+                    "10/01/2025",
+                ),
+                (1109, "Decreto 9010 (Errata) - 10 de janeiro de 2025", "10/01/2025"),
+                # 7. DIOE same-date duplicate for Decreto 9011 -> fallback to CC (never blindly overwrite!)
+                (1110, "Decreto 9011 - 10 de janeiro de 2025", "10/01/2025"),
+                # 8. CC same-date duplicate for Decreto 9012 -> NEITHER attaches
+                (1111, "Decreto 9012 - 10 de janeiro de 2025", "10/01/2025"),
+                (
+                    1112,
+                    "Decreto 9012 (Complementar) - 10 de janeiro de 2025",
+                    "10/01/2025",
+                ),
+                # 9. DIOE cross-date collision for Decreto 9013 (on 01-10 and 01-11); CC row on 01-12 -> num fallback rejected!
+                (1113, "Decreto 9013 - 12 de janeiro de 2025", "12/01/2025"),
+                # 10. CC cross-date collision for Decreto 9014 (01-11 and 01-12) with DIOE only on 01-10 -> neither attaches via num fallback!
+                (1114, "Decreto 9014 - 11 de janeiro de 2025", "11/01/2025"),
+                (1115, "Decreto 9014 - 12 de janeiro de 2025", "12/01/2025"),
+                # 11. Unique cross-date fallback (CC on 01-12, single DIOE entry on 01-11) -> attaches!
+                (1116, "Decreto 9015 - 12 de janeiro de 2025", "12/01/2025"),
+            ]
+        )
+
+        def _dec_mat(titulo: str, proto: int) -> dict:
+            return self._make_dioe_materia(
+                titulo,
+                proto,
+                cat_id=18555,
+                cat_nome="Atos do Chefe do Poder Executivo",
+                cat_completo="Atos do Chefe do Poder Executivo",
+                cliente_fantasia="CASACIVIL",
+            )
+
+        materias_10 = [
+            _dec_mat("Decreto nº 9001", 60001),
+            _dec_mat("Decreto nº 9002 - Retificação", 60002),
+            _dec_mat("Decreto nº 9003 (Republicado)", 60003),
+            _dec_mat("Decreto nº 9004 - Errata", 60004),
+            _dec_mat("Decreto nº 9005 e 9006", 60005),
+            _dec_mat("Decreto nº 9007", 60007),
+            _dec_mat("Decreto nº 9008", 60008),
+            _dec_mat("Decreto nº 9009", 60009),
+            _dec_mat("Decreto nº 9010", 60010),
+            # Same-date DIOE collision for 9011
+            _dec_mat("Decreto nº 9011", 60011),
+            _dec_mat("Decreto nº 9011", 60012),
+            _dec_mat("Decreto nº 9012", 60013),
+            _dec_mat("Decreto nº 9013", 60014),
+            _dec_mat("Decreto nº 9014", 60015),
+        ]
+        materias_11 = [
+            _dec_mat("Decreto nº 9013", 60114),
+            _dec_mat("Decreto nº 9015", 60115),
+        ]
+
+        async def route(url: str, **kwargs):
+            if "legislacao.pr.gov.br" in url:
+                return make_mock_response(cc_html)
+            if "edicoes?data=2025-01-10" in url:
+                return make_mock_json_response([{"id": 15510}])
+            if "edicoes?data=2025-01-11" in url:
+                return make_mock_json_response([{"id": 15511}])
+            if "edicoes?data=2025-01-12" in url:
+                return make_mock_json_response([])
+            if url.endswith("/edicoes/15510/materias"):
+                return make_mock_json_response(materias_10)
+            if url.endswith("/edicoes/15511/materias"):
+                return make_mock_json_response(materias_11)
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        scraper.http.request = AsyncMock(side_effect=route)
+        refs = {
+            ref["id"]: ref
+            async for ref in scraper.list_type(2025, "Decreto", TYPES["Decreto"])
+        }
+        assert len(refs) == 16
+        # Clean 1-to-1 same-date match and unique num-fallback match attach cleanly
+        assert (refs["1101"]["_dioe_eid"], refs["1101"]["_dioe_proto"]) == (
+            "15510",
+            "60001",
+        )
+        assert (refs["1116"]["_dioe_eid"], refs["1116"]["_dioe_proto"]) == (
+            "15511",
+            "60115",
+        )
+        # Every retificação, republicação, errata, multi-act, CC marker, and collision falls back to Casa Civil
+        for cod in (
+            "1102",
+            "1103",
+            "1104",
+            "1105",
+            "1106",
+            "1107",
+            "1108",
+            "1109",
+            "1110",
+            "1111",
+            "1112",
+            "1113",
+            "1114",
+            "1115",
+        ):
+            assert "_dioe_eid" not in refs[cod], f"codAto {cod} should not attach DIOE"
+            assert "_dioe_proto" not in refs[cod], (
+                f"codAto {cod} should not attach DIOE"
+            )

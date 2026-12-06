@@ -19,7 +19,7 @@ from legisbr.core.query import (
     normalize_number,
     normalize_search_text,
 )
-from legisbr.core.scraper import BaseScraper
+from legisbr.core.scraper import BaseScraper, _search_error_handler
 
 logger = logging.getLogger(__name__)
 
@@ -646,18 +646,24 @@ class ICMBioScraper(BaseScraper):
         page_url = GOVBR_PORTARIAS_URL.format(year=year)
         try:
             response = await self.http.request(page_url, timeout=60)
-        except HttpError as exc:
-            if exc.status == 404:
+            if response.status == 404:
+                self._govbr_archives[year] = {}
+                return {}
+            entries = self._parse_govbr_archive(response.soup(), page_url, year)
+        except Exception as exc:
+            if isinstance(exc, HttpError) and exc.status == 404:
                 logger.debug(
                     "ICMBIO | gov.br portarias archive returned 404 for year=%s", year
                 )
-                self._govbr_archives[year] = {}
-                return {}
-            raise
-        if response.status == 404:
+            else:
+                error_ref: dict[str, Any] = {"year": year, "document_url": page_url}
+                search_handler = _search_error_handler.get()
+                if search_handler is not None:
+                    await search_handler(error_ref, exc)
+                else:
+                    await self.error(error_ref, exc)
             self._govbr_archives[year] = {}
             return {}
-        entries = self._parse_govbr_archive(response.soup(), page_url, year)
         self._govbr_archives[year] = entries
         return entries
 

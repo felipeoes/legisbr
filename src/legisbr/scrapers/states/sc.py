@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import aclosing
+from contextvars import Token
 from dataclasses import replace
 from urllib.parse import urljoin
 
@@ -31,6 +33,7 @@ from legisbr.core.scraper import (
     DEFAULT_INVALID_SITUATION,
     DEFAULT_VALID_SITUATION,
     BaseScraper,
+    _search_error_handler,
 )
 
 _RE_TYPE_FROM_TITLE = re.compile(
@@ -331,28 +334,54 @@ class SantaCatarinaScraper(BaseScraper):
         else:
             selected_branches = list(TYPES.items())
 
+        async def _on_search_error(err_ref: DocRef, exc: Exception) -> None:
+            await self._report_search_error(err_ref, exc, on_error)
+
         check_query = replace(query, type=None) if is_branch_filter else query
         yielded = 0
-        for year in query.year_range(self.years):
-            for branch_name, branch_path in selected_branches:
-                try:
-                    async for raw_ref in self.list_type(year, branch_name, branch_path):
-                        ref = dict(raw_ref)
-                        ref.setdefault("year", year)
-                        if isinstance(ref.get("title"), str):
-                            ref["title"] = clean_title(ref["title"])
-                            if not ref.get("constitution"):
-                                try:
-                                    ref["type"] = self._infer_type(ref["title"])
-                                except ValueError:
-                                    pass
-                        if not matches_query(ref, check_query):
-                            continue
-                        yield ref
-                        yielded += 1
-                        if query.limit is not None and yielded >= query.limit:
-                            return
-                except Exception as exc:
-                    await self._report_search_error(
-                        {"year": year, "type": branch_name}, exc, on_error
-                    )
+        token: Token[Callable[[DocRef, Exception], Awaitable[None]] | None] | None = (
+            None
+        )
+        try:
+            for year in query.year_range(self.years):
+                for branch_name, branch_path in selected_branches:
+                    try:
+                        token = _search_error_handler.set(_on_search_error)
+                        async with aclosing(
+                            self.list_type(year, branch_name, branch_path)
+                        ) as refs:
+                            async for raw_ref in refs:
+                                _search_error_handler.reset(token)
+                                token = None
+                                ref = dict(raw_ref)
+                                ref.setdefault("year", year)
+                                if isinstance(ref.get("title"), str):
+                                    ref["title"] = clean_title(ref["title"])
+                                    if not ref.get("constitution"):
+                                        try:
+                                            ref["type"] = self._infer_type(ref["title"])
+                                        except ValueError:
+                                            pass
+                                if matches_query(ref, check_query):
+                                    yield ref
+                                    yielded += 1
+                                    if (
+                                        query.limit is not None
+                                        and yielded >= query.limit
+                                    ):
+                                        return
+                                token = _search_error_handler.set(_on_search_error)
+                    except Exception as exc:
+                        if token is not None:
+                            _search_error_handler.reset(token)
+                            token = None
+                        await self._report_search_error(
+                            {"year": year, "type": branch_name}, exc, on_error
+                        )
+                    finally:
+                        if token is not None:
+                            _search_error_handler.reset(token)
+                            token = None
+        finally:
+            if token is not None:
+                _search_error_handler.reset(token)

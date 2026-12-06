@@ -507,6 +507,7 @@ class HttpClient:
         limiter = RateLimiter(rps)
         self._host_rps_overrides[normalized] = rps
         self._host_limiters[normalized] = limiter
+        self._host_cooldowns.pop(normalized, None)
 
     def _direct_limiter(self, url: str) -> RateLimiter:
         if self.limiter is not self._default_limiter:
@@ -827,7 +828,11 @@ class HttpClient:
                         request_timeout = aiohttp.ClientTimeout(
                             total=timeout,
                             sock_connect=min(15.0, timeout) if is_numeric else None,
-                            sock_read=min(45.0, timeout) if is_numeric else None,
+                            sock_read=(
+                                (min(45.0, timeout) if timeout <= 120 else timeout)
+                                if is_numeric
+                                else None
+                            ),
                         )
                     current_url = url
                     current_method = method

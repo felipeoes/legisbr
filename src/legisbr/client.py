@@ -127,7 +127,7 @@ class AsyncClient:
             self.pdf_workers = pdf_workers
             self.image_cache_mb = image_cache_mb
             self._ocr_concurrency = 8
-            self._ocr_dpi = 150
+            self._ocr_dpi = 120
 
         if isinstance(ocr, str):
             self._ocr_model: str = ocr.strip()
@@ -447,38 +447,43 @@ class AsyncClient:
                     ):
                         continue
                     try:
-                        async for raw in scraper.list_type(
-                            cur_year, type_name, type_value
-                        ):
-                            ref = dict(raw)
-                            if cur_year is not None:
-                                ref.setdefault("year", cur_year)
-                            if scraper.yearless and ref.get("year") not in target_years:
-                                continue
-                            if isinstance(ref.get("title"), str):
-                                ref["title"] = clean_title(ref["title"])
-                            yield spec.code, ref
+                        async with aclosing(
+                            scraper.list_type(cur_year, type_name, type_value)
+                        ) as raw_refs:
+                            async for raw in raw_refs:
+                                ref = dict(raw)
+                                if cur_year is not None:
+                                    ref.setdefault("year", cur_year)
+                                if (
+                                    scraper.yearless
+                                    and ref.get("year") not in target_years
+                                ):
+                                    continue
+                                if isinstance(ref.get("title"), str):
+                                    ref["title"] = clean_title(ref["title"])
+                                yield spec.code, ref
                     except Exception as exc:
                         await self._dispatch_search_error(
                             {"year": cur_year, "type": type_name}, exc
                         )
             else:
                 try:
-                    async for raw in scraper.list_documents(cur_year):
-                        ref = dict(raw)
-                        if cur_year is not None:
-                            ref.setdefault("year", cur_year)
-                        if scraper.yearless and ref.get("year") not in target_years:
-                            continue
-                        if (
-                            wanted_types is not None
-                            and normalize_search_text(str(ref.get("type") or ""))
-                            not in wanted_types
-                        ):
-                            continue
-                        if isinstance(ref.get("title"), str):
-                            ref["title"] = clean_title(ref["title"])
-                        yield spec.code, ref
+                    async with aclosing(scraper.list_documents(cur_year)) as raw_refs:
+                        async for raw in raw_refs:
+                            ref = dict(raw)
+                            if cur_year is not None:
+                                ref.setdefault("year", cur_year)
+                            if scraper.yearless and ref.get("year") not in target_years:
+                                continue
+                            if (
+                                wanted_types is not None
+                                and normalize_search_text(str(ref.get("type") or ""))
+                                not in wanted_types
+                            ):
+                                continue
+                            if isinstance(ref.get("title"), str):
+                                ref["title"] = clean_title(ref["title"])
+                            yield spec.code, ref
                 except Exception as exc:
                     await self._dispatch_search_error({"year": cur_year}, exc)
 
@@ -491,10 +496,11 @@ class AsyncClient:
         types: Sequence[str] | None = None,
     ) -> AsyncIterator[NormRef]:
         """Stream typed document references from *source* without downloading full texts."""
-        async for code, ref in self._iter_list_refs(
-            source, year=year, years=years, types=types
-        ):
-            yield self._bind_ref(code, ref)
+        async with aclosing(
+            self._iter_list_refs(source, year=year, years=years, types=types)
+        ) as refs:
+            async for code, ref in refs:
+                yield self._bind_ref(code, ref)
 
     async def _iter_search_refs(
         self,
@@ -533,12 +539,17 @@ class AsyncClient:
         # list_type(), so session setup() (e.g. DF's ASP.NET cookie) must still run.
         needs_setup = spec.load_cls().search_refs is BaseScraper.search_refs
         scraper = await self._get_scraper(spec, ensure_setup=needs_setup)
-        async for ref in scraper.search_refs(
-            query,
-            strict_native=strict_native,
-            on_error=self._dispatch_search_error if self.on_error is not None else None,
-        ):
-            yield spec.code, ref
+        async with aclosing(
+            scraper.search_refs(
+                query,
+                strict_native=strict_native,
+                on_error=(
+                    self._dispatch_search_error if self.on_error is not None else None
+                ),
+            )
+        ) as refs:
+            async for ref in refs:
+                yield spec.code, ref
 
     async def search_refs(
         self,
@@ -554,18 +565,21 @@ class AsyncClient:
         strict_native: bool = False,
     ) -> AsyncIterator[NormRef]:
         """Stream typed ``NormRef`` objects matching a query (for large/unbounded searches)."""
-        async for code, ref in self._iter_search_refs(
-            source,
-            year=year,
-            years=years,
-            number=number,
-            type=type,
-            text=text,
-            situation=situation,
-            limit=limit,
-            strict_native=strict_native,
-        ):
-            yield self._bind_ref(code, ref)
+        async with aclosing(
+            self._iter_search_refs(
+                source,
+                year=year,
+                years=years,
+                number=number,
+                type=type,
+                text=text,
+                situation=situation,
+                limit=limit,
+                strict_native=strict_native,
+            )
+        ) as refs:
+            async for code, ref in refs:
+                yield self._bind_ref(code, ref)
 
     async def _search_raw(
         self,
@@ -591,9 +605,9 @@ class AsyncClient:
             situation=situation,
             limit=limit,
         )
-        raw_items = [
-            ref
-            async for _, ref in self._iter_search_refs(
+        raw_items: list[DocRef] = []
+        async with aclosing(
+            self._iter_search_refs(
                 source,
                 years=effective_years,
                 number=query.number,
@@ -603,7 +617,9 @@ class AsyncClient:
                 limit=query.limit,
                 strict_native=strict_native,
             )
-        ]
+        ) as refs:
+            async for _, ref in refs:
+                raw_items.append(ref)
         return spec.code, query, raw_items
 
     async def search(
@@ -1187,10 +1203,13 @@ class Client:
         maxsize = max(16, self._async_client._effective_workers(spec) * 2)
 
         async def _bound_gen() -> AsyncIterator[NormRef]:
-            async for code, ref in self._async_client._iter_list_refs(
-                source, years=effective_years, types=types
-            ):
-                yield self._bind_ref(code, ref)
+            async with aclosing(
+                self._async_client._iter_list_refs(
+                    source, years=effective_years, types=types
+                )
+            ) as refs:
+                async for code, ref in refs:
+                    yield self._bind_ref(code, ref)
 
         stream = _BridgeStream(
             self._loop_thread,
@@ -1235,17 +1254,20 @@ class Client:
         maxsize = max(16, self._async_client._effective_workers(spec) * 2)
 
         async def _bound_gen() -> AsyncIterator[NormRef]:
-            async for code, ref in self._async_client._iter_search_refs(
-                source,
-                years=effective_years,
-                number=query.number,
-                type=query.type,
-                text=query.text,
-                situation=query.situation,
-                limit=query.limit,
-                strict_native=strict_native,
-            ):
-                yield self._bind_ref(code, ref)
+            async with aclosing(
+                self._async_client._iter_search_refs(
+                    source,
+                    years=effective_years,
+                    number=query.number,
+                    type=query.type,
+                    text=query.text,
+                    situation=query.situation,
+                    limit=query.limit,
+                    strict_native=strict_native,
+                )
+            ) as refs:
+                async for code, ref in refs:
+                    yield self._bind_ref(code, ref)
 
         stream = _BridgeStream(
             self._loop_thread,

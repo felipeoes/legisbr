@@ -17,7 +17,6 @@ from legisbr.core.convert import (
     valid_markdown,
 )
 from legisbr.core.document import DocRef, Document, clean_title
-from legisbr.core.http import HttpError
 from legisbr.core.query import (
     Query,
     SearchCapabilities,
@@ -157,7 +156,7 @@ class AlagoasSefazScraper(BaseScraper):
         if response.status == 500:
             if "error.http.500" in response.text:
                 raise ValueError(f"SEFAZ AL broken document key (HTTP 500): {doc_link}")
-            raise HttpError(doc_link, 500, "Internal Server Error")
+            response = await self.http.request(doc_link)
         try:
             data = response.json()
             full_filename = data["arquivo"]["nomeArquivo"]
@@ -267,7 +266,6 @@ class AlagoasSefazScraper(BaseScraper):
         # at high listing concurrency (>4 in-flight POSTs). Keep listing bounded
         # while all 64 fetch workers run at full speed on /visualizarDocumento.
         list_sem = asyncio.Semaphore(self._LIST_CONCURRENCY)
-        retry_lock = asyncio.Lock()
 
         async def fetch_page(page: int) -> list[dict[str, Any]]:
             if page == 1:
@@ -289,9 +287,12 @@ class AlagoasSefazScraper(BaseScraper):
                 and all(ref["document_url"] in seen_urls for ref in refs)
             ):
                 # Re-fetch once serially if the server echoed an adjacent page.
-                async with retry_lock:
+                try:
                     async with list_sem:
                         retry_rows = await self._fetch_page_norms(page_num, params)
+                except Exception as exc:
+                    await self.error({"title": f"listing page {page_num}"}, exc)
+                    continue
                 refs = [
                     ref
                     for row in retry_rows

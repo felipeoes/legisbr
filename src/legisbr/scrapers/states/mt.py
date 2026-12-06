@@ -47,7 +47,7 @@ SITUATIONS = {}
 class MTAlmtScraper(BaseScraper):
     """Webscraper for Mato Grosso state legislation website (https://www.al.mt.gov.br/norma-juridica)
 
-    Year start (earliest on source): 2017
+    Year start (earliest on source): 1979
 
     Example search request: https://www.al.mt.gov.br/norma-juridica
 

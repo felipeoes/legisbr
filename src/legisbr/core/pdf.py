@@ -2685,32 +2685,38 @@ async def pdf_to_markdown(
     if ocr is None:
         raise ValueError("PDF needs OCR but no OCR model is configured")
 
-    # Selective per-page OCR for localized unreadable / image-only pages.
-    if res.page_markdowns is not None and res.ocr_pages_0based:
-        pages_md = list(res.page_markdowns)
-        runs: list[list[int]] = []
-        for idx in sorted(res.ocr_pages_0based):
-            if not runs or idx != runs[-1][-1] + 1:
-                runs.append([idx])
-            else:
-                runs[-1].append(idx)
-        use_pages = _ocr_accepts_pages(ocr)
-        for run in runs:
-            if use_pages:
-                ocr_md = _clean_markdown(await ocr.pdf(data, pages=run))
-            else:
-                sliced = await run_pdf_task(
-                    slice_pdf_pages,
-                    data,
-                    [p + 1 for p in run],
-                    strict=True,
-                    executor=executor,
-                    max_workers=max_workers,
-                )
-                ocr_md = _clean_markdown(await ocr.pdf(sliced))
-            pages_md[run[0]] = ocr_md
-            for extra_p in run[1:]:
-                pages_md[extra_p] = ""
-        return _clean_markdown("\n\n".join(p for p in pages_md if p))
+    # Bind the resolved runner so OCR's internal run_pdf_task() calls honor
+    # executor="thread" / --low-memory instead of spawning a default process pool.
+    token = active_pdf_runner.set(runner)
+    try:
+        # Selective per-page OCR for localized unreadable / image-only pages.
+        if res.page_markdowns is not None and res.ocr_pages_0based:
+            pages_md = list(res.page_markdowns)
+            runs: list[list[int]] = []
+            for idx in sorted(res.ocr_pages_0based):
+                if not runs or idx != runs[-1][-1] + 1:
+                    runs.append([idx])
+                else:
+                    runs[-1].append(idx)
+            use_pages = _ocr_accepts_pages(ocr)
+            for run in runs:
+                if use_pages:
+                    ocr_md = _clean_markdown(await ocr.pdf(data, pages=run))
+                else:
+                    sliced = await run_pdf_task(
+                        slice_pdf_pages,
+                        data,
+                        [p + 1 for p in run],
+                        strict=True,
+                        executor=executor,
+                        max_workers=max_workers,
+                    )
+                    ocr_md = _clean_markdown(await ocr.pdf(sliced))
+                pages_md[run[0]] = ocr_md
+                for extra_p in run[1:]:
+                    pages_md[extra_p] = ""
+            return _clean_markdown("\n\n".join(p for p in pages_md if p))
 
-    return _clean_markdown(await ocr.pdf(data))
+        return _clean_markdown(await ocr.pdf(data))
+    finally:
+        active_pdf_runner.reset(token)

@@ -471,3 +471,82 @@ async def test_bytes_to_markdown_still_rejects_ole2_doc_by_default():
         await bytes_to_markdown(
             valid_doc, "application/msword", "https://example.org/lei.doc", http
         )
+
+
+def test_doc_bytes_to_markdown_blocks_difat_and_piece_table_amplification():
+    valid = _simple_word_doc([("Art. 1º Texto normal.\r", True)])
+
+    # 1. Duplicate FAT sector IDs in header DIFAT are rejected immediately.
+    dup_header = bytearray(valid)
+    fat_sid = struct.unpack_from("<I", dup_header, 0x4C)[0]
+    struct.pack_into("<I", dup_header, 0x4C + 4, fat_sid)
+    struct.pack_into("<I", dup_header, 0x2C, 2)
+    with pytest.raises(ValueError, match="Duplicate OLE2 FAT sector"):
+        doc_bytes_to_markdown(bytes(dup_header))
+
+    # 2. Duplicate FAT sector IDs inside a DIFAT chain are rejected.
+    valid_difat = _simple_word_doc(
+        [("Art. 1º Documento com DIFAT.\r", True)], use_difat=True
+    )
+    dup_difat = bytearray(valid_difat)
+    difat_sid = struct.unpack_from("<I", dup_difat, 0x44)[0]
+    difat_off = (difat_sid + 1) * 512
+    first_fat_in_difat = struct.unpack_from("<I", dup_difat, difat_off)[0]
+    struct.pack_into("<I", dup_difat, difat_off + 4, first_fat_in_difat)
+    struct.pack_into("<I", dup_difat, 0x2C, 2)
+    with pytest.raises(ValueError, match="Duplicate OLE2 FAT sector"):
+        doc_bytes_to_markdown(bytes(dup_difat))
+
+    # 3. Distinct FAT sector IDs exceeding len(data) // sector_size are rejected.
+    excess_fat = bytearray(valid)
+    max_sectors = len(excess_fat) // 512
+    assert max_sectors < 109
+    for idx in range(max_sectors + 1):
+        struct.pack_into("<I", excess_fat, 0x4C + idx * 4, idx)
+    struct.pack_into("<I", excess_fat, 0x2C, max_sectors + 1)
+    with pytest.raises(ValueError, match="exceeds file size"):
+        doc_bytes_to_markdown(bytes(excess_fat))
+
+    # 4. Crafted overlapping PlcPcd piece table amplifying small WordDocument is rejected.
+    base_chunk = b"A" * 500
+    word_doc = bytearray(0x0200 + len(base_chunk))
+    struct.pack_into("<H", word_doc, 0x0000, 0xA5EC)
+    struct.pack_into("<H", word_doc, 0x000A, 0x0200)  # 1Table
+    word_doc[0x0200 : 0x0200 + len(base_chunk)] = base_chunk
+    n_pieces = 100
+    total_amplified_chars = n_pieces * len(base_chunk)  # 50,000 >> len(word_doc) * 2
+    struct.pack_into("<I", word_doc, 0x004C, total_amplified_chars)
+    cps = [i * len(base_chunk) for i in range(n_pieces + 1)]
+    fc_compressed = (0x0200 * 2) | 0x40000000
+    pcds = b"".join(struct.pack("<H I H", 0, fc_compressed, 0) for _ in range(n_pieces))
+    plcpcd = struct.pack(f"<{n_pieces + 1}I", *cps) + pcds
+    table_stream = b"\x02" + struct.pack("<I", len(plcpcd)) + plcpcd
+    struct.pack_into("<II", word_doc, 0x01A2, 0, len(table_stream))
+    crafted_doc = _build_ole2_compound(
+        [
+            {
+                "name": "WordDocument",
+                "obj_type": 2,
+                "data": bytes(word_doc),
+                "right_sid": 2,
+            },
+            {"name": "1Table", "obj_type": 2, "data": table_stream},
+        ],
+        mini_stream_cutoff=0,
+    )
+    with pytest.raises(ValueError, match="exceeds safe maximum"):
+        doc_bytes_to_markdown(crafted_doc)
+
+    # 5. Truncated MiniStream tail (chunk shorter than mini_size) raises cleanly instead of
+    # over-counting total += mini_size.
+    mini_doc = bytearray(
+        _simple_word_doc([("Art. 1º MiniStream.\r", True)], mini_stream_cutoff=4096)
+    )
+    first_dir = struct.unpack_from("<I", mini_doc, 0x30)[0]
+    root_dir_off = (first_dir + 1) * 512
+    orig_root_size = struct.unpack_from("<I", mini_doc, root_dir_off + 0x78)[0]
+    # Shrink Root Entry's MiniStream size so the final mini-sector read is partial (< 64B).
+    assert orig_root_size > 100
+    struct.pack_into("<I", mini_doc, root_dir_off + 0x78, 90)
+    with pytest.raises(ValueError, match="Truncated OLE2"):
+        doc_bytes_to_markdown(bytes(mini_doc))

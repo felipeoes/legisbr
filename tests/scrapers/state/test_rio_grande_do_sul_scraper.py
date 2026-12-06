@@ -569,3 +569,99 @@ class TestFetchHtmlNorm:
             "txtPage=2&txtNumDocs=5000"
             in scraper2.http.request.await_args_list[1].args[0]
         )
+
+    async def test_list_documents_forwards_direct_200_set_cookie_and_merges_redirect_cookies(
+        self,
+    ):
+        from unittest.mock import AsyncMock
+
+        from multidict import CIMultiDict
+
+        from legisbr.core.http import Response
+
+        page1_html = (
+            '<html><body><a href="M0100017.asp?txtPage=2&amp;txtNumDocs=5000">'
+            '<img alt="Última Página"/></a>'
+            '<table class="TableResultado">'
+            "<tr><td>Lei Ordinária</td>"
+            "<td><a onclick=\"abre('401')\">401</a></td>"
+            "<td>01/04/2024</td><td>Ementa 401</td></tr>"
+            "</table></body></html>"
+        ).encode()
+        page2_html = (
+            '<html><body><table class="TableResultado">'
+            "<tr><td>Lei Ordinária</td>"
+            "<td><a onclick=\"abre('402')\">402</a></td>"
+            "<td>02/04/2024</td><td>Ementa 402</td></tr>"
+            "</table></body></html>"
+        )
+
+        # (a) Direct 200 on page 1 with Set-Cookie forwards Cookie header to page 2.
+        scraper = _make_scraper(years=range(2024, 2025))
+        calls: list[tuple[str, dict]] = []
+
+        async def fake_direct_200(url: str, **kwargs):
+            calls.append((url, kwargs))
+            if "M0100008.asp" in url:
+                return Response(
+                    url,
+                    200,
+                    CIMultiDict(
+                        [
+                            ("Content-Type", "text/html"),
+                            ("Set-Cookie", "ASPSESSIONID200=DIRECT; path=/"),
+                        ]
+                    ),
+                    page1_html,
+                )
+            if "M0100017.asp?txtPage=2" in url:
+                return make_mock_response(page2_html)
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        scraper.http.request = AsyncMock(side_effect=fake_direct_200)
+        refs = [r async for r in scraper.list_documents(2024)]
+        norm_refs = [r for r in refs if not r.get("constitution")]
+        assert len(norm_refs) == 2
+        assert len(calls) == 2
+        assert "txtPage=2" in calls[1][0]
+        assert calls[1][1]["headers"] == {"Cookie": "ASPSESSIONID200=DIRECT"}
+
+        # (b) 302 cookie merged with additional Set-Cookie on redirected 200 page 1.
+        scraper2 = _make_scraper(years=range(2024, 2025))
+        calls2: list[tuple[str, dict]] = []
+
+        async def fake_redirect_merge(url: str, **kwargs):
+            calls2.append((url, kwargs))
+            if "M0100008.asp" in url:
+                return Response(
+                    url,
+                    302,
+                    CIMultiDict(
+                        [
+                            ("Location", "M0100017.asp"),
+                            ("Set-Cookie", "A=1; path=/"),
+                        ]
+                    ),
+                    b"",
+                )
+            if "txtPage=2" in url:
+                return make_mock_response(page2_html)
+            if "M0100017.asp" in url:
+                return Response(
+                    url,
+                    200,
+                    CIMultiDict(
+                        [
+                            ("Content-Type", "text/html"),
+                            ("Set-Cookie", "B=2; path=/"),
+                        ]
+                    ),
+                    page1_html,
+                )
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        scraper2.http.request = AsyncMock(side_effect=fake_redirect_merge)
+        refs2 = [r async for r in scraper2.list_documents(2024)]
+        assert len([r for r in refs2 if not r.get("constitution")]) == 2
+        assert calls2[1][1]["headers"] == {"Cookie": "A=1"}
+        assert calls2[2][1]["headers"] == {"Cookie": "A=1; B=2"}

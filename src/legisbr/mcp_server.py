@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import logging
+import posixpath
 import re
 import secrets
 import time
@@ -14,7 +15,7 @@ from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import urljoin, urlparse
+from urllib.parse import unquote, urljoin, urlsplit
 
 from legisbr.core.archive import AsyncArchiveIndex
 from legisbr.core.query import NormRef
@@ -50,6 +51,7 @@ _SOURCE_ALLOWED_DOMAINS: dict[Source, tuple[str, ...]] = {
     Source.ICMBIO: (
         "in.gov.br",
         "icmbio.gov.br",
+        "www.gov.br",
         "app.powerbi.com",
         "wabi-brazil-south-api.analysis.windows.net",
     ),
@@ -60,7 +62,7 @@ _SOURCE_ALLOWED_DOMAINS: dict[Source, tuple[str, ...]] = {
     Source.BA: ("legislabahia.ba.gov.br",),
     Source.CE: ("al.ce.gov.br",),
     Source.DF: ("sinj.df.gov.br",),
-    Source.ES: ("al.es.gov.br",),
+    Source.ES: ("al.es.gov.br", "conteudo.seg.es.gov.br"),
     Source.GO: ("casacivil.go.gov.br",),
     Source.MA: ("al.ma.leg.br",),
     Source.MS: ("aacpdappls.net.ms.gov.br",),
@@ -68,7 +70,11 @@ _SOURCE_ALLOWED_DOMAINS: dict[Source, tuple[str, ...]] = {
     Source.MG: ("almg.gov.br",),
     Source.PA: ("alepa.pa.gov.br",),
     Source.PB: ("al.pb.leg.br",),
-    Source.PR: ("legislacao.pr.gov.br",),
+    Source.PR: (
+        "legislacao.pr.gov.br",
+        "webservices.assembleia.pr.leg.br",
+        "api.dioe.pr.gov.br",
+    ),
     Source.PE: ("alepe.pe.gov.br",),
     Source.PI: ("al.pi.leg.br",),
     Source.RJ: ("alerj.rj.gov.br",),
@@ -78,8 +84,14 @@ _SOURCE_ALLOWED_DOMAINS: dict[Source, tuple[str, ...]] = {
     Source.RR: ("al.rr.leg.br",),
     Source.SC: ("alesc.sc.gov.br",),
     Source.SP: ("al.sp.gov.br", "imprensaoficial.com.br"),
-    Source.SE: ("legislacao.se.gov.br",),
+    Source.SE: ("legislacao.se.gov.br", "pge.se.gov.br"),
     Source.TO: ("al.to.leg.br",),
+}
+
+# Shared multi-agency hosts require strict path-prefix scoping to prevent SSRF to
+# unrelated government services hosted on the same domain.
+_HOST_ALLOWED_PATH_PREFIXES: dict[str, tuple[str, ...]] = {
+    "www.gov.br": ("/icmbio",),
 }
 
 
@@ -96,7 +108,7 @@ def _allowed_domains_for_source(spec: ScraperSpec) -> tuple[str, ...]:
     if domains:
         return domains
     base_url = getattr(spec.load_cls(), "base_url", "")
-    host = (urlparse(base_url).hostname or "").removesuffix(".").lower()
+    host = (urlsplit(base_url).hostname or "").removesuffix(".").lower()
     if not host:
         raise ValueError(
             f"No allowed official domain configured for source {spec.code!r}"
@@ -119,13 +131,13 @@ def _validate_http_url(
     if raw_url.startswith("//"):
         raise ValueError("Protocol-relative URLs are not allowed in ref")
 
-    parsed = urlparse(raw_url)
+    parsed = urlsplit(raw_url)
     if not parsed.scheme:
         if parsed.netloc:
             raise ValueError("URL in ref is missing scheme")
         if not base_url:
             raise ValueError("Relative URL in ref cannot be resolved for this source")
-        parsed = urlparse(urljoin(base_url, raw_url))
+        parsed = urlsplit(urljoin(base_url, raw_url))
 
     scheme = parsed.scheme.lower()
     if scheme not in {"http", "https"}:
@@ -172,6 +184,33 @@ def _validate_http_url(
         raise ValueError(
             f"URL host {host!r} is not an allowed official portal domain for {label}"
         )
+
+    for scoped_host, prefixes in _HOST_ALLOWED_PATH_PREFIXES.items():
+        if host != scoped_host and not host.endswith(f".{scoped_host}"):
+            continue
+        raw_path = parsed.path
+        candidates = [raw_path]
+        decoded = raw_path
+        for _ in range(3):
+            nxt = unquote(decoded)
+            if nxt == decoded:
+                break
+            candidates.append(nxt)
+            decoded = nxt
+        for candidate in candidates:
+            if "\\" in candidate or any(seg == ".." for seg in candidate.split("/")):
+                raise ValueError(
+                    f"URL path {raw_path!r} on {host!r} is not allowed for {label}"
+                )
+            normalized = posixpath.normpath(candidate or "/").lower()
+            if not any(
+                normalized == prefix or normalized.startswith(f"{prefix}/")
+                for prefix in prefixes
+            ):
+                raise ValueError(
+                    f"URL path {raw_path!r} on {host!r} is not within allowed paths "
+                    f"{prefixes} for {label}"
+                )
 
 
 def _validate_live_url(

@@ -958,9 +958,15 @@ class DFSinjScraper(BaseScraper):
                     except Exception:
                         text_resp = None
                     if text_resp is not None and text_resp.status != 404:
-                        fallback_doc = await self._try_text_html_last_resort(
-                            doc, text_url, text_resp
-                        )
+                        try:
+                            fallback_doc = await self._try_text_html_last_resort(
+                                doc, text_url, text_resp
+                            )
+                        except Exception as fb_exc:
+                            logger.debug(
+                                f"Last-resort TextoArquivoNorma fallback failed for {text_url}: {fb_exc}"
+                            )
+                            fallback_doc = None
                         if fallback_doc is not None:
                             return fallback_doc
                 raise

@@ -137,7 +137,7 @@ async def test_pdf_rendering_is_decoupled_from_llm_sem_and_bounded_by_render_sem
 
     ocr = OCR("test", batch_size=1, concurrency=1)
     # With concurrency=1, LLM sem has 1 slot; rendering happens OUTSIDE self.sem so
-    # batch 1 can render while batch 0 is holding the sole LLM slot!
+    # a second document can render while the first holds the sole LLM slot!
     llm_busy = asyncio.Event()
     batch1_rendered_while_llm_busy = asyncio.Event()
     render_calls = 0
@@ -162,10 +162,13 @@ async def test_pdf_rendering_is_decoupled_from_llm_sem_and_bounded_by_render_sem
         return ModelResponse(parts=[TextPart("page")])
 
     with ocr.agent.override(model=FunctionModel(respond)):
-        text = await asyncio.wait_for(ocr.pdf(_pdf_with_pages(2)), timeout=3.0)
+        out1, out2 = await asyncio.wait_for(
+            asyncio.gather(ocr.pdf(_pdf_with_pages(1)), ocr.pdf(_pdf_with_pages(1))),
+            timeout=3.0,
+        )
 
     assert batch1_rendered_while_llm_busy.is_set()
-    assert text == "page\n\npage"
+    assert (out1, out2) == ("page", "page")
 
     # With concurrency=8, _render_sem bounds concurrent renders to min(4, 8) == 4.
     ocr8 = OCR("test", batch_size=1, concurrency=8)
@@ -948,3 +951,49 @@ async def test_ocr_work_conserving_doc_gate_caps_contention_and_bursts_alone(
         with pytest.raises(OCRError):
             await ocr.images([raw_png])
     assert ocr._active_docs == 0
+
+
+async def test_ocr_doc_limit_bounded_by_concurrency_under_low_memory(
+    monkeypatch,
+) -> None:
+    import legisbr.core.ocr as ocr_mod
+    from legisbr.core import pdf as pdf_mod
+
+    # Low-memory concurrency=2 must never exceed 2 per-doc batches (not 4).
+    ocr_low = OCR("test", batch_size=1, concurrency=2)
+    ocr_low._active_docs = 1
+    assert ocr_low._doc_limit() == 2
+    ocr_low._active_docs = 2
+    assert ocr_low._doc_limit() == 1
+    ocr_low._active_docs = 0
+
+    ocr_one = OCR("test", batch_size=1, concurrency=1)
+    ocr_one._active_docs = 1
+    assert ocr_one._doc_limit() == 1
+    ocr_one._active_docs = 2
+    assert ocr_one._doc_limit() == 1
+
+    # End-to-end check: with concurrency=2 on a 6-page PDF, at most 2 batches enter
+    # rendering/LLM simultaneously (proving _doc_limit() caps buffered batches at 2, not 4).
+    in_flight = peak_in_flight = 0
+
+    async def fast_pdf_task(fn, *args, **kwargs):
+        nonlocal in_flight, peak_in_flight
+        if fn is ocr_mod.render_pdf_batch:
+            in_flight += 1
+            peak_in_flight = max(peak_in_flight, in_flight)
+            return [b"\xff\xd8\xffbatch"]
+        return fn(*args, **kwargs)
+
+    monkeypatch.setattr(pdf_mod, "run_pdf_task", fast_pdf_task)
+
+    async def respond(messages, info):
+        nonlocal in_flight
+        await asyncio.sleep(0.01)
+        in_flight -= 1
+        return ModelResponse(parts=[TextPart("ok")])
+
+    with ocr_low.agent.override(model=FunctionModel(respond)):
+        out = await asyncio.wait_for(ocr_low.pdf(_pdf_with_pages(6)), timeout=3.0)
+    assert out == "\n\n".join(["ok"] * 6)
+    assert peak_in_flight <= 2

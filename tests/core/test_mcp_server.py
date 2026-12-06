@@ -859,3 +859,75 @@ def test_mcp_server_has_no_sync_discover_helper():
 
     assert not hasattr(mod, "_resolve_archive_source")
     assert not hasattr(AsyncArchiveIndex, "_discover")
+
+
+async def test_mcp_hybrid_and_minio_hosts_allowed_and_gov_br_path_scoped(tmp_path):
+    from legisbr.mcp_server import _validate_portal_url
+
+    fake_client = _FakeClient()
+    server = create_mcp_server(
+        tmp_path, allow_live_fetch=True, client_factory=lambda: fake_client
+    )
+    try:
+        allowed_cases = [
+            ("pr", "http://webservices.assembleia.pr.leg.br/api/public/normas/1"),
+            ("pr", "https://api.dioe.pr.gov.br/api/v1/normas/2024/1"),
+            ("es", "https://conteudo.seg.es.gov.br/APINormas/AtoNormativo/123"),
+            ("se", "https://api.staging.pge.se.gov.br/minio/legison/norma-1.pdf"),
+            ("icmbio", "https://www.gov.br/icmbio"),
+            ("icmbio", "https://www.gov.br/icmbio/"),
+            (
+                "icmbio",
+                "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/2024/portaria%201.pdf",
+            ),
+        ]
+        for source, url in allowed_cases:
+            _validate_portal_url(url)
+            fetched = _extract_tool_result(
+                await server.call_tool(
+                    "live_fetch_norm",
+                    {"source": source, "ref": {"document_url": url}},
+                )
+            )
+            assert fetched["document_url"] == url
+        assert len(fake_client.fetch_calls) == len(allowed_cases)
+
+        # Non-/icmbio/ www.gov.br URLs and traversal/prefix-confusion tricks MUST be rejected
+        # both by live_fetch_norm and by _validate_portal_url (redirect validator).
+        blocked_gov_br = [
+            "https://www.gov.br/",
+            "https://www.gov.br",
+            "https://www.gov.br/saude/pt-br/assuntos/normas",
+            "https://www.gov.br/icmbio-evil/portaria.pdf",
+            "https://www.gov.br/icmbio/../saude/secret",
+            "https://www.gov.br/icmbio/%2e%2e/saude/secret",
+            "https://www.gov.br/icmbio/%252e%252e/saude/secret",
+            "https://www.gov.br/icmbio;../saude",
+            "https://www.gov.br/icmbio/a/%5c../saude",
+        ]
+        before_calls = len(fake_client.fetch_calls)
+        for bad_url in blocked_gov_br:
+            with pytest.raises(ValueError, match="not allowed|allowed paths"):
+                _validate_portal_url(bad_url)
+            with pytest.raises(Exception) as exc_info:
+                await server.call_tool(
+                    "live_fetch_norm",
+                    {"source": "icmbio", "ref": {"document_url": bad_url}},
+                )
+            cause = exc_info.value.__cause__ or exc_info.value
+            assert isinstance(cause, ValueError) or "allowed" in str(exc_info.value)
+
+        # Cross-source isolation: www.gov.br/icmbio is rejected for non-ICMBIO sources.
+        with pytest.raises(Exception):
+            await server.call_tool(
+                "live_fetch_norm",
+                {
+                    "source": "federal",
+                    "ref": {
+                        "document_url": "https://www.gov.br/icmbio/pt-br/portaria.pdf"
+                    },
+                },
+            )
+        assert len(fake_client.fetch_calls) == before_calls
+    finally:
+        await server.aclose()
