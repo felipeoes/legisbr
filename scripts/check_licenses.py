@@ -152,17 +152,23 @@ def _normalize_atom(raw: str) -> str:
 
 def _extract_from_classifiers(classifiers: list[str]) -> str | None:
     found: list[str] = []
+    has_copyleft = False
     for clf in classifiers:
         mapped = _CLASSIFIER_MAP.get(clf.strip())
-        if mapped and mapped not in found:
-            found.append(mapped)
+        if mapped:
+            if mapped not in found:
+                found.append(mapped)
+            if _COPYLEFT_TEXT_RE.search(mapped) or _COPYLEFT_TEXT_RE.search(clf):
+                has_copyleft = True
         elif clf.startswith("License ::") and _COPYLEFT_TEXT_RE.search(clf):
             atom = _normalize_atom(clf)
             if atom not in found:
                 found.append(atom)
+            has_copyleft = True
     if not found:
         return None
-    return " OR ".join(found)
+    joiner = " AND " if has_copyleft else " OR "
+    return joiner.join(found)
 
 
 def _extract_from_freeform(text: str) -> str | None:
@@ -171,9 +177,10 @@ def _extract_from_freeform(text: str) -> str | None:
         return None
     # Multi-line full license texts (e.g. tiktoken, python-discovery).
     if "\n" in stripped or len(stripped) > 120:
+        copyleft_match = _COPYLEFT_TEXT_RE.search(stripped)
+        if copyleft_match:
+            return _normalize_atom(copyleft_match.group(0))
         first_line = stripped.splitlines()[0].strip()
-        if _COPYLEFT_TEXT_RE.search(first_line):
-            return _normalize_atom(first_line)
         first_lower = first_line.lower()
         if (
             "mit license" in first_lower
@@ -186,8 +193,6 @@ def _extract_from_freeform(text: str) -> str | None:
             return "BSD-3-Clause"
         if "bsd 2-clause" in first_lower:
             return "BSD-2-Clause"
-        if _COPYLEFT_TEXT_RE.search(stripped[:400]):
-            return _normalize_atom(stripped[:400])
         return first_line[:80]
     return stripped
 

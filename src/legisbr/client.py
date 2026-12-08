@@ -44,6 +44,7 @@ from legisbr.registry import sources as registry_sources
 logger = logging.getLogger(__name__)
 
 _T = TypeVar("_T")
+_SHUTDOWN_TASKS: set[asyncio.Task[None]] = set()
 
 
 def _validate_limit(limit: int | None) -> None:
@@ -154,6 +155,7 @@ class AsyncClient:
             raise RuntimeError("Client is closed")
 
     def _ensure_pdf_runner(self) -> PdfRunner:
+        self._check_open()
         if self._pdf_runner is None:
             self._pdf_runner = PdfRunner(
                 executor=self.pdf_executor,
@@ -174,6 +176,7 @@ class AsyncClient:
                 return self
             if self._ocr is not None:
                 await self._stack.enter_async_context(self._ocr.agent)
+            self._check_open()
             self._entered = True
             return self
 
@@ -182,13 +185,18 @@ class AsyncClient:
 
     async def close(self) -> None:
         """Close all per-source HTTP clients and managed async resources."""
-        clients = list(self._http_clients.values())
-        self._http_clients.clear()
-        self._scrapers.clear()
-        self._setup_done.clear()
-        self._setup_locks.clear()
-        pdf_runner = self._pdf_runner
-        self._pdf_runner = None
+        self._closed = True
+        self._entered = False
+        async with self._enter_lock:
+            self._closed = True
+            self._entered = False
+            clients = list(self._http_clients.values())
+            self._http_clients.clear()
+            self._scrapers.clear()
+            self._setup_done.clear()
+            self._setup_locks.clear()
+            pdf_runner = self._pdf_runner
+            self._pdf_runner = None
         errors: list[Exception] = []
         try:
             if clients:
@@ -246,6 +254,7 @@ class AsyncClient:
         return cfg
 
     def _get_http_client(self, spec: ScraperSpec) -> HttpClient:
+        self._check_open()
         http = self._http_clients.get(spec.code)
         if http is not None:
             return http
@@ -272,18 +281,23 @@ class AsyncClient:
         return http
 
     async def _ensure_ocr(self, spec: ScraperSpec) -> OCR | None:
+        self._check_open()
         if not spec.needs_ocr:
             return None
         if self._ocr is None and self._ocr_model:
             async with self._ocr_lock:
+                self._check_open()
                 if self._ocr is None and self._ocr_model:
                     ocr = OCR(
                         models=self._ocr_model,
                         concurrency=self._ocr_concurrency,
                         dpi=self._ocr_dpi,
                     )
-                    if self._entered:
+                    if self._entered and not self._closed:
                         await self._stack.enter_async_context(ocr.agent)
+                        if self._closed:
+                            await self._stack.aclose()
+                            raise RuntimeError("Client is closed")
                     self._ocr = ocr
         return self._ocr
 
@@ -866,8 +880,8 @@ class AsyncClient:
                 if owns_store:
                     assert store is not None
                     await stack.enter_async_context(store)
-                if types is None and limit is None:
-                    return await scraper.run()
+                if limit is None:
+                    return await scraper.run(types=types)
                 async with scraper.stream(
                     types=types,
                     limit=limit,
@@ -898,7 +912,9 @@ def _close_sync_client_resources(
                     loop_thread.close()
 
             try:
-                loop.create_task(_shutdown_on_loop())
+                task = loop.create_task(_shutdown_on_loop())
+                _SHUTDOWN_TASKS.add(task)
+                task.add_done_callback(_SHUTDOWN_TASKS.discard)
                 return
             except RuntimeError:
                 pass

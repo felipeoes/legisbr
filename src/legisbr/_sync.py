@@ -61,12 +61,18 @@ class _LoopThread:
 
         ready = threading.Event()
         holder: list[asyncio.AbstractEventLoop] = []
+        startup_error: list[BaseException] = []
 
         def _run() -> None:
-            ev_loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(ev_loop)
-            holder.append(ev_loop)
-            ready.set()
+            try:
+                ev_loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(ev_loop)
+                holder.append(ev_loop)
+            except BaseException as exc:
+                startup_error.append(exc)
+                return
+            finally:
+                ready.set()
             try:
                 ev_loop.run_forever()
             finally:
@@ -81,6 +87,9 @@ class _LoopThread:
         thread = threading.Thread(target=_run, name=self._name, daemon=True)
         thread.start()
         ready.wait()
+        if startup_error:
+            thread.join(timeout=1.0)
+            raise startup_error[0]
         self._loop = holder[0]
         self._thread = thread
         return self._loop

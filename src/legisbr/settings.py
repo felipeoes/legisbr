@@ -23,16 +23,24 @@ def _parse_env_value(val: str) -> str:
     if quote in {'"', "'"}:
         idx = 1
         end = len(val)
+        chars: list[str] = []
         while idx < end:
             ch = val[idx]
             if quote == '"' and ch == "\\" and idx + 1 < end:
+                nxt = val[idx + 1]
+                if nxt in {'"', "\\"}:
+                    chars.append(nxt)
+                else:
+                    chars.append(ch)
+                    chars.append(nxt)
                 idx += 2
                 continue
             if ch == quote:
                 rest = val[idx + 1 :].strip()
                 if not rest or rest.startswith("#"):
-                    return val[1:idx]
+                    return "".join(chars)
                 break
+            chars.append(ch)
             idx += 1
         return val
     return _UNQUOTED_COMMENT_RE.split(val, maxsplit=1)[0].strip()

@@ -10,7 +10,7 @@ import re
 import secrets
 import time
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
@@ -38,6 +38,24 @@ _ALLOWED_PORTS: frozenset[int] = frozenset({80, 443})
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 
 _URL_KEY_TOKENS: tuple[str, ...] = ("url", "link", "href", "uri", "src", "endpoint")
+_PROSE_META_KEYS: frozenset[str] = frozenset(
+    {
+        "title",
+        "summary",
+        "ementa",
+        "descricao",
+        "situation",
+        "type",
+        "source",
+        "number",
+        "date",
+        "publication",
+        "subject",
+        "indexation",
+        "tags",
+        "origin",
+    }
+)
 _URI_SCHEME_RE = re.compile(
     r"^(?:https?|file|ftp|ftps|gopher|data|javascript|dict|ldap|ldaps|sftp|tftp|ssh|ws|wss):",
     re.IGNORECASE,
@@ -247,11 +265,13 @@ def _validate_ref_urls(
     allowed_domains: tuple[str, ...],
     is_url_key: bool = False,
 ) -> bool:
-    """Recursively validate every URL field inside *value*; returns True if any URL was checked."""
+    """Recursively validate URL fields inside *value*; returns True iff a URL key was checked."""
     if isinstance(value, dict):
         found = False
         for key, item in value.items():
             key_lower = str(key).lower()
+            if key_lower in _PROSE_META_KEYS:
+                continue
             child_is_url = any(tok in key_lower for tok in _URL_KEY_TOKENS)
             if _validate_ref_urls(
                 item,
@@ -276,14 +296,15 @@ def _validate_ref_urls(
         stripped = value.strip()
         if not stripped:
             return False
-        if (
-            is_url_key
-            or "://" in stripped
+        if is_url_key:
+            _validate_live_url(value, spec=spec, allowed_domains=allowed_domains)
+            return True
+        if not any(ch.isspace() for ch in stripped) and (
+            "://" in stripped
             or stripped.startswith("//")
             or _URI_SCHEME_RE.match(stripped)
         ):
             _validate_live_url(value, spec=spec, allowed_domains=allowed_domains)
-            return True
     return False
 
 
@@ -334,20 +355,34 @@ def _truncate_markdown(doc: dict[str, Any], *, max_chars: int | None) -> dict[st
 
 
 def create_mcp_server(
-    data_dir: str | Path,
+    data_dir: str | Path | None = None,
     *,
+    databases: Sequence[str | Path] | Mapping[str, str | Path] | None = None,
     allow_live_fetch: bool = False,
     client_factory: Callable[[], Any] | None = None,
     server_kwargs: Mapping[str, Any] | None = None,
 ) -> Any:
     """Build a configured MCP server exposing local archive and optional live tools."""
     server_cls, _ = _load_mcp_server_class()
-    index = AsyncArchiveIndex(data_dir)
+
+    def _make_index() -> AsyncArchiveIndex:
+        if databases is not None:
+            return AsyncArchiveIndex(data_dir, databases=databases)
+        return AsyncArchiveIndex(data_dir)
+
+    index: AsyncArchiveIndex | None = _make_index()
+    active_lifespans = 0
     make_client = client_factory or _default_client_factory
 
     shared_client: Any | None = None
     client_lock = asyncio.Lock()
     ref_cache: OrderedDict[str, tuple[str, dict[str, Any], float]] = OrderedDict()
+
+    def _get_index() -> AsyncArchiveIndex:
+        nonlocal index
+        if index is None:
+            index = _make_index()
+        return index
 
     def _prune_expired_refs(now: float) -> None:
         expired = [tok for tok, (_, _, exp) in ref_cache.items() if exp <= now]
@@ -374,17 +409,25 @@ def create_mcp_server(
             await client.__aexit__(None, None, None)
 
     async def _close_resources() -> None:
+        nonlocal index
+        current_index = index
+        index = None
         try:
             await _close_live_client()
         finally:
-            await index.aclose()
+            if current_index is not None:
+                await current_index.aclose()
 
     @asynccontextmanager
     async def _lifespan(_server: Any) -> AsyncIterator[None]:
+        nonlocal active_lifespans
+        active_lifespans += 1
         try:
             yield
         finally:
-            await _close_resources()
+            active_lifespans = max(0, active_lifespans - 1)
+            if active_lifespans == 0:
+                await _close_resources()
 
     instructions = (
         "Query archived Brazilian federal, state, and environmental legislation "
@@ -404,7 +447,7 @@ def create_mcp_server(
     @server.tool()
     async def list_sources() -> list[dict[str, Any]]:
         """List all 30 registered Brazilian legislation sources with local archive counts."""
-        archived_entries = await index.sources()
+        archived_entries = await _get_index().sources()
         archived_by_key: dict[str, dict[str, Any]] = {}
         for entry in archived_entries:
             key = entry["source"].lower()
@@ -450,7 +493,7 @@ def create_mcp_server(
         if requested_limit <= 0:
             return []
         capped_limit = min(requested_limit, _MAX_SEARCH_LIMIT)
-        hits = await index.query(
+        hits = await _get_index().query(
             query,
             sources=sources,
             year=year,
@@ -467,7 +510,7 @@ def create_mcp_server(
     ) -> dict[str, Any] | None:
         """Retrieve a full archived norm by source and integer id, truncating safely at max_chars."""
         capped_chars = _clamp_max_chars(max_chars)
-        doc = await index.get(source, int(doc_id))
+        doc = await _get_index().get(source, int(doc_id))
         if doc is None:
             return None
         return _truncate_markdown(doc, max_chars=capped_chars)
@@ -558,18 +601,22 @@ def create_mcp_server(
             cached_raw = cached[1]
             if not ref_payload:
                 ref_payload = dict(cached_raw)
+                if isinstance(ref_payload.get("document_url"), str):
+                    ref_payload["document_url"] = ref_payload["document_url"].strip()
             else:
                 cached_url = str(
                     cached_raw.get("document_url") or cached_raw.get("url") or ""
-                )
+                ).strip()
                 provided_url = str(
                     ref_payload.get("document_url") or ref_payload.get("url") or ""
-                )
+                ).strip()
                 if not provided_url or provided_url == cached_url:
                     merged = dict(cached_raw)
                     for key, value in ref_payload.items():
                         if key != "extra":
                             merged[key] = value
+                    if isinstance(merged.get("document_url"), str):
+                        merged["document_url"] = merged["document_url"].strip()
                     ref_payload = merged
 
         if "document_url" not in ref_payload and "url" in ref_payload:
@@ -595,8 +642,9 @@ def create_mcp_server(
 
 
 def run_mcp_server(
-    data_dir: str | Path,
+    data_dir: str | Path | None = None,
     *,
+    databases: Sequence[str | Path] | Mapping[str, str | Path] | None = None,
     allow_live_fetch: bool = False,
     transport: Literal["stdio", "streamable-http"] = "stdio",
     host: str = "127.0.0.1",
@@ -620,11 +668,13 @@ def run_mcp_server(
         if transport == "streamable-http" and major < 2
         else None
     )
-    server = create_mcp_server(
-        data_dir,
-        allow_live_fetch=allow_live_fetch,
-        server_kwargs=server_kwargs,
-    )
+    create_kwargs: dict[str, Any] = {
+        "allow_live_fetch": allow_live_fetch,
+        "server_kwargs": server_kwargs,
+    }
+    if databases is not None:
+        create_kwargs["databases"] = databases
+    server = create_mcp_server(data_dir, **create_kwargs)
     if transport == "stdio":
         server.run(transport="stdio")
         return

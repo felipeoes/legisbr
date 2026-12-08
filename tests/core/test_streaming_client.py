@@ -1240,3 +1240,168 @@ async def test_async_client_ocr_dpi_default_low_memory_thread_ocr_and_aclosing(
             )
             assert "low_memory" in doc.text_markdown
             assert doc.raw is None
+
+
+async def test_async_client_close_marks_closed_before_await_preventing_leaks(
+    monkeypatch,
+):
+    """#31: Concurrent operations during AsyncClient.close() must fail immediately and leak nothing."""
+    from legisbr.registry import get_spec
+
+    client = AsyncClient(ocr="openai:gpt-4.1-mini")
+    spec_ac = get_spec("ac")
+    spec_sp = get_spec("sp")
+    http_ac = client._get_http_client(spec_ac)
+
+    entered_close = asyncio.Event()
+    allow_finish = asyncio.Event()
+    real_close = http_ac.close
+
+    async def slow_close() -> None:
+        entered_close.set()
+        await allow_finish.wait()
+        await real_close()
+
+    http_ac.close = slow_close  # type: ignore[method-assign]
+    close_task = asyncio.create_task(client.close())
+    await entered_close.wait()
+
+    # Client is already marked closed while awaiting http_ac.close().
+    assert client._closed is True
+    with pytest.raises(RuntimeError, match="Client is closed"):
+        client._get_http_client(spec_sp)
+    with pytest.raises(RuntimeError, match="Client is closed"):
+        client._ensure_pdf_runner()
+    with pytest.raises(RuntimeError, match="Client is closed"):
+        await client._ensure_ocr(spec_sp)
+    with pytest.raises(RuntimeError, match="Client is closed"):
+        await client.__aenter__()
+
+    allow_finish.set()
+    await close_task
+    assert client._http_clients == {}
+    assert client._pdf_runner is None
+    assert client._ocr is None
+
+
+async def test_async_client_run_with_types_uses_scraper_run_and_survives_save_error(
+    monkeypatch,
+):
+    """#32: AsyncClient.run(..., types=[...], limit=None) delegates to scraper.run(types=types)."""
+    from contextlib import asynccontextmanager
+
+    stream_called = False
+    run_types_seen: list[object] = []
+
+    class ThreeDocsScraper(BaseScraper):
+        name = "THREE_DOCS"
+        base_url = "https://example.org"
+        types = {"Lei": 1, "Decreto": 2}
+        capabilities = SearchCapabilities(native_year=True, native_type=True)
+
+        async def list_type(self, year, name, value):
+            for i in range(1, 4):
+                yield {
+                    "year": year,
+                    "type": name,
+                    "title": f"{name} nº {i}/{year}",
+                    "document_url": f"https://example.org/{name.lower()}/{i}",
+                }
+
+        async def fetch(self, ref):
+            return document(
+                year=ref["year"],
+                type=ref["type"],
+                title=ref["title"],
+                document_url=ref["document_url"],
+            )
+
+        async def run(self, *, types=None):
+            run_types_seen.append(types)
+            return await super().run(types=types)
+
+        @asynccontextmanager
+        async def stream(self, **kwargs):
+            nonlocal stream_called
+            stream_called = True
+            async with super().stream(**kwargs) as docs:
+                yield docs
+
+    class FailFirstSaveSink:
+        def __init__(self) -> None:
+            self.saved: list[str] = []
+            self.errors: list[ErrorRecord] = []
+            self.calls = 0
+
+        async def iter_keys(self):
+            if False:
+                yield ("", "")
+
+        async def save(self, doc, *, ref_url="", ref_title=""):
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("save boom on first doc")
+            self.saved.append(doc.title)
+
+        async def record_error(self, error: ErrorRecord):
+            self.errors.append(error)
+
+        async def start_run(self, scraper: str) -> int:
+            return 1
+
+        async def finish_run(self, run_id, docs, errors, llm_usage=None, stats=None):
+            return None
+
+    fake_spec = _make_fake_spec(
+        ThreeDocsScraper,
+        code="threedocs",
+        name="THREE_DOCS",
+        workers=1,
+        capabilities=ThreeDocsScraper.capabilities,
+    )
+    monkeypatch.setattr("legisbr.client.get_spec", lambda name: fake_spec)
+
+    sink = FailFirstSaveSink()
+    async with AsyncClient(workers=1) as client:
+        result = await client.run("threedocs", year=2024, types=["Lei"], store=sink)
+
+    assert stream_called is False
+    assert run_types_seen == [["Lei"]]
+    assert result.docs == 2
+    assert result.errors == 1
+    assert len(sink.saved) == 2
+    assert all(title.startswith("Lei ") for title in sink.saved)
+    assert len(sink.errors) == 1
+    assert sink.errors[0].url == "https://example.org/lei/1"
+
+
+def test_close_sync_client_resources_on_loop_thread_tracks_shutdown_task():
+    """#46: Loop-thread shutdown task is retained in _SHUTDOWN_TASKS until completion."""
+    from legisbr import client as client_mod
+    from legisbr._sync import _LoopThread
+
+    lt = _LoopThread(name="legisbr-sync-shutdown-task")
+    ac = AsyncClient()
+    observed_tracked = False
+    entered_close = asyncio.Event()
+    orig_close = ac.close
+
+    async def tracked_close() -> None:
+        nonlocal observed_tracked
+        observed_tracked = bool(client_mod._SHUTDOWN_TASKS)
+        entered_close.set()
+        await orig_close()
+
+    ac.close = tracked_close  # type: ignore[method-assign]
+
+    async def trigger_on_loop() -> None:
+        client_mod._close_sync_client_resources(ac, lt)
+        await entered_close.wait()
+
+    lt.submit(trigger_on_loop())
+    thread = lt._thread
+    if thread is not None:
+        thread.join(timeout=2.0)
+    assert thread is None or not thread.is_alive()
+    assert observed_tracked is True
+    assert not client_mod._SHUTDOWN_TASKS

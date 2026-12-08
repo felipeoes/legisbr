@@ -599,25 +599,18 @@ async def _run_search(args: argparse.Namespace, cfg: Settings) -> int:
     import json
 
     from legisbr.client import AsyncClient
+    from legisbr.registry import get_spec
 
+    spec = get_spec(args.source)
     years = _resolve_years(args.year, args.years, default=None)
     items: list[dict[str, Any]] = []
-    ocr: Any | None = None
-    if args.fetch and cfg.llm_model:
-        from legisbr.core.ocr import OCR
-
-        ocr = OCR(
-            cfg.llm_model,
-            batch_size=cfg.llm_batch_size,
-            concurrency=cfg.llm_concurrency,
-            pdf_input=cfg.llm_pdf_input,
-        )
-    async with AsyncClient(
-        ocr=ocr,
-        proxy_file=cfg.proxy_file_path,
-        proxy_endpoint=cfg.proxy_endpoint,
-        pdf_workers=cfg.pdf_workers,
-    ) as client:
+    client_kwargs: dict[str, Any] = {
+        "proxy_file": cfg.proxy_file_path,
+        "proxy_endpoint": cfg.proxy_endpoint,
+        "pdf_workers": cfg.pdf_workers,
+    }
+    need_ocr_fetch = bool(args.fetch and cfg.llm_model and spec.needs_ocr)
+    async with AsyncClient(ocr=None, **client_kwargs) as client:
         results = await client.search(
             args.source,
             years=years,
@@ -628,11 +621,23 @@ async def _run_search(args: argparse.Namespace, cfg: Settings) -> int:
             limit=args.limit,
             strict_native=args.strict_native,
         )
-        if args.fetch:
-            docs = await client.fetch_many(results)
+        if args.fetch and not need_ocr_fetch:
+            docs = await client.fetch_many(results) if results else []
             items = [doc.model_dump(exclude={"raw", "raw_ext"}) for doc in docs]
-        else:
+        elif not args.fetch:
             items = results.to_dicts()
+    if need_ocr_fetch and results:
+        from legisbr.core.ocr import OCR
+
+        ocr = OCR(
+            cfg.llm_model,
+            batch_size=cfg.llm_batch_size,
+            concurrency=cfg.llm_concurrency,
+            pdf_input=cfg.llm_pdf_input,
+        )
+        async with AsyncClient(ocr=ocr, **client_kwargs) as fetch_client:
+            docs = await fetch_client.fetch_many(results)
+        items = [doc.model_dump(exclude={"raw", "raw_ext"}) for doc in docs]
 
     if args.format == "json":
         print(json.dumps(items, ensure_ascii=False, indent=2))
@@ -663,11 +668,13 @@ async def _run_search(args: argparse.Namespace, cfg: Settings) -> int:
     return 0
 
 
-def _open_archive_index(cfg: Settings, data_dir: Path | None) -> Any:
-    from legisbr.core.archive import AsyncArchiveIndex, _source_name_for
+def _discover_archive_target(
+    cfg: Settings, data_dir: Path | None
+) -> tuple[Path | None, dict[str, Path] | None]:
+    from legisbr.core.archive import _source_name_for
 
     if data_dir is not None:
-        return AsyncArchiveIndex(data_dir)
+        return data_dir, None
     roots: list[Path] = [cfg.save_dir]
     for extra_root in (
         cfg.state_legislation_save_dir,
@@ -676,7 +683,7 @@ def _open_archive_index(cfg: Settings, data_dir: Path | None) -> Any:
         if extra_root is not None and extra_root not in roots:
             roots.append(extra_root)
     if len(roots) == 1:
-        return AsyncArchiveIndex(roots[0])
+        return roots[0], None
     databases: dict[str, Path] = {}
     for root in roots:
         if not root.exists():
@@ -690,6 +697,15 @@ def _open_archive_index(cfg: Settings, data_dir: Path | None) -> Any:
         for db_path in sorted(root.glob("*/documents.db")):
             if db_path.is_file():
                 databases[_source_name_for(db_path)] = db_path
+    return None, databases
+
+
+def _open_archive_index(cfg: Settings, data_dir: Path | None) -> Any:
+    from legisbr.core.archive import AsyncArchiveIndex
+
+    resolved_dir, databases = _discover_archive_target(cfg, data_dir)
+    if databases is None:
+        return AsyncArchiveIndex(resolved_dir)
     return AsyncArchiveIndex(databases=databases)
 
 
@@ -745,14 +761,17 @@ async def _run_index(args: argparse.Namespace, cfg: Settings) -> int:
 def _run_mcp_serve(args: argparse.Namespace, cfg: Settings) -> int:
     from legisbr.mcp_server import run_mcp_server
 
-    data_dir = args.data_dir or cfg.save_dir
-    run_mcp_server(
-        data_dir,
-        allow_live_fetch=args.allow_live_fetch,
-        transport=args.transport,
-        host=args.host,
-        port=args.port,
-    )
+    _configure_logging(verbose=False)
+    data_dir, databases = _discover_archive_target(cfg, args.data_dir)
+    kwargs: dict[str, Any] = {
+        "allow_live_fetch": args.allow_live_fetch,
+        "transport": args.transport,
+        "host": args.host,
+        "port": args.port,
+    }
+    if databases is not None:
+        kwargs["databases"] = databases
+    run_mcp_server(data_dir, **kwargs)
     return 0
 
 
@@ -892,7 +911,10 @@ def main(argv: list[str] | None = None, *, settings: Settings | None = None) -> 
     if args.command == "list":
         return _run_list(as_json=args.json)
     if args.command == "mcp" and args.mcp_command == "serve":
-        return _run_mcp_serve(args, settings or load_settings())
+        try:
+            return _run_mcp_serve(args, settings or load_settings())
+        except KeyboardInterrupt:
+            return 130
     import asyncio
 
     try:

@@ -409,3 +409,25 @@ def test_settings_dotenv_bom_export_tab_comments_empty_ints_and_repr_redaction(
     rendered = repr(settings)
     assert "s3cr3t" not in rendered
     assert "proxy.example" not in rendered
+
+
+def test_settings_dotenv_unescapes_double_quoted_quotes_and_backslashes(tmp_path: Path):
+    """#45: Double-quoted escapes (\\\" and \\\\) unescape cleanly while single quotes stay literal."""
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\n".join(
+            [
+                r'PROXY_ENDPOINT="http://user:p\"ss@proxy.example/list" # comment',
+                r'SAVE_DIR="C:\\data\\legis"',
+                r'LOG_DIR="C:\Users\alice\logs"',
+                r"""PROXY_FILE_PATH='literal\"quote\\slash'""",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    settings = Settings.from_env(env_file=env_file, environ={})
+    assert settings.proxy_endpoint == 'http://user:p"ss@proxy.example/list'
+    assert settings.save_dir == Path(r"C:\data\legis")
+    assert settings.log_dir == Path(r"C:\Users\alice\logs")
+    assert settings.proxy_file_path == r"literal\"quote\\slash"

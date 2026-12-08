@@ -931,3 +931,279 @@ async def test_mcp_hybrid_and_minio_hosts_allowed_and_gov_br_path_scoped(tmp_pat
         assert len(fake_client.fetch_calls) == before_calls
     finally:
         await server.aclose()
+
+
+async def test_mcp_validate_ref_urls_allows_prose_metadata_and_strips_cached_url(
+    tmp_path,
+):
+    """#10: Portuguese 'Data:' / URLs in prose metadata must not trigger false SSRF errors,
+    non-URL fields must not satisfy has_url, and padded cached document_url still merges _ref_id."""
+
+    class _ProseMetaClient(_FakeClient):
+        async def search(self, source: str, **kwargs: Any) -> SearchResults:
+            item = NormRef.from_raw(
+                source,
+                {
+                    "title": "Lei nº 1/2024 - Data: 01/01/2024",
+                    "year": 2024,
+                    "type": "Lei",
+                    "situation": "Vigente",
+                    "summary": (
+                        "Data: 01/01/2024 - Dispõe sobre publicação no portal "
+                        "https://www.planalto.gov.br/ccivil_03/leis/l1.htm"
+                    ),
+                    "date": "Data: 01/01/2024",
+                    "publication": "DOU https://www.in.gov.br/web/dou/-/lei-1",
+                    # Leading/trailing whitespace in raw scraper output must still match stripped url.
+                    "document_url": "  https://www2.camara.leg.br/legin/fed/lei/2024/lei-1.html  ",
+                    "_internal_link": "https://www2.camara.leg.br/legin/fed/lei/2024/lei-1-texto.html",
+                },
+            )
+            return SearchResults(source=source, query=Query(), items=(item,))
+
+    fake_client = _ProseMetaClient()
+    server = create_mcp_server(
+        tmp_path, allow_live_fetch=True, client_factory=lambda: fake_client
+    )
+    try:
+        refs = _extract_tool_result(
+            await server.call_tool(
+                "live_search_norms", {"source": "federal", "year": 2024, "limit": 1}
+            )
+        )
+        assert len(refs) == 1
+
+        # 1. Fetching via the returned dict (with _ref_id + prose metadata + padded raw document_url)
+        #    succeeds and restores _internal_link.
+        fetched = _extract_tool_result(
+            await server.call_tool(
+                "live_fetch_norm", {"source": "federal", "ref": refs[0]}
+            )
+        )
+        assert fetched["title"] == refs[0]["title"]
+        assert "_internal_link" in fake_client.fetch_calls[-1][1]
+        assert fake_client.fetch_calls[-1][1]["document_url"] == (
+            "https://www2.camara.leg.br/legin/fed/lei/2024/lei-1.html"
+        )
+
+        # 2. Fetching by bare handle {"_ref_id": ...} also succeeds with prose metadata & padded URL.
+        fetched_by_id = _extract_tool_result(
+            await server.call_tool(
+                "live_fetch_norm",
+                {"source": "federal", "ref": {"_ref_id": refs[0]["_ref_id"]}},
+            )
+        )
+        assert fetched_by_id["document_url"] == (
+            "https://www2.camara.leg.br/legin/fed/lei/2024/lei-1.html"
+        )
+
+        # 3. Direct ref with Portuguese "Data:" and prose URL in summary/unknown text field succeeds.
+        direct_ref = {
+            "document_url": "https://www2.camara.leg.br/legin/fed/lei/2024/lei-2.html",
+            "title": "Lei nº 2/2024",
+            "summary": "Data: 15/03/2024 - Ver https://www.planalto.gov.br/ccivil_03/",
+            "notes": "Data: 15/03/2024 nota livre com https://example.org/info",
+        }
+        fetched_direct = _extract_tool_result(
+            await server.call_tool(
+                "live_fetch_norm", {"source": "federal", "ref": direct_ref}
+            )
+        )
+        assert fetched_direct["document_url"] == direct_ref["document_url"]
+
+        # 4. Non-URL fields must NOT satisfy has_url when document_url is missing.
+        before = len(fake_client.fetch_calls)
+        for missing_url_ref in (
+            {"summary": "https://www2.camara.leg.br/legin/fed/lei/2024/lei-1.html"},
+            {
+                "custom_field": "https://www2.camara.leg.br/legin/fed/lei/2024/lei-1.html"
+            },
+        ):
+            with pytest.raises(Exception) as exc_info:
+                await server.call_tool(
+                    "live_fetch_norm", {"source": "federal", "ref": missing_url_ref}
+                )
+            cause = exc_info.value.__cause__ or exc_info.value
+            assert isinstance(cause, ValueError) and "document_url" in str(cause)
+
+        # 5. Standalone SSRF URL in an unknown non-URL field (no whitespace) is still rejected.
+        for ssrf_ref in (
+            {
+                "document_url": "https://www2.camara.leg.br/legin/fed/lei/2024/lei-1.html",
+                "custom_field": "http://169.254.169.254/latest/meta-data/",
+            },
+            {
+                "document_url": "https://www2.camara.leg.br/legin/fed/lei/2024/lei-1.html",
+                "custom_field": "file:///etc/passwd",
+            },
+        ):
+            with pytest.raises(Exception):
+                await server.call_tool(
+                    "live_fetch_norm", {"source": "federal", "ref": ssrf_ref}
+                )
+        assert len(fake_client.fetch_calls) == before
+    finally:
+        await server.aclose()
+
+
+async def test_mcp_lifespan_supports_sequential_and_concurrent_sessions(
+    tmp_path, monkeypatch
+):
+    """#11: Refcounted _lifespan + lazy _get_index() survives mcp 1.x multi-session lifespans."""
+    from legisbr import mcp_server as mcp_mod
+
+    await _build_archive(tmp_path)
+    created_indexes: list[Any] = []
+    real_async_index = mcp_mod.AsyncArchiveIndex
+
+    def spy_index(*args: Any, **kwargs: Any) -> Any:
+        idx = real_async_index(*args, **kwargs)
+        created_indexes.append(idx)
+        return idx
+
+    monkeypatch.setattr(mcp_mod, "AsyncArchiveIndex", spy_index)
+
+    fake_clients: list[_FakeClient] = []
+
+    def make_client() -> _FakeClient:
+        c = _FakeClient()
+        fake_clients.append(c)
+        return c
+
+    server = create_mcp_server(
+        tmp_path, allow_live_fetch=True, client_factory=make_client
+    )
+    lifespan_fn = (
+        getattr(server, "_lifespan", None)
+        or getattr(getattr(server, "settings", None), "lifespan", None)
+        or getattr(getattr(server, "_lowlevel_server", None), "lifespan", None)
+        or getattr(getattr(server, "_mcp_server", None), "lifespan", None)
+    )
+    assert lifespan_fn is not None
+
+    # 1. Sequential sessions (mcp 1.x session 1 closes, then session 2 opens):
+    async with lifespan_fn(server):
+        s1 = _extract_tool_result(await server.call_tool("list_sources", {}))
+        assert len(s1) == 30
+        _extract_tool_result(
+            await server.call_tool(
+                "live_search_norms", {"source": "federal", "year": 2024, "limit": 1}
+            )
+        )
+    assert created_indexes[0]._index._closed is True
+    assert fake_clients[0].exit_count == 1
+
+    # Session 2 lazily recreates AsyncArchiveIndex & live client cleanly.
+    async with lifespan_fn(server):
+        s2 = _extract_tool_result(await server.call_tool("list_sources", {}))
+        assert len(s2) == 30
+        hits = _extract_tool_result(
+            await server.call_tool("search_legislation", {"query": "constituicao"})
+        )
+        assert len(hits) == 1
+        doc = _extract_tool_result(
+            await server.call_tool(
+                "get_legislation", {"source": "ac", "doc_id": hits[0]["id"]}
+            )
+        )
+        assert doc is not None
+    assert len(created_indexes) == 2
+    assert created_indexes[1]._index._closed is True
+
+    # 2. Overlapping concurrent sessions: Session 1 exit must NOT close resources while Session 2 is active.
+    cm1 = lifespan_fn(server)
+    cm2 = lifespan_fn(server)
+    await cm1.__aenter__()
+    await cm2.__aenter__()
+    _extract_tool_result(await server.call_tool("list_sources", {}))
+    _extract_tool_result(
+        await server.call_tool(
+            "live_search_norms", {"source": "federal", "year": 2024, "limit": 1}
+        )
+    )
+    idx_active = created_indexes[-1]
+    client_active = fake_clients[-1]
+    # Session 1 disconnects while Session 2 is still running:
+    await cm1.__aexit__(None, None, None)
+    assert idx_active._index._closed is False
+    assert client_active.exit_count == 0
+    hits_during = _extract_tool_result(
+        await server.call_tool("search_legislation", {"query": "hidricos"})
+    )
+    assert len(hits_during) == 1
+    # Session 2 disconnects -> refcount drops to 0 -> both close cleanly.
+    await cm2.__aexit__(None, None, None)
+    assert idx_active._index._closed is True
+    assert client_active.exit_count == 1
+
+
+async def test_mcp_create_and_run_accept_explicit_databases_mapping(
+    tmp_path, monkeypatch
+):
+    """#29: create_mcp_server / run_mcp_server support multi-root databases mapping."""
+    from legisbr import mcp_server as mod
+
+    state_root = tmp_path / "states"
+    env_root = tmp_path / "env"
+    async with Store(
+        state_root / "ACRE" / "documents.db", fts=True, source="ACRE"
+    ) as s:
+        await s.save(
+            _make_doc(
+                year=2024,
+                title="Lei Estadual do Acre",
+                document_url="https://legis.ac.gov.br/1",
+                text_markdown=(
+                    "Art. 1º Protege a floresta amazônica acreana e os recursos "
+                    "naturais estaduais."
+                ),
+            )
+        )
+    async with Store(
+        env_root / "CONAMA" / "documents.db", fts=True, source="CONAMA"
+    ) as c:
+        await c.save(
+            _make_doc(
+                year=2024,
+                title="Resolução CONAMA",
+                document_url="https://conama.mma.gov.br/1",
+                text_markdown=(
+                    "Art. 1º Dispõe sobre licenciamento ambiental federal e "
+                    "proteção dos biomas."
+                ),
+            )
+        )
+
+    databases = {
+        "ACRE": state_root / "ACRE" / "documents.db",
+        "CONAMA": env_root / "CONAMA" / "documents.db",
+    }
+    server = create_mcp_server(databases=databases)
+    try:
+        sources = _extract_tool_result(await server.call_tool("list_sources", {}))
+        by_code = {item["code"]: item for item in sources}
+        assert by_code["ac"]["archived_documents"] == 1
+        assert by_code["conama"]["archived_documents"] == 1
+        hits = _extract_tool_result(
+            await server.call_tool("search_legislation", {"query": "licenciamento"})
+        )
+        assert len(hits) == 1 and hits[0]["source"] == "CONAMA"
+    finally:
+        await server.aclose()
+
+    captured: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+
+    class _DummyServer:
+        def run(self, transport: str = "stdio", **kwargs: Any) -> None:
+            return None
+
+    def spy_create(*args: Any, **kwargs: Any) -> _DummyServer:
+        captured.append((args, kwargs))
+        return _DummyServer()
+
+    monkeypatch.setattr(mod, "_load_mcp_server_class", lambda: (_DummyServer, 2))
+    monkeypatch.setattr(mod, "create_mcp_server", spy_create)
+    run_mcp_server(None, databases=databases, transport="stdio")
+    assert len(captured) == 1
+    assert captured[0][0] == (None,)
+    assert captured[0][1]["databases"] == databases

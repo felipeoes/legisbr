@@ -1073,3 +1073,198 @@ def test_sync_client_ssrf_eager_limit_validation_and_single_bind(monkeypatch):
         assert len(searched) == 1
         assert res[0].fetch().title == "Lei 1/2024"
     assert async_bind_calls == 0
+
+
+def test_loop_thread_submit_and_bridge_stream_keyboard_interrupt_cancel_cleanly(
+    monkeypatch,
+):
+    """#28: KeyboardInterrupt in _LoopThread.submit() and _BridgeStream.__next__() cancels and re-raises."""
+    from contextlib import aclosing
+
+    from legisbr._sync import _BridgeStream, _LoopThread
+
+    # 1. _LoopThread.submit() cancels the background coroutine and re-raises KeyboardInterrupt.
+    lt = _LoopThread(name="legisbr-sync-ki-test")
+    started = threading.Event()
+    cancelled = threading.Event()
+    try:
+
+        async def _blocking() -> None:
+            started.set()
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+        real_start_future = lt.start_future
+
+        def _interrupting_start_future(coro):
+            fut = real_start_future(coro)
+            orig_result = fut.result
+            first_call = True
+
+            def _fake_result(timeout=None):
+                nonlocal first_call
+                if first_call:
+                    first_call = False
+                    assert started.wait(timeout=2.0)
+                    raise KeyboardInterrupt("simulated ctrl-c")
+                return orig_result(timeout=timeout)
+
+            fut.result = _fake_result  # type: ignore[method-assign]
+            return fut
+
+        monkeypatch.setattr(lt, "start_future", _interrupting_start_future)
+        with pytest.raises(KeyboardInterrupt, match="simulated ctrl-c"):
+            lt.submit(_blocking())
+        assert cancelled.wait(timeout=2.0)
+    finally:
+        lt.close()
+
+    # 2. _BridgeStream.__next__() cancels the background producer and re-raises KeyboardInterrupt.
+    lt2 = _LoopThread(name="legisbr-sync-stream-ki-test")
+    prod_started = threading.Event()
+    prod_cancelled = threading.Event()
+    closed_callback = threading.Event()
+    try:
+
+        async def _slow_gen():
+            prod_started.set()
+            try:
+                await asyncio.sleep(60)
+                yield 1
+            except asyncio.CancelledError:
+                prod_cancelled.set()
+                raise
+
+        stream = _BridgeStream(
+            lt2,
+            lambda: aclosing(_slow_gen()),
+            on_close=closed_callback.set,
+        )
+        assert prod_started.wait(timeout=2.0)
+
+        class _InterruptingCond:
+            def __init__(self, real_cond):
+                self._real = real_cond
+                self._raised = False
+
+            def __enter__(self):
+                return self._real.__enter__()
+
+            def __exit__(self, *exc):
+                return self._real.__exit__(*exc)
+
+            def wait(self, timeout=None):
+                if not self._raised:
+                    self._raised = True
+                    raise KeyboardInterrupt("stream ctrl-c")
+                return self._real.wait(timeout=timeout)
+
+            def __getattr__(self, name):
+                return getattr(self._real, name)
+
+        stream._state.cond = _InterruptingCond(stream._state.cond)  # type: ignore[assignment]
+        with pytest.raises(KeyboardInterrupt, match="stream ctrl-c"):
+            next(stream)
+        assert stream._exhausted is True
+        assert stream._state.closed is True
+        assert prod_cancelled.wait(timeout=2.0)
+        assert closed_callback.wait(timeout=2.0)
+    finally:
+        lt2.close()
+
+
+def test_top_level_scrape_weakref_finalizer_cleans_up_stream_and_owned_client(
+    monkeypatch,
+):
+    """#28: Dropping an unclosed legisbr.scrape() stream under backpressure tears down thread & client."""
+    import gc
+
+    class FastProducerScraper(BaseScraper):
+        name = "GC_TEST"
+        base_url = "https://example.org"
+
+        async def list_documents(self, year):
+            for i in range(100):
+                yield {
+                    "year": year,
+                    "type": "Lei",
+                    "title": f"Lei nº {i}/{year}",
+                    "document_url": f"https://example.org/{year}/{i}",
+                }
+
+        async def fetch(self, ref):
+            return document(
+                year=ref["year"],
+                type=ref["type"],
+                title=ref["title"],
+                document_url=ref["document_url"],
+            )
+
+    fake_spec = _make_fake_spec(FastProducerScraper, code="gctest", name="GC_TEST")
+    monkeypatch.setattr("legisbr.client.get_spec", lambda name: fake_spec)
+
+    threads_before = {t.ident for t in threading.enumerate()}
+
+    def _leak_stream_under_backpressure() -> None:
+        stream = legisbr.scrape("gctest", year=2024, workers=2)
+        first = next(stream)
+        assert first.title == "Lei nº 0/2024"
+        # Wait until producer fills the bounded buffer and parks on backpressure.
+        deadline = time.monotonic() + 2.0
+        while not stream._state.producer_waiting and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert stream._state.producer_waiting is True
+        del stream
+
+    _leak_stream_under_backpressure()
+    gc.collect()
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        stray = [
+            t
+            for t in threading.enumerate()
+            if t.ident not in threads_before and t.name.startswith("legisbr-sync")
+        ]
+        if not stray:
+            break
+        time.sleep(0.02)
+    assert not [
+        t
+        for t in threading.enumerate()
+        if t.ident not in threads_before and t.name.startswith("legisbr-sync")
+    ]
+
+
+def test_loop_thread_startup_failure_does_not_deadlock(monkeypatch):
+    """#44: If asyncio.new_event_loop() raises inside _LoopThread._run(), submit() re-raises promptly."""
+    from legisbr._sync import _LoopThread
+
+    lt = _LoopThread(name="legisbr-sync-fail-start")
+    real_new_loop = asyncio.new_event_loop
+    fail_once = True
+
+    def _flaky_new_loop():
+        nonlocal fail_once
+        if fail_once:
+            fail_once = False
+            raise OSError("too many open files")
+        return real_new_loop()
+
+    monkeypatch.setattr(asyncio, "new_event_loop", _flaky_new_loop)
+    try:
+
+        async def _noop() -> int:
+            return 42
+
+        with pytest.raises(OSError, match="too many open files"):
+            lt.submit(_noop())
+        assert lt._loop is None
+        assert lt._thread is None
+
+        # Subsequent call recovers cleanly once new_event_loop succeeds.
+        assert lt.submit(_noop()) == 42
+    finally:
+        lt.close()

@@ -540,7 +540,7 @@ async def test_search_command_with_and_without_fetch(monkeypatch, capsys):
     assert created_clients[-1].kwargs["pdf_workers"] == 6
     assert created_ocrs == []
 
-    # Portal alias `-s Camara` also works cleanly and constructs OCR with all .env settings.
+    # Portal alias `-s Camara` (needs_ocr=False) works cleanly and skips OCR construction (#30).
     assert (
         await cli.async_main(
             ["search", "-s", "Camara", "--year", "2021", "--fetch"], settings=cfg
@@ -550,6 +550,19 @@ async def test_search_command_with_and_without_fetch(monkeypatch, capsys):
     md = capsys.readouterr().out
     assert "# Lei nº 14.133/2021" in md
     assert "normas gerais de licitação" in md
+    assert created_ocrs == []
+    assert created_clients[-1].kwargs["ocr"] is None
+    assert created_clients[-1].kwargs["pdf_workers"] == 6
+    assert len(created_clients[-1].fetch_many_calls) == 1
+
+    # OCR-capable source (`-s sp`, needs_ocr=True) constructs OCR with all .env settings on non-empty results.
+    assert (
+        await cli.async_main(
+            ["search", "-s", "sp", "--year", "2021", "--fetch"], settings=cfg
+        )
+        == 0
+    )
+    _ = capsys.readouterr().out
     assert len(created_ocrs) == 1
     assert created_ocrs[0].models == "anthropic:claude-haiku-5-5"
     assert created_ocrs[0].kwargs == {
@@ -560,6 +573,38 @@ async def test_search_command_with_and_without_fetch(monkeypatch, capsys):
     assert created_clients[-1].kwargs["ocr"] is created_ocrs[0]
     assert created_clients[-1].kwargs["pdf_workers"] == 6
     assert len(created_clients[-1].fetch_many_calls) == 1
+
+    # OCR-capable source with empty search results must NOT construct OCR (#30).
+    created_ocrs.clear()
+
+    class EmptySearchClient(FakeAsyncClient):
+        async def search(self, source, **kwargs):
+            return SearchResults(source=source, query=Query(), items=())
+
+    monkeypatch.setattr("legisbr.client.AsyncClient", EmptySearchClient)
+    assert (
+        await cli.async_main(
+            ["search", "-s", "sp", "--year", "2021", "--fetch"], settings=cfg
+        )
+        == 0
+    )
+    assert "No matching documents found." in capsys.readouterr().out
+    assert created_ocrs == []
+
+    # Non-OCR source succeeds even when OCR.__init__ would raise (e.g., missing API key / extra).
+    monkeypatch.setattr("legisbr.client.AsyncClient", FakeAsyncClient)
+
+    def _boom_ocr(*args, **kwargs):
+        raise RuntimeError("OPENAI_API_KEY missing")
+
+    monkeypatch.setattr("legisbr.core.ocr.OCR", _boom_ocr)
+    assert (
+        await cli.async_main(
+            ["search", "-s", "federal", "--year", "2021", "--fetch"], settings=cfg
+        )
+        == 0
+    )
+    assert "# Lei nº 14.133/2021" in capsys.readouterr().out
 
 
 def test_load_settings_exports_dotenv_provider_keys_and_respects_save_dir(
@@ -1334,3 +1379,78 @@ async def test_run_scraper_binds_active_pdf_runner_for_direct_ocr_without_proces
 
     assert len(seen_runners) == 2
     assert all(r is not None and r.executor_mode == "thread" for r in seen_runners)
+
+
+def test_mcp_serve_configures_stderr_logging_discovers_scoped_dirs_and_handles_sigint(
+    tmp_path, monkeypatch
+):
+    """#29: mcp serve configures stderr logging (emitting non-loopback warnings), discovers
+    STATE/SPECIFIC save dirs when --data-dir is omitted, and exits 130 on KeyboardInterrupt."""
+    import subprocess
+    import sys
+
+    # 1. Subprocess check without pytest caplog: non-loopback warning MUST appear on stderr.
+    probe = (
+        "from unittest.mock import MagicMock\n"
+        "from pathlib import Path\n"
+        "import legisbr.cli as cli\n"
+        "import legisbr.mcp_server as mcp_mod\n"
+        "class Dummy:\n"
+        "    def run(self, **kw): pass\n"
+        "mcp_mod._load_mcp_server_class = lambda: (Dummy, 2)\n"
+        "mcp_mod.create_mcp_server = lambda *a, **kw: Dummy()\n"
+        "rc = cli.main(['mcp', 'serve', '--data-dir', str(Path('.')), "
+        "'--transport', 'streamable-http', '--host', '0.0.0.0', '--allow-live-fetch'])\n"
+        "assert rc == 0\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", probe],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    assert "0.0.0.0" in proc.stderr
+    assert "unauthenticated MCP streamable-http server" in proc.stderr
+    assert proc.stdout == ""
+
+    # 2. Multi-root discovery when --data-dir is omitted and scoped dirs are configured.
+    base_dir = tmp_path / "base"
+    states_dir = tmp_path / "states"
+    env_dir = tmp_path / "env"
+    for p in (
+        base_dir / "LEGISLACAO_FEDERAL" / "documents.db",
+        states_dir / "ACRE" / "documents.db",
+        env_dir / "CONAMA" / "documents.db",
+    ):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"")
+
+    spy = MagicMock()
+    monkeypatch.setattr("legisbr.mcp_server.run_mcp_server", spy)
+    cfg = Settings(
+        save_dir=base_dir,
+        state_legislation_save_dir=states_dir,
+        specific_legislation_save_dir=env_dir,
+    )
+    rc = cli.main(["mcp", "serve"], settings=cfg)
+    assert rc == 0
+    spy.assert_called_once_with(
+        None,
+        allow_live_fetch=False,
+        transport="stdio",
+        host="127.0.0.1",
+        port=8000,
+        databases={
+            "LEGISLACAO_FEDERAL": base_dir / "LEGISLACAO_FEDERAL" / "documents.db",
+            "ACRE": states_dir / "ACRE" / "documents.db",
+            "CONAMA": env_dir / "CONAMA" / "documents.db",
+        },
+    )
+
+    # 3. KeyboardInterrupt during mcp serve returns exit code 130.
+    monkeypatch.setattr(
+        "legisbr.mcp_server.run_mcp_server",
+        MagicMock(side_effect=KeyboardInterrupt()),
+    )
+    assert cli.main(["mcp", "serve", "--data-dir", str(tmp_path)], settings=cfg) == 130
