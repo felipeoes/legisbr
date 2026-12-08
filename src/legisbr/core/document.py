@@ -48,6 +48,13 @@ class Document(BaseModel):
             }
         return data
 
+    @field_validator("year", mode="before")
+    @classmethod
+    def validate_year(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("year must be an integer, not a boolean")
+        return value
+
     @field_validator("title")
     @classmethod
     def validate_title(cls, value: str) -> str:

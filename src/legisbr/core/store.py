@@ -8,6 +8,7 @@ import json
 import os
 import re
 import sqlite3
+import uuid
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,7 +18,7 @@ from pydantic import ValidationError
 
 from legisbr.core.document import Document, clean_title
 from legisbr.core.sink import ErrorRecord
-from legisbr.registry import SourceInput, get_spec
+from legisbr.registry import Source, SourceInput, get_spec
 
 _T = TypeVar("_T")
 
@@ -97,11 +98,13 @@ _NON_SYNTAX_SQLITE_CODES: frozenset[int] = frozenset(
 )
 _FTS_SYNTAX_ERROR_MARKERS: tuple[str, ...] = (
     "fts5: syntax error",
+    "fts5: parser stack overflow",
     "syntax error",
     "no such column",
     "unterminated string",
     "malformed match expression",
     "unknown special query",
+    "expected integer, got",
 )
 
 # Raw files this store wrote: <year>/docs/<sha256><ext>, relative to the archive.
@@ -138,6 +141,11 @@ class SearchHit:
     document_url: str
     snippet: str
     rank: float
+
+
+def _temp_path(target: Path) -> Path:
+    """Build a unique sibling temp path for atomic replacement in the same directory."""
+    return target.with_name(f"{target.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
 
 
 def _check_fts5_available(connection: sqlite3.Connection) -> None:
@@ -304,8 +312,15 @@ class Store:
             try:
                 return await asyncio.shield(task)
             except asyncio.CancelledError:
-                # Finish the SQLite call before another task can use the connection.
-                await task
+                # Finish the SQLite call before another task can use the connection,
+                # even if cancellation arrives repeatedly while waiting.
+                while not task.done():
+                    try:
+                        await asyncio.shield(task)
+                    except BaseException:
+                        pass
+                if not task.cancelled():
+                    task.exception()
                 raise
 
     @staticmethod
@@ -458,7 +473,7 @@ class Store:
             file_path = self._raw_path(doc, ref_url, ref_title)
             target = self.root / file_path
             target.parent.mkdir(parents=True, exist_ok=True)
-            temporary = target.with_name(target.name + ".tmp")
+            temporary = _temp_path(target)
             try:
                 temporary.write_bytes(doc.raw)
                 os.replace(temporary, target)
@@ -551,13 +566,14 @@ class Store:
                 new = self.root / self._raw_path(doc, ref_url, ref_title)
         try:
             with self.connection:
-                self._insert(doc, ref_url, ref_title, file_path)
+                stored = self._insert(doc, ref_url, ref_title, file_path)
         except BaseException:
             # Content-addressed: a path other than the old one is a fresh orphan.
             if new is not None and new != old and self.path != ":memory:":
                 new.unlink(missing_ok=True)
             raise
-        if old is not None and old != new:
+        kept = self._owned_raw(stored)
+        if old is not None and old != kept:
             old.unlink(missing_ok=True)
 
     async def save(
@@ -901,8 +917,8 @@ class Store:
                             )
                             continue
                         safe_ref_url = (
-                            ref_url
-                            if isinstance(ref_url, str) and ref_url
+                            ref_url.strip()
+                            if isinstance(ref_url, str) and ref_url.strip()
                             else doc.document_url
                         )
                         safe_ref_title = (
@@ -945,7 +961,7 @@ def _export_json_target(
 ) -> int:
     count = 0
     target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = target.with_name(target.name + ".tmp")
+    temporary = _temp_path(target)
     try:
         with temporary.open("w", encoding="utf-8") as output:
             if fmt == "json":
@@ -1081,7 +1097,7 @@ def _export_parquet_connection(
     def write_query(target: Path, sql: str, params: tuple[Any, ...]) -> int:
         written = 0
         target.parent.mkdir(parents=True, exist_ok=True)
-        temporary = target.with_name(target.name + ".tmp")
+        temporary = _temp_path(target)
         try:
             with pq.ParquetWriter(temporary, schema, compression="zstd") as writer:
                 cursor = connection.execute(sql, params)
@@ -1210,6 +1226,11 @@ def _export_archive_with_count(
                 f"Output path suffix {out_path.suffix!r} conflicts with format {resolved_fmt!r}"
             )
 
+    if single_file is False and inferred_fmt is not None:
+        raise ValueError(
+            f"Cannot use single_file=False with file output path {out_path!s}; "
+            "pass a directory path or single_file=True"
+        )
     resolved_single = (inferred_fmt is not None) if single_file is None else single_file
     if resolved_single:
         result_path = (
@@ -1238,29 +1259,34 @@ def _export_archive_with_count(
 
             owned_conn, _ = _open_readonly(db_path)
     else:
-        candidate = Path(source_or_db)
-        if candidate.is_dir() and (candidate / "documents.db").is_file():
-            db_path = candidate / "documents.db"
-        elif candidate.is_file():
-            db_path = candidate
-        elif isinstance(source_or_db, str):
-            try:
-                spec = get_spec(source_or_db)
-            except ValueError as exc:
-                raise FileNotFoundError(candidate) from exc
+        if isinstance(source_or_db, Source):
+            spec = get_spec(source_or_db)
             db_path = spec.database_path(Path(data_dir))
             resolved_source = resolved_source or spec.name
             if not db_path.is_file():
                 raise FileNotFoundError(db_path)
         else:
-            raise FileNotFoundError(candidate)
+            candidate = Path(source_or_db)
+            if candidate.is_dir() and (candidate / "documents.db").is_file():
+                db_path = candidate / "documents.db"
+            elif candidate.is_file():
+                db_path = candidate
+            elif isinstance(source_or_db, str):
+                try:
+                    spec = get_spec(source_or_db)
+                except ValueError as exc:
+                    raise FileNotFoundError(candidate) from exc
+                db_path = spec.database_path(Path(data_dir))
+                resolved_source = resolved_source or spec.name
+                if not db_path.is_file():
+                    raise FileNotFoundError(db_path)
+            else:
+                raise FileNotFoundError(candidate)
 
-        if (
-            not resolved_source
-            and db_path.name == "documents.db"
-            and db_path.parent.name
-        ):
-            resolved_source = db_path.parent.name
+        if not resolved_source and db_path.name == "documents.db":
+            parent_name = db_path.resolve().parent.name
+            if parent_name:
+                resolved_source = parent_name
         from legisbr.core.archive import _open_readonly
 
         owned_conn, _ = _open_readonly(db_path)

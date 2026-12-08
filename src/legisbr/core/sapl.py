@@ -24,7 +24,7 @@ from legisbr.core.query import (
     UnsupportedQueryError,
     match_type_entry,
     matches_query,
-    normalize_number,
+    split_query_number,
 )
 from legisbr.core.scraper import (
     DEFAULT_INVALID_SITUATION,
@@ -530,7 +530,7 @@ class SAPLBaseScraper(BaseScraper):
             self._subjects_loaded = True
 
     async def setup(self) -> None:
-        await self._ensure_subjects()
+        return None
 
     async def _get_docs_links(self, url: str, data: dict | None = None) -> list[dict]:
         if data is None:
@@ -575,6 +575,7 @@ class SAPLBaseScraper(BaseScraper):
         return refs
 
     async def list_documents(self, year: int) -> AsyncIterator[dict]:
+        await self._ensure_subjects()
         url = self._format_year_url(year)
         first = (await self.http.request(url)).json()
 
@@ -610,7 +611,8 @@ class SAPLBaseScraper(BaseScraper):
                 return
             base_params["tipo"] = matched[1]
         if query.number is not None:
-            base_params["numero"] = normalize_number(query.number) or query.number
+            q_head, _ = split_query_number(query.number)
+            base_params["numero"] = q_head or query.number
         if query.text is not None:
             base_params["ementa"] = query.text
 

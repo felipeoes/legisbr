@@ -1225,3 +1225,103 @@ async def test_archive_index_rrf_surfaces_small_specialized_archive_alongside_la
         sources_in_top_6 = {h.source for h in merged}
         assert sources_in_top_6 == {"CONAMA", "LEGISLACAO_FEDERAL"}
         assert all(merged[i].rank <= merged[i + 1].rank for i in range(len(merged) - 1))
+
+
+async def test_fts5_near_comma_and_deep_parentheses_fall_back_cleanly(tmp_path):
+    db_path = tmp_path / "documents.db"
+    async with Store(db_path, fts=True, source="SP") as store:
+        await store.save(
+            make_doc(
+                title="Lei Ambiental 1",
+                text_markdown=(
+                    "Art. 1º Regulamenta o licenciamento ambiental e saneamento básico."
+                ),
+            )
+        )
+
+        # NEAR with comma between terms raises "expected integer, got ..." in FTS5;
+        # fallback quoting must prevent an uncaught OperationalError.
+        assert await store.search("NEAR(licenciamento, ambiental)") == []
+
+        # Deeply nested parentheses raise "fts5: parser stack overflow";
+        # fallback quoting must execute cleanly and still match the token.
+        nested = "(" * 120 + "licenciamento" + ")" * 120
+        hits = await store.search(nested)
+        assert len(hits) == 1 and hits[0].title == "Lei Ambiental 1"
+
+
+def test_open_readonly_closes_connection_on_database_error(tmp_path, monkeypatch):
+    from legisbr.core import archive as archive_mod
+
+    corrupt = tmp_path / "documents.db"
+    corrupt.write_bytes(b"not a valid sqlite database header")
+
+    opened: list[sqlite3.Connection] = []
+    real_connect = sqlite3.connect
+
+    def spy_connect(*args, **kwargs):
+        conn = real_connect(*args, **kwargs)
+        opened.append(conn)
+        return conn
+
+    monkeypatch.setattr(archive_mod.sqlite3, "connect", spy_connect)
+    with pytest.raises(sqlite3.DatabaseError):
+        archive_mod._open_readonly(corrupt)
+
+    assert len(opened) == 1
+    with pytest.raises(sqlite3.ProgrammingError):
+        opened[0].execute("SELECT 1")
+
+
+async def test_archive_index_relative_paths_and_special_uri_characters(
+    tmp_path, monkeypatch
+):
+    # 1. Relative ".", "..", and "documents.db" resolve the enclosing archive directory name.
+    sp_dir = tmp_path / "SAO_PAULO"
+    async with Store(sp_dir / "documents.db", fts=True, source="SAO_PAULO") as store:
+        await store.save(
+            make_doc(
+                title="Lei Paulista Ambiental",
+                text_markdown="Art. 1º Política estadual de proteção ambiental paulista.",
+            )
+        )
+
+    monkeypatch.chdir(sp_dir)
+    with ArchiveIndex(".") as idx:
+        assert [s["source"] for s in idx.sources()] == ["SAO_PAULO"]
+        assert len(idx.query("ambiental", sources="SP")) == 1
+        assert idx.get("SP", 1) is not None
+
+    with ArchiveIndex(databases=["documents.db"]) as idx_db:
+        assert [s["source"] for s in idx_db.sources()] == ["SAO_PAULO"]
+        assert idx_db.get("SP", 1) is not None
+
+    sub = sp_dir / "2024"
+    sub.mkdir()
+    monkeypatch.chdir(sub)
+    with ArchiveIndex("..") as idx_parent:
+        assert [s["source"] for s in idx_parent.sources()] == ["SAO_PAULO"]
+        assert len(idx_parent.query("ambiental", sources="SP")) == 1
+
+    # 2. Paths with SQLite URI special characters (?, #, %, spaces, Unicode) open cleanly.
+    special_names = ["dir with spaces", "a%20b", "a%b", "são paulo"]
+    if sys.platform != "win32":
+        special_names.extend(["a?b", "a#b"])
+    for dirname in special_names:
+        archive_root = tmp_path / dirname
+        db = archive_root / "ACRE" / "documents.db"
+        async with Store(db, fts=True, source="ACRE") as store:
+            await store.save(
+                make_doc(
+                    title=f"Lei {dirname}",
+                    text_markdown=(
+                        f"Art. 1º Norma estadual sobre biodiversidade em {dirname}."
+                    ),
+                )
+            )
+        with ArchiveIndex(archive_root) as idx_special:
+            assert [s["source"] for s in idx_special.sources()] == ["ACRE"]
+            hits = idx_special.query("biodiversidade")
+            assert len(hits) == 1 and hits[0].source == "ACRE"
+            doc = idx_special.get("AC", hits[0].id)
+            assert doc is not None and doc["title"] == f"Lei {dirname}"

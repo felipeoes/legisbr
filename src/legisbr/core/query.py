@@ -180,12 +180,16 @@ def match_type_entry(
     return None
 
 
-def _split_query_number(query_number: str | int) -> tuple[str, str | None]:
+def split_query_number(query_number: str | int) -> tuple[str, str | None]:
+    """Split a norm number (e.g. ``'42/2021'`` or ``'14.133'``) into ``(number, tail)``."""
     text = str(query_number).strip()
     if "/" in text:
         head, tail = text.split("/", 1)
         return normalize_number(head), normalize_number(tail) or None
     return normalize_number(text), None
+
+
+_split_query_number = split_query_number
 
 
 def _year_matches_tail(raw_year: Any, q_tail: str) -> bool:
@@ -349,7 +353,7 @@ class NormRef:
         """Return a fresh mutable raw dict suitable for passing to ``scraper.fetch()``."""
         if self._raw:
             payload = dict(self._raw)
-            if "document_url" not in payload and self.url:
+            if not payload.get("document_url") and self.url:
                 payload["document_url"] = self.url
             return payload
         payload = dict(self.extra)

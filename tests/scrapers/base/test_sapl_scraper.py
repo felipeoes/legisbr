@@ -418,6 +418,10 @@ async def test_list_documents_early_break_cancels_paginate_tasks():
     page_2_started = asyncio.Event()
 
     async def fake_request(url: str, **kwargs):
+        if "assuntonorma" in url:
+            return make_mock_json_response(
+                {"pagination": {"total_pages": 1}, "results": []}
+            )
         if "page=1&" in url:
             return make_mock_json_response(
                 {
@@ -528,3 +532,79 @@ async def test_sapl_fetch_validation_error_does_not_retry_and_strips_underscore_
                 "document_url": "https://sapl.example.leg.br/norma/123",
             }
         )
+
+
+async def test_sapl_search_refs_splits_slash_qualified_number():
+    from urllib.parse import parse_qs, urlsplit
+
+    from conftest import make_mock_json_response
+
+    from legisbr.core.query import Query
+
+    scraper = _make_scraper(base_url="https://sapl.example.leg.br", types=TYPES)
+    seen_urls: list[str] = []
+
+    async def fake_request(url: str, **kwargs):
+        seen_urls.append(url)
+        return make_mock_json_response(
+            {
+                "pagination": {"total_pages": 1},
+                "results": [
+                    _make_api_item(
+                        doc_id=42,
+                        title_str="Lei Ordinária nº 42/2021",
+                        ano=2021,
+                    )
+                ],
+            }
+        )
+
+    scraper.http.request = fake_request
+    refs = [
+        ref
+        async for ref in scraper.search_refs(
+            Query(years=2021, number="42/2021", limit=5)
+        )
+    ]
+    assert len(refs) == 1
+    assert refs[0]["id"] == 42
+    qs = parse_qs(urlsplit(seen_urls[0]).query)
+    assert qs["numero"] == ["42"]
+    assert qs["ano"] == ["2021"]
+
+
+async def test_sapl_setup_is_noop_and_list_documents_loads_subjects_once():
+    from conftest import make_mock_json_response
+
+    scraper = _make_scraper(base_url="https://sapl.example.leg.br", types=TYPES)
+    requested: list[str] = []
+
+    async def fake_request(url: str, **kwargs):
+        requested.append(url)
+        if "assuntonorma" in url:
+            return make_mock_json_response(
+                {
+                    "pagination": {"total_pages": 1},
+                    "results": [{"id": 7, "assunto": "Saúde"}],
+                }
+            )
+        return make_mock_json_response(
+            {
+                "pagination": {"total_pages": 1},
+                "results": [_make_api_item(doc_id=1, ano=2023, assuntos=[7])],
+            }
+        )
+
+    scraper.http.request = fake_request
+
+    # setup() must perform zero HTTP requests so single-norm get()/fetch_ref() stay fast.
+    await scraper.setup()
+    assert requested == []
+    assert scraper.subjects == {}
+
+    # list_documents() lazily loads subjects once and reuses them across years.
+    refs_2023 = [ref async for ref in scraper.list_documents(2023)]
+    refs_2024 = [ref async for ref in scraper.list_documents(2024)]
+    assert refs_2023[0]["subject"] == ["Saúde"]
+    assert refs_2024[0]["subject"] == ["Saúde"]
+    assert sum(1 for u in requested if "assuntonorma" in u) == 1

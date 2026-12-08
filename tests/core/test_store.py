@@ -494,3 +494,178 @@ async def test_export_archive_readonly_open_store_suffix_conflict_and_data_dir(
     )
     assert by_source == tmp_path / "by_source.jsonl"
     assert json.loads(by_source.read_text(encoding="utf-8"))["title"] == "Lei SP 1"
+
+
+async def test_save_preserves_existing_owned_raw_file_when_updating_with_file_path(
+    tmp_path,
+):
+    db = tmp_path / "documents.db"
+    async with Store(db, save_raw=True) as store:
+        await store.save(document(raw=b"pdf-bytes", raw_ext=".pdf"))
+        saved = await store.get_document(1)
+        assert saved is not None
+        fp = saved["file_path"]
+        assert fp is not None and (tmp_path / fp).read_bytes() == b"pdf-bytes"
+
+        # Metadata/markdown update with raw=None preserving file_path must keep raw file on disk.
+        await store.save(
+            document(situation="Revogada", summary="Atualizada"),
+            file_path=fp,
+        )
+        updated = await store.get_document(1)
+        assert updated is not None and updated["file_path"] == fp
+        assert (tmp_path / fp).read_bytes() == b"pdf-bytes"
+
+        # Overwriting with raw=None and file_path=None removes the old owned raw file.
+        await store.save(document(situation="Vigente"), file_path=None)
+        cleared = await store.get_document(1)
+        assert cleared is not None and cleared["file_path"] is None
+        assert not (tmp_path / fp).exists()
+
+
+async def test_export_archive_source_enum_cwd_shadow_single_file_false_and_relative_paths(
+    tmp_path, monkeypatch
+):
+    from legisbr.core.store import _temp_path, export_archive
+    from legisbr.registry import Source
+
+    data_dir = tmp_path / "data"
+    sp_dir = data_dir / "SAO_PAULO"
+    sp_db = sp_dir / "documents.db"
+    async with Store(sp_db, source="") as store:
+        await store.save(document(title="Lei SP 1"))
+
+    # A file named "sp" in CWD must NOT shadow Source.SP when data_dir is resolved.
+    cwd_dir = tmp_path / "cwd"
+    cwd_dir.mkdir()
+    (cwd_dir / "sp").write_text("unrelated text file", encoding="utf-8")
+    monkeypatch.chdir(cwd_dir)
+    out_enum = export_archive(Source.SP, tmp_path / "enum.jsonl", data_dir=data_dir)
+    row = json.loads(out_enum.read_text(encoding="utf-8").strip())
+    assert row["title"] == "Lei SP 1"
+    assert row["source"] == "SAO_PAULO"
+
+    # single_file=False with a file extension suffix must fail instead of creating a .parquet/ dir.
+    for ext in (".parquet", ".jsonl", ".json"):
+        bad = tmp_path / f"corpus{ext}"
+        with pytest.raises(ValueError, match="single_file=False"):
+            export_archive(sp_db, bad, single_file=False)
+        assert not bad.exists()
+
+    # Relative archive paths (".", "documents.db", "..") resolve parent folder as source.
+    monkeypatch.chdir(sp_dir)
+    out_dot = export_archive(".", tmp_path / "dot.jsonl")
+    assert json.loads(out_dot.read_text(encoding="utf-8").strip())["source"] == (
+        "SAO_PAULO"
+    )
+    out_file = export_archive("documents.db", tmp_path / "file.jsonl")
+    assert json.loads(out_file.read_text(encoding="utf-8").strip())["source"] == (
+        "SAO_PAULO"
+    )
+    sub_dir = sp_dir / "2024"
+    sub_dir.mkdir()
+    monkeypatch.chdir(sub_dir)
+    out_parent = export_archive("..", tmp_path / "parent.jsonl")
+    assert json.loads(out_parent.read_text(encoding="utf-8").strip())["source"] == (
+        "SAO_PAULO"
+    )
+
+    # Temp paths are unique sibling files in the target directory.
+    target = tmp_path / "data.jsonl"
+    t1, t2 = _temp_path(target), _temp_path(target)
+    assert t1 != t2
+    assert t1.parent == target.parent and t2.parent == target.parent
+    assert t1.suffix == ".tmp" and t2.suffix == ".tmp"
+
+
+async def test_store_call_double_cancellation_holds_lock_until_thread_finishes():
+    import asyncio
+    import threading
+
+    async with Store(":memory:", save_raw=False) as store:
+        started = threading.Event()
+        release = threading.Event()
+        still_running = False
+
+        def slow_op() -> int:
+            nonlocal still_running
+            still_running = True
+            started.set()
+            release.wait(timeout=5.0)
+            still_running = False
+            return 42
+
+        task = asyncio.create_task(store._call(slow_op))
+        while not started.is_set():
+            await asyncio.sleep(0.005)
+
+        task.cancel()
+        await asyncio.sleep(0.005)
+        task.cancel()
+        await asyncio.sleep(0.01)
+
+        # Even after repeated cancellations, _lock must stay held until the thread finishes.
+        assert still_running is True
+        assert store._lock.locked() is True
+        assert task.done() is False
+
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert still_running is False
+        assert store._lock.locked() is False
+
+        # Operation raising an error while cancelled still propagates CancelledError cleanly.
+        started2 = threading.Event()
+        release2 = threading.Event()
+
+        def failing_op() -> None:
+            started2.set()
+            release2.wait(timeout=5.0)
+            raise RuntimeError("sqlite boom")
+
+        task2 = asyncio.create_task(store._call(failing_op))
+        while not started2.is_set():
+            await asyncio.sleep(0.005)
+        task2.cancel()
+        await asyncio.sleep(0.005)
+        release2.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task2
+        assert store._lock.locked() is False
+
+
+async def test_import_json_strips_ref_url_and_rejects_boolean_year(tmp_path):
+    from pydantic import ValidationError
+
+    # Document.year rejects booleans on both construction and assignment.
+    with pytest.raises(ValidationError):
+        document(year=True)
+    with pytest.raises(ValidationError):
+        document(year=False)
+    valid_doc = document(year=2024)
+    with pytest.raises(ValidationError):
+        valid_doc.year = True  # type: ignore[assignment]
+
+    data_dir = tmp_path / "2024"
+    data_dir.mkdir()
+    rows = [
+        document(
+            title="Blank Ref URL", document_url="https://example.org/blank"
+        ).model_dump()
+        | {"ref_url": "   ", "ref_title": "Blank Ref URL"},
+        document(
+            title="Padded Ref URL", document_url="https://example.org/2"
+        ).model_dump()
+        | {"ref_url": "  https://example.org/padded  ", "ref_title": "Padded Ref URL"},
+        {**document(title="Bool Year").model_dump(), "year": True},
+    ]
+    (data_dir / "data.json").write_text(json.dumps(rows), encoding="utf-8")
+
+    async with Store(tmp_path / "documents.db") as store:
+        imported, rejected = await store.import_json(tmp_path)
+        assert (imported, rejected) == (2, 1)
+        assert await store.keys() == {
+            ("https://example.org/blank", "Blank Ref URL"),
+            ("https://example.org/padded", "Padded Ref URL"),
+        }

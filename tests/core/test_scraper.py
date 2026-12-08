@@ -353,3 +353,34 @@ async def test_parallel_types_routes_errors_to_search_error_handler_without_touc
         assert (
             store.connection.execute("SELECT COUNT(*) FROM errors").fetchone()[0] == 0
         )
+
+
+async def test_base_scraper_stream_rejects_str_types_and_bool_limit():
+    scraper = _SimpleScraper(http=HttpClient(), years=range(2024, 2025), workers=1)
+    with pytest.raises(TypeError, match="types"):
+        async with scraper.stream(types="Lei"):  # type: ignore[arg-type]
+            pass
+    for bad_limit in (True, False, -1):
+        with pytest.raises(ValueError, match="limit"):
+            async with scraper.stream(limit=bad_limit):  # type: ignore[arg-type]
+                pass
+
+
+def test_split_query_number_and_norm_ref_raw_payload_empty_document_url():
+    from legisbr.core.query import NormRef, split_query_number
+
+    assert split_query_number("42/2021") == ("42", "2021")
+    assert split_query_number("0014.133/2021") == ("14133", "2021")
+    assert split_query_number(14133) == ("14133", None)
+    assert split_query_number("42/") == ("42", None)
+
+    ref = NormRef.from_raw(
+        "sp",
+        {
+            "title": "Lei 1",
+            "document_url": "",
+            "url": "https://www.al.sp.gov.br/norma/1",
+        },
+    )
+    assert ref.url == "https://www.al.sp.gov.br/norma/1"
+    assert ref.raw_payload()["document_url"] == "https://www.al.sp.gov.br/norma/1"

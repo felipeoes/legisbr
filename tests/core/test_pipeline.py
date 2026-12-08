@@ -599,3 +599,45 @@ async def test_download_checks_pdf_url_path_with_query_and_lowercase_content_typ
     )
     await scraper.download("https://example.org/norma.html")
     assert captured["content_type"] == "text/html; charset=iso-8859-1"
+
+
+async def test_run_and_stream_assign_unique_ocr_usage_scopes_across_null_sink_runs():
+    from legisbr.core.ocr import usage_scope
+
+    seen_in_fetch: list[str] = []
+    queried_scopes: list[str] = []
+
+    class FakeOCR:
+        def usage_for(self, scope: str) -> dict:
+            queried_scopes.append(scope)
+            return {}
+
+    class ScopeScraper(BaseScraper):
+        name = "SCOPE_TEST"
+        base_url = "https://example.org"
+
+        async def list_documents(self, year):
+            yield {
+                "year": year,
+                "type": "Lei",
+                "title": f"Lei 1/{year}",
+                "document_url": f"https://example.org/{year}/1",
+            }
+
+        async def fetch(self, ref):
+            seen_in_fetch.append(usage_scope.get())
+            return document(title=ref["title"], year=ref["year"])
+
+    ocr = FakeOCR()
+    scraper = ScopeScraper(http=HttpClient(), years=range(2024, 2025), ocr=ocr)  # type: ignore[arg-type]
+    await scraper.run()
+    await scraper.run()
+    async with scraper.stream() as docs:
+        _ = [d async for d in docs]
+    async with scraper.stream() as docs:
+        _ = [d async for d in docs]
+
+    assert len(seen_in_fetch) == 4
+    assert seen_in_fetch == queried_scopes
+    assert len(set(seen_in_fetch)) == 4
+    assert usage_scope.get() == "global"

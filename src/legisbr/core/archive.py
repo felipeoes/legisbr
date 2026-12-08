@@ -61,8 +61,10 @@ def _should_fallback_immutable(exc: sqlite3.OperationalError) -> bool:
 
 
 def _source_name_for(path: Path) -> str:
-    if path.name == "documents.db" and path.parent.name:
-        return path.parent.name
+    if path.name == "documents.db":
+        parent_name = path.resolve().parent.name
+        if parent_name:
+            return parent_name
     return path.stem
 
 
@@ -118,6 +120,10 @@ def _open_readonly(path: Path) -> tuple[sqlite3.Connection, bool]:
             connection.close()
         if not resolved.is_file() or not _should_fallback_immutable(exc):
             raise
+    except BaseException:
+        if connection is not None:
+            connection.close()
+        raise
     try:
         wal_size = os.stat(f"{resolved}-wal").st_size
     except OSError:

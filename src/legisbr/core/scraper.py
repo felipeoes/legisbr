@@ -6,6 +6,7 @@ import asyncio
 import bisect
 import hashlib
 import inspect
+import itertools
 import logging
 import math
 import time
@@ -46,6 +47,13 @@ _search_error_handler: ContextVar[
 
 DEFAULT_VALID_SITUATION = "Não consta revogação expressa"
 DEFAULT_INVALID_SITUATION = "Revogada"
+
+_RUN_SCOPE_SEQ = itertools.count(1)
+
+
+def _next_usage_scope(name: str, run_id: int) -> str:
+    """Return a unique per-run OCR usage scope key so separate runs never collide."""
+    return f"{name}:{run_id}:{next(_RUN_SCOPE_SEQ)}"
 
 
 def _resume_digest(ref_url: str, ref_title: str) -> bytes:
@@ -503,7 +511,7 @@ class BaseScraper:
         self._result = RunResult()
         started = time.perf_counter()
         self._run_id = await self.store.start_run(self.name)
-        scope = f"{self.name}:{self._run_id}"
+        scope = _next_usage_scope(self.name, self._run_id)
         token = usage_scope.set(scope)
         try:
             await self.setup()
@@ -535,12 +543,14 @@ class BaseScraper:
         run_setup: bool = True,
     ) -> AsyncIterator[AsyncIterator[Document]]:
         """PEP 789-safe bounded async streaming pipeline with deterministic cleanup."""
-        if limit is not None and limit < 0:
+        if isinstance(types, str):
+            raise TypeError("types must be a sequence of strings, not a single str")
+        if limit is not None and (isinstance(limit, bool) or limit < 0):
             raise ValueError("limit must be non-negative or None")
         self._result = RunResult()
         started = time.perf_counter()
         self._run_id = await self.store.start_run(self.name)
-        scope = f"{self.name}:{self._run_id}"
+        scope = _next_usage_scope(self.name, self._run_id)
         token = usage_scope.set(scope)
         bg_task: asyncio.Task[None] | None = None
         closing = False
