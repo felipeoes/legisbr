@@ -418,3 +418,46 @@ async def test_inline_images_returns_original_html_when_no_img_mutated():
     result = await inline_images_in_html(html, "https://example.org", fetch)
     assert result is html
     fetch.assert_not_awaited()
+
+
+def test_detect_image_mime_svg_doctype_has_no_redos():
+    import time
+
+    from legisbr.core.images import _detect_image_mime
+
+    for payload in (
+        b"<!doctype svg " + b"[a]" * 200,
+        b"<!doctype svg " + b"[" * 1000,
+        b"<!doctype svg " + b"[a" * 500,
+    ):
+        t0 = time.perf_counter()
+        assert _detect_image_mime(payload) is None
+        assert time.perf_counter() - t0 < 0.1
+
+    valid_with_dtd = (
+        b'<?xml version="1.0"?>'
+        b'<!DOCTYPE svg [<!ENTITY x "1">]>'
+        b'<svg xmlns="http://www.w3.org/2000/svg"></svg>'
+    )
+    assert _detect_image_mime(valid_with_dtd) == "image/svg+xml"
+
+
+async def test_oversized_response_too_large_error_skips_without_negative_caching():
+    from legisbr.core.http import ResponseTooLargeError
+
+    cache = ImageCache()
+    fetch = AsyncMock(
+        side_effect=[ResponseTooLargeError("too large"), _IMG_BYTES],
+    )
+    html = '<p><img src="/huge.png">Texto</p>'
+
+    r1 = await inline_images_in_html(html, "https://example.org", fetch, cache=cache)
+    assert r1 is html
+    assert len(cache) == 0
+    assert cache._inflight == {}
+
+    # Not negative-cached: subsequent valid fetch succeeds.
+    r2 = await inline_images_in_html(html, "https://example.org", fetch, cache=cache)
+    assert "data:image/png;base64," in r2
+    assert len(cache) == 1
+    assert cache._inflight == {}

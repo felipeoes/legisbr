@@ -8,6 +8,7 @@ import io
 import re
 import struct
 import zipfile
+import zlib
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -22,7 +23,12 @@ from legisbr.core._markdown import (
     valid_markdown_core,
 )
 from legisbr.core.http import HttpClient, Response
-from legisbr.core.images import ImageCache, _detect_image_mime, inline_images_in_html
+from legisbr.core.images import (
+    DEFAULT_MAX_IMAGE_BYTES,
+    ImageCache,
+    _detect_image_mime,
+    inline_images_in_html,
+)
 from legisbr.core.pdf import PdfExecutor, pdf_to_markdown
 
 if TYPE_CHECKING:
@@ -109,13 +115,25 @@ def sniff_extension(content: bytes) -> str | None:
                     return ".docx"
                 if "xl/workbook.xml" in names:
                     return ".xlsx"
-                if (
-                    "mimetype" in names
-                    and b"opendocument.text" in archive.read("mimetype")[:128]
-                ) or ("content.xml" in names and "META-INF/manifest.xml" in names):
+                if "content.xml" in names and "META-INF/manifest.xml" in names:
                     return ".odt"
+                if "mimetype" in names:
+                    try:
+                        with archive.open("mimetype") as fp:
+                            mime_head = fp.read(128)
+                    except (
+                        zipfile.BadZipFile,
+                        zipfile.LargeZipFile,
+                        RuntimeError,
+                        NotImplementedError,
+                        EOFError,
+                        zlib.error,
+                    ):
+                        mime_head = b""
+                    if b"opendocument.text" in mime_head:
+                        return ".odt"
                 return ".zip"
-        except zipfile.BadZipFile:
+        except (zipfile.BadZipFile, zipfile.LargeZipFile, EOFError, zlib.error):
             return None
     if content.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):  # OLE2: Word 97 .doc
         return ".doc"
@@ -728,7 +746,9 @@ async def bytes_to_markdown(
         return clean_markdown(await ocr.images([data]))
 
     async def fetch_image(image_url: str) -> bytes:
-        return (await http.request(image_url)).content
+        return (
+            await http.request(image_url, max_bytes=DEFAULT_MAX_IMAGE_BYTES)
+        ).content
 
     image_cache = getattr(http, "image_cache", None)
     sniffed = sniff_extension(data)
@@ -755,7 +775,6 @@ _OLE2_ENDOFCHAIN = 0xFFFFFFFE
 _OLE2_FREESECT = 0xFFFFFFFF
 _OLE2_NOSTREAM = 0xFFFFFFFF
 _DOC_CONTROL_RE = re.compile(r"[\x00-\x06\x08\x0e-\x1f]")
-_DOC_ROW_END_RE = re.compile(r"\x07{2,}(?!\n)")
 _DOC_MULTI_BLANK_RE = re.compile(r"\n{3,}")
 
 
@@ -783,13 +802,15 @@ def _doc_reconstruct_tables(text: str) -> str:
     """Convert \\x07-delimited Word97 table runs into GFM Markdown tables."""
     if "\x07" not in text:
         return text
-    expanded = _DOC_ROW_END_RE.sub(lambda m: m.group(0) + "\n", text)
+
     out_lines: list[str] = []
     table_rows: list[list[str]] = []
-    pending_row = ""
+    expected_cols = 0
 
     def flush_table() -> None:
+        nonlocal expected_cols
         if not table_rows:
+            expected_cols = 0
             return
         ncols = max(len(r) for r in table_rows)
         if ncols >= 2:
@@ -809,28 +830,83 @@ def _doc_reconstruct_tables(text: str) -> str:
                 if cell:
                     out_lines.append(cell)
         table_rows.clear()
+        expected_cols = 0
 
-    for line in expanded.split("\n"):
-        if pending_row:
-            pending_row = f"{pending_row} {line}"
-            if pending_row.endswith("\x07\x07"):
-                table_rows.append(pending_row[:-2].split("\x07"))
-                pending_row = ""
-            continue
-        if "\x07" not in line:
+    parts = text.split("\x07")
+    last_idx = len(parts) - 1
+    pos = 0
+
+    while pos < last_idx:
+        first = parts[pos]
+        if "\n" in first:
+            before, after = first.rsplit("\n", 1)
+            if table_rows and (before != "" or "\n" in before):
+                flush_table()
+            if not table_rows:
+                out_lines.extend(before.split("\n"))
+            first = after
+
+        row: list[str] | None = None
+        next_pos = pos
+
+        if expected_cols > 0:
+            ttp_idx = pos + expected_cols
+            if ttp_idx < last_idx and parts[ttp_idx] == "":
+                row = [first, *parts[pos + 1 : ttp_idx]]
+                next_pos = ttp_idx + 1
+
+        if row is None:
+            ttp_idx = -1
+            for j in range(pos + 1, last_idx):
+                if parts[j] == "":
+                    ttp_idx = j
+                    break
+            if ttp_idx != -1:
+                candidate = [first, *parts[pos + 1 : ttp_idx]]
+                # Guard against a stray \x07 in prose bridging across blank lines or
+                # multiple prose paragraphs into a table later in the document.
+                if not table_rows and any(
+                    "\n\n" in cell or cell.count("\n") > 5 for cell in candidate
+                ):
+                    next_seg = parts[pos + 1]
+                    if "\n" in next_seg:
+                        same_line, rest = next_seg.split("\n", 1)
+                        combined = " ".join(f"{first} {same_line}".split())
+                        if combined:
+                            out_lines.append(combined)
+                        parts[pos + 1] = rest
+                        pos += 1
+                        continue
+                row = candidate
+                next_pos = ttp_idx + 1
+
+        if row is None:
+            # Unterminated stray \x07 with no closing TTP (\x07\x07): clean only its line
+            # so subsequent prose paragraphs are preserved intact.
             flush_table()
-            out_lines.append(line)
-        elif line.endswith("\x07\x07"):
-            table_rows.append(line[:-2].split("\x07"))
-        else:
-            pending_row = line
+            tail_text = "\x07".join([first, *parts[pos + 1 :]])
+            tail_lines = tail_text.split("\n")
+            cleaned_first = " ".join(tail_lines[0].replace("\x07", " ").split())
+            if cleaned_first:
+                out_lines.append(cleaned_first)
+            out_lines.extend(tail_lines[1:])
+            pos = last_idx + 1
+            break
 
-    if pending_row:
-        if table_rows:
-            table_rows.append(pending_row.rstrip("\x07").split("\x07"))
+        if not table_rows:
+            expected_cols = len(row)
+        table_rows.append(row)
+        pos = next_pos
+
+    if pos == last_idx:
+        tail = parts[last_idx]
+        if tail:
+            flush_table()
+            out_lines.extend(tail.split("\n"))
         else:
-            out_lines.append(" ".join(pending_row.replace("\x07", " ").split()))
-    flush_table()
+            flush_table()
+    else:
+        flush_table()
     return "\n".join(out_lines)
 
 

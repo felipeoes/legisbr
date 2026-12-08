@@ -1613,3 +1613,59 @@ class TestScannedSpeedRevocationAndDirectPageOcr:
         assert "Transcrição OCR" in md_full
         assert "Transcrição OCR" in md_partial
         assert pdf_mod.active_pdf_runner.get() is None
+
+    async def test_digital_pdf_strips_pdfium_ufffe_soft_hyphens_and_preserves_inline_hyphens(
+        self,
+    ):
+        pdf = make_digital_pdf(
+            "Decreto-Lei n. 123 regulamenta a administra-\n"
+            "cao publica estadual e os procedi-\n"
+            "mentos licitatorios aplicaveis a toda a rede.\n"
+            "Art. 2o Esta Lei entra em vigor na data de sua publica-\n"
+            "cao no Diario Oficial do Estado."
+        )
+        md = await pdf_to_markdown(pdf, executor="thread")
+        assert "\ufffe" not in md
+        assert "\x02" not in md
+        assert "Decreto-Lei" in md
+        assert "administracao" in md
+        assert "procedimentos" in md
+        assert "publicacao" in md
+        assert (
+            pdf_mod._normalize_pdfium_soft_hyphens("administra\ufffecao\x02\nfinal")
+            == "administracaofinal"
+        )
+
+    async def test_restore_legal_line_breaks_preserves_gfm_tables_and_images(self):
+        table_pdf = make_ruled_table_pdf(
+            [
+                ["Dispositivo", "Redacao Vigente"],
+                [
+                    "Quadro I",
+                    "Regra geral. Art. 2o Aplica-se: I - primeiro; II - segundo.",
+                ],
+                ["Quadro II", "Valor 100,00"],
+            ]
+        )
+        md = await pdf_to_markdown(table_pdf, executor="thread")
+        table_lines = [ln for ln in md.splitlines() if ln.startswith("|")]
+        assert len(table_lines) == 4
+        assert any(
+            "Quadro I" in ln and "Art. 2o" in ln and "I - primeiro" in ln
+            for ln in table_lines
+        )
+
+        # Direct helper check: skips table and base64 image lines while splitting prose.
+        sample = (
+            "Fim anterior. Art. 1º Novo artigo.\n\n"
+            "| Ref | Regra |\n"
+            "| --- | --- |\n"
+            "| 1 | Texto. Art. 2º Item: I - um; II - dois. |\n\n"
+            "![image](data:image/png;base64,AAAA. Art. 3º)\n\n"
+            "Encerramento.\nArt. 4º Proximo."
+        )
+        restored = pdf_mod._restore_legal_line_breaks(sample)
+        assert "| 1 | Texto. Art. 2º Item: I - um; II - dois. |" in restored
+        assert "![image](data:image/png;base64,AAAA. Art. 3º)" in restored
+        assert "Fim anterior.\n\nArt. 1º Novo artigo." in restored
+        assert "Encerramento.\n\nArt. 4º Proximo." in restored

@@ -46,6 +46,8 @@ _NON_RETRYABLE_EXC_NAMES = (
     "ModelRequestRejectedError",
     "ModelAuthenticationError",
     "ModelNotFoundError",
+    "ModelQuotaExceededError",
+    "ContentFilterError",
 )
 _TRANSIENT_EXC_NAMES = (
     "ModelConnectionError",
@@ -112,8 +114,6 @@ class _WorkConservingDocGate:
     async def __aenter__(self) -> _WorkConservingDocGate:
         while self._in_flight >= self._ocr._doc_limit():
             self._wake.clear()
-            if self._in_flight < self._ocr._doc_limit():
-                break
             self._waiting += 1
             self._ocr._doc_waiters.add(self._wake)
             try:
@@ -319,40 +319,6 @@ class OCR:
             self._active_docs -= 1
             if self._active_docs <= 1:
                 self._notify_doc_waiters()
-
-    def _render_batch(
-        self,
-        data: bytes,
-        start: int,
-        end: int,
-        *,
-        page_indices: Sequence[int] | None = None,
-    ) -> list[BinaryContent]:
-        if self.pdf_input:
-            if page_indices is not None:
-                chunk_bytes = slice_pdf_pages(
-                    data, [p + 1 for p in page_indices], strict=True
-                )
-            elif start == 0 and end > 0 and end == pdf_page_count(data):
-                chunk_bytes = data
-            else:
-                chunk_bytes = slice_pdf_pages(
-                    data, list(range(start + 1, end + 1)), strict=True
-                )
-            return [
-                self._binary_content(data=chunk_bytes, media_type="application/pdf")
-            ]
-        return [
-            self._binary_content(data=img, media_type="image/jpeg")
-            for img in render_pdf_batch(
-                data,
-                start,
-                end,
-                dpi=self.dpi,
-                image_format="jpeg",
-                page_indices=page_indices,
-            )
-        ]
 
     async def _render_batch_async(
         self,

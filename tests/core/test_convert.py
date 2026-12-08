@@ -550,3 +550,119 @@ def test_doc_bytes_to_markdown_blocks_difat_and_piece_table_amplification():
     struct.pack_into("<I", mini_doc, root_dir_off + 0x78, 90)
     with pytest.raises(ValueError, match="Truncated OLE2"):
         doc_bytes_to_markdown(bytes(mini_doc))
+
+
+def test_sniff_extension_bounds_mimetype_reads_and_handles_corrupt_or_encrypted_zips():
+    import io
+    import tracemalloc
+    import zipfile
+
+    from legisbr.core.convert import sniff_extension
+
+    # 1. Valid ODT identified by streamed mimetype head.
+    odt_buf = io.BytesIO()
+    with zipfile.ZipFile(odt_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("mimetype", b"application/vnd.oasis.opendocument.text")
+    assert sniff_extension(odt_buf.getvalue()) == ".odt"
+
+    # 2. Deflate ZIP bomb in `mimetype` (20 MiB zeros -> ~20 KB compressed) never expands
+    #    the full entry in memory before checking the 128-byte prefix.
+    bomb_buf = io.BytesIO()
+    with zipfile.ZipFile(bomb_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("mimetype", b"\x00" * (20 * 1024 * 1024))
+    bomb = bomb_buf.getvalue()
+    tracemalloc.start()
+    try:
+        assert sniff_extension(bomb) == ".zip"
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 4 * 1024 * 1024
+
+    # 3. Corrupted deflate stream in `mimetype` returns ".zip" instead of raising zlib.error.
+    corrupt_buf = io.BytesIO()
+    with zipfile.ZipFile(corrupt_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("mimetype", b"A" * 1000)
+    corrupt = bytearray(corrupt_buf.getvalue())
+    corrupt[40] ^= 0xFF
+    corrupt[41] ^= 0xFF
+    assert sniff_extension(bytes(corrupt)) == ".zip"
+
+    # 4. Encrypted `mimetype` entry returns ".zip" instead of raising RuntimeError.
+    enc_buf = io.BytesIO()
+    with zipfile.ZipFile(enc_buf, "w") as zf:
+        zf.writestr("mimetype", b"application/vnd.oasis.opendocument.text")
+    enc = bytearray(enc_buf.getvalue())
+    enc[6] |= 1
+    cd_off = enc.find(b"PK\x01\x02")
+    enc[cd_off + 8] |= 1
+    assert sniff_extension(bytes(enc)) == ".zip"
+
+
+def test_doc_bytes_to_markdown_empty_middle_leading_cells_and_stray_bel():
+    # 1. Empty middle cell in a 3-column table stays aligned on one row.
+    mid_empty = (
+        "Cargo\x07Simbolo\x07Valor\x07\x07"
+        "Diretor\x07\x07R$ 5.000\x07\x07"
+        "Art. 2º Vigência imediata.\r"
+    )
+    md_mid = doc_bytes_to_markdown(_simple_word_doc([(mid_empty, False)]))
+    assert (
+        "| Cargo | Simbolo | Valor |\n| --- | --- | --- |\n| Diretor |  | R$ 5.000 |"
+        in md_mid
+    )
+    assert "Art. 2º Vigência imediata." in md_mid
+
+    # 2. Empty leading cell on row 2 preserves 2-column width (never shifts to 3 columns).
+    lead_empty = "Col1\x07Col2\x07\x07\x07Val2\x07\x07"
+    md_lead = doc_bytes_to_markdown(_simple_word_doc([(lead_empty, True)]))
+    assert "| Col1 | Col2 |\n| --- | --- |\n|  | Val2 |" in md_lead
+
+    # 3. Unterminated stray \x07 in prose does not collapse subsequent paragraphs.
+    stray_only = (
+        "Art. 1º Texto com \x07 marcador isolado.\r"
+        "Art. 2º Próximo artigo preservado.\r"
+        "Art. 3º Artigo final.\r"
+    )
+    md_stray = doc_bytes_to_markdown(_simple_word_doc([(stray_only, False)]))
+    assert md_stray == (
+        "Art. 1º Texto com marcador isolado.\n"
+        "Art. 2º Próximo artigo preservado.\n"
+        "Art. 3º Artigo final."
+    )
+
+    # 4. Stray \x07 followed by blank-line prose and a real table preserves both.
+    stray_before_table = (
+        "Art. 1º Aviso \x07 isolado.\r\r"
+        "Art. 2º Tabela abaixo:\r"
+        "A\x07B\x07\x071\x072\x07\x07"
+    )
+    md_both = doc_bytes_to_markdown(_simple_word_doc([(stray_before_table, False)]))
+    assert "Art. 1º Aviso isolado." in md_both
+    assert "Art. 2º Tabela abaixo:" in md_both
+    assert "| A | B |\n| --- | --- |\n| 1 | 2 |" in md_both
+
+
+async def test_bytes_to_markdown_bounds_html_image_fetches_with_max_bytes():
+    from unittest.mock import AsyncMock
+
+    from legisbr.core.http import Response
+    from legisbr.core.images import DEFAULT_MAX_IMAGE_BYTES
+
+    png = b"\x89PNG\r\n\x1a\n" + b"X" * 120
+    http = HttpClient()
+    http.request = AsyncMock(
+        return_value=Response(
+            "https://example.org/img.png", 200, {"Content-Type": "image/png"}, png
+        )
+    )
+    md = await bytes_to_markdown(
+        b'<html><body><p>Art. 1o</p><img src="/img.png"></body></html>',
+        "text/html",
+        "https://example.org/lei.html",
+        http,
+    )
+    assert "data:image/png;base64," in md
+    http.request.assert_awaited_once_with(
+        "https://example.org/img.png", max_bytes=DEFAULT_MAX_IMAGE_BYTES
+    )

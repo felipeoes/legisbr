@@ -39,6 +39,16 @@ class TestCleanMdTag:
         result = clean_md_tag("```markdown\nsome `code` here\n```")
         assert "`code`" in result
 
+    def test_preserves_balanced_trailing_fenced_code_block(self):
+        from legisbr.core.convert import clean_markdown
+
+        balanced = "Art. 1º Segue anexo:\n\n```\nCOL1  COL2\n100   200\n```"
+        assert clean_md_tag(balanced) == balanced
+        assert clean_markdown(clean_markdown(balanced)) == balanced
+
+        wrapped = f"```markdown\n{balanced}\n```"
+        assert clean_md_tag(wrapped) == balanced
+
 
 class TestRateLimiter:
     @pytest.mark.asyncio

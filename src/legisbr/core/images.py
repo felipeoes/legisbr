@@ -16,11 +16,12 @@ from bs4 import BeautifulSoup, Tag
 logger = logging.getLogger(__name__)
 
 _IMG_TAG_RE = re.compile(r"<img\b", re.IGNORECASE)
-_DEFAULT_MAX_IMAGE_BYTES = 16 * 1024 * 1024
+DEFAULT_MAX_IMAGE_BYTES = 16 * 1024 * 1024
+_DEFAULT_MAX_IMAGE_BYTES = DEFAULT_MAX_IMAGE_BYTES
 _XML_PI_RE = re.compile(rb"<\?.*?\?>", re.DOTALL)
 _XML_COMMENT_RE = re.compile(rb"<!--.*?-->", re.DOTALL)
 _SVG_DOCTYPE_RE = re.compile(
-    rb"<!doctype\s+svg\b(?:\[[^\]]*\]|[^>])*>", re.IGNORECASE | re.DOTALL
+    rb"<!doctype\s+svg\b(?:\[[^\]]*\]|[^>\[]+)*>", re.IGNORECASE | re.DOTALL
 )
 _SVG_ROOT_RE = re.compile(rb"<svg(?:[\s>/]|$)", re.IGNORECASE)
 

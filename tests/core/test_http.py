@@ -1776,3 +1776,296 @@ async def test_set_host_rps_clears_aimd_cooldown_and_never_ramps_past_override(
         "https://api.test/ok"
     ).requests_per_second == pytest.approx(2.0)
     assert "api.test" not in http._host_cooldowns
+
+
+async def test_first_429_and_set_host_rps_limiter_swap_reacquires_active_limiter(
+    monkeypatch,
+):
+    import legisbr.core.http as module
+
+    clock = 100.0
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock)
+    monkeypatch.setattr(module.random, "uniform", lambda a, b: 0.0)
+
+    http = HttpClient(rps=2.0, max_retries=2)
+    sess = _session()
+    http._ensure_session = AsyncMock(return_value=sess)
+
+    # Hold task2 inside default_limiter.acquire() until after a 429 swaps
+    # _host_limiters["api.test"] AND the cooldown pause has already expired.
+    task2_waiting = asyncio.Event()
+    release_task2 = asyncio.Event()
+    orig_acquire = http._default_limiter.acquire
+    acquired_new: list[float] = []
+
+    async def gated_default_acquire() -> None:
+        await orig_acquire()
+        task2_waiting.set()
+        await release_task2.wait()
+
+    http._default_limiter.acquire = gated_default_acquire  # type: ignore[method-assign]
+    task2 = asyncio.create_task(http.request("https://api.test/2"))
+    await task2_waiting.wait()
+
+    # Trigger first 429 on api.test -> swaps _host_limiters["api.test"] from _default_limiter
+    # to a fresh RateLimiter(1.2) and sets resume_at = 102.0.
+    http._record_429("api.test", http._default_limiter, clock, None)
+    new_limiter = http._host_limiters["api.test"]
+    assert new_limiter is not http._default_limiter
+    assert new_limiter.requests_per_second == pytest.approx(1.2)
+
+    orig_new_acquire = new_limiter.acquire
+
+    async def spy_new_acquire() -> None:
+        acquired_new.append(clock)
+        await orig_new_acquire()
+
+    new_limiter.acquire = spy_new_acquire  # type: ignore[method-assign]
+
+    # Advance clock past cooldown (resume_at=102.0 -> pause_remaining == 0.0) and release task2.
+    # Task2 must still detect the swapped limiter and acquire new_limiter.
+    clock = 105.0
+    release_task2.set()
+    resp = await task2
+    assert resp.status == 200
+    assert acquired_new == [105.0]
+
+    # Also verify mid-flight set_host_rps() swaps force re-acquisition on the override limiter.
+    task3_waiting = asyncio.Event()
+    release_task3 = asyncio.Event()
+
+    async def gated_second_acquire() -> None:
+        task3_waiting.set()
+        await release_task3.wait()
+
+    new_limiter.acquire = gated_second_acquire  # type: ignore[method-assign]
+    task3 = asyncio.create_task(http.request("https://api.test/3"))
+    await task3_waiting.wait()
+
+    http.set_host_rps("api.test", 0.5)
+    override_limiter = http._host_limiters["api.test"]
+    assert override_limiter is not new_limiter
+    acquired_override: list[bool] = []
+    orig_override_acquire = override_limiter.acquire
+
+    async def spy_override_acquire() -> None:
+        acquired_override.append(True)
+        await orig_override_acquire()
+
+    override_limiter.acquire = spy_override_acquire  # type: ignore[method-assign]
+    release_task3.set()
+    resp3 = await task3
+    assert resp3.status == 200
+    assert acquired_override == [True]
+
+
+async def test_block_private_ips_rejects_proxy_service(tmp_path):
+    service = _proxy_service(tmp_path, "http://127.0.0.1:8080")
+    with pytest.raises(ValueError, match="block_private_ips"):
+        HttpClient(proxy_service=service, block_private_ips=True)
+
+    # Also blocked if proxy_service is attached post-init (never retried).
+    http = HttpClient(rps=1000, max_retries=3, block_private_ips=True)
+    http.proxy_service = service
+    with pytest.raises(ValueError, match="block_private_ips"):
+        await http.request("https://example.org/doc")
+    assert http.stats["requests"] == 1
+    assert http.stats["retries"] == 0
+
+
+async def test_http_response_max_bytes_content_length_and_streaming_enforced():
+    from legisbr.core.http import ResponseTooLargeError
+
+    for bad in (0, -1, True, False):
+        with pytest.raises(ValueError, match="max_response_bytes"):
+            HttpClient(max_response_bytes=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="max_bytes"):
+            await HttpClient().request("https://example.org", max_bytes=bad)  # type: ignore[arg-type]
+
+    # 1. Content-Length pre-check aborts immediately, calls close(), and does not retry.
+    resp_cl = MagicMock(
+        status=200,
+        reason="OK",
+        url="https://example.org/huge.bin",
+        headers={"Content-Length": "5000"},
+    )
+    resp_cl.read = AsyncMock(side_effect=AssertionError("must not buffer body"))
+    resp_cl.close = MagicMock()
+    ctx_cl = MagicMock()
+    ctx_cl.__aenter__ = AsyncMock(return_value=resp_cl)
+    ctx_cl.__aexit__ = AsyncMock(return_value=False)
+    sess_cl = MagicMock(closed=False)
+    sess_cl.request.return_value = ctx_cl
+
+    http_cl = HttpClient(rps=1000, max_retries=3, max_response_bytes=1024)
+    http_cl._ensure_session = AsyncMock(return_value=sess_cl)
+    with pytest.raises(ResponseTooLargeError, match="Content-Length 5000"):
+        await http_cl.request("https://example.org/huge.bin")
+    resp_cl.close.assert_called_once()
+    assert http_cl.stats["requests"] == 1
+    assert http_cl.stats["retries"] == 0
+
+    # 2. Chunked streaming response (no Content-Length) aborts mid-stream before trailing chunks.
+    yielded_chunks = 0
+
+    class FakeStream:
+        async def iter_chunked(self, size: int):
+            nonlocal yielded_chunks
+            for chunk in (b"a" * 600, b"b" * 600, b"c" * 600):
+                yielded_chunks += 1
+                yield chunk
+
+    resp_stream = MagicMock(
+        status=200,
+        reason="OK",
+        url="https://example.org/stream.bin",
+        headers={},
+        content=FakeStream(),
+    )
+    resp_stream.close = MagicMock()
+    ctx_stream = MagicMock()
+    ctx_stream.__aenter__ = AsyncMock(return_value=resp_stream)
+    ctx_stream.__aexit__ = AsyncMock(return_value=False)
+    sess_stream = MagicMock(closed=False)
+    sess_stream.request.return_value = ctx_stream
+
+    http_stream = HttpClient(rps=1000, max_retries=3, max_response_bytes=2000)
+    http_stream._ensure_session = AsyncMock(return_value=sess_stream)
+    # Per-call max_bytes=1000 tightens the client-wide 2000-byte limit.
+    with pytest.raises(ResponseTooLargeError, match="exceeded limit of 1000"):
+        await http_stream.request("https://example.org/stream.bin", max_bytes=1000)
+    assert yielded_chunks == 2
+    resp_stream.close.assert_called_once()
+    assert http_stream.stats["requests"] == 1
+
+    # 3. Client-wide limit cannot be bypassed by a larger per-request max_bytes.
+    http_tight = HttpClient(rps=1000, max_retries=1, max_response_bytes=500)
+    sess_ok = _session()
+    sess_ok.request.return_value.__aenter__.return_value.read = AsyncMock(
+        return_value=b"x" * 700
+    )
+    http_tight._ensure_session = AsyncMock(return_value=sess_ok)
+    with pytest.raises(ResponseTooLargeError, match="500"):
+        await http_tight.request("https://example.org/med.bin", max_bytes=10_000)
+
+    # 4. Within limit succeeds cleanly via streaming.
+    class SmallStream:
+        async def iter_chunked(self, size: int):
+            yield b"hello "
+            yield b"world"
+
+    resp_small = MagicMock(
+        status=200,
+        reason="OK",
+        url="https://example.org/ok.txt",
+        headers={},
+        content=SmallStream(),
+    )
+    ctx_small = MagicMock()
+    ctx_small.__aenter__ = AsyncMock(return_value=resp_small)
+    ctx_small.__aexit__ = AsyncMock(return_value=False)
+    sess_small = MagicMock(closed=False)
+    sess_small.request.return_value = ctx_small
+
+    http_small = HttpClient(rps=1000, max_response_bytes=100)
+    http_small._ensure_session = AsyncMock(return_value=sess_small)
+    ok_resp = await http_small.request("https://example.org/ok.txt")
+    assert ok_resp.content == b"hello world"
+
+
+async def test_proxy_service_caps_oversized_endpoint_and_redacts_username(
+    monkeypatch, caplog
+):
+    import logging
+
+    import legisbr.core.proxy as proxy_mod
+    from legisbr.core.proxy import ProxyService, _safe_endpoint_error
+
+    # Redacts username as well as password/path/query.
+    endpoint = "https://secret_api_user:toppass@proxy.example.com/list/v1?k=999"
+    redacted = _safe_endpoint_error(
+        RuntimeError("auth failed for secret_api_user with toppass at /list/v1?k=999"),
+        endpoint,
+        "proxy.example.com",
+    )
+    assert "secret_api_user" not in redacted
+    assert "toppass" not in redacted
+    assert "/list/v1" not in redacted
+    assert "k=999" not in redacted
+
+    # Oversized chunked endpoint response aborts early and preserves previous pool.
+    monkeypatch.setattr(proxy_mod, "_MAX_ENDPOINT_BYTES", 64)
+    service = ProxyService({"endpoint": "https://proxy.example.com/list", "ttl": 60})
+    service.proxies = ["http://keep:8080"]
+    service._loaded = False
+
+    yielded = 0
+
+    class HugeProxyStream:
+        async def iter_chunked(self, size: int):
+            nonlocal yielded
+            for chunk in (
+                b"http://a:1\n" * 4,
+                b"http://b:2\n" * 4,
+                b"http://c:3\n" * 4,
+            ):
+                yielded += 1
+                yield chunk
+
+    resp = MagicMock(status=200, headers={}, charset="utf-8", content=HugeProxyStream())
+    resp.close = MagicMock()
+    ctx = MagicMock()
+    ctx.__aenter__ = AsyncMock(return_value=resp)
+    ctx.__aexit__ = AsyncMock(return_value=False)
+    fake_session = MagicMock(closed=False)
+    fake_session.get.return_value = ctx
+    fake_session.close = AsyncMock()
+    service._session = fake_session
+
+    with caplog.at_level(logging.ERROR, logger="legisbr.core.proxy"):
+        got = await service.get_proxy()
+    assert got == "http://keep:8080"
+    assert service.proxies == ["http://keep:8080"]
+    assert yielded == 2
+    resp.close.assert_called_once()
+    assert "exceeded limit" in caplog.text
+    await service.cleanup()
+
+
+def test_response_charset_rejects_non_text_codecs_and_maps_latin1_aliases():
+    # Non-text Python codecs (hex, base64, rot_13) must be rejected so fallback runs.
+    for bogus in ("hex", "base64", "rot_13", "zlib"):
+        resp = Response(
+            "https://example.org",
+            200,
+            {"Content-Type": f"text/html; charset={bogus}"},
+            b"<p>art.\x96\x93test\x94</p>",
+        )
+        assert resp.charset == "cp1252"
+        assert resp.text == "<p>art.–“test”</p>"
+
+    # IANA/Python Latin-1 & ASCII aliases normalize via codecs.lookup().name -> cp1252.
+    for alias in ("iso8859-1", "latin_1", "l1", "csisolatin1"):
+        resp = Response(
+            "https://example.org",
+            200,
+            {"Content-Type": f"text/html; charset={alias}"},
+            b"<p>art.\x96\x93test\x94</p>",
+        )
+        assert resp.charset == "cp1252"
+        assert resp.text == "<p>art.–“test”</p>"
+
+
+def test_backoff_and_429_streak_exponent_never_overflow():
+    from legisbr.core.http import _HostCooldown, _retry_backoff
+
+    delay = _retry_backoff(2000)
+    assert 30.0 <= delay <= 31.5
+
+    http = HttpClient(rps=2.0)
+    http._host_cooldowns["slow.test"] = _HostCooldown(
+        streak=1024, last_triggered=0.0, base_rps=2.0
+    )
+    wait = http._record_429("slow.test", http.limiter, sent_at=1.0, retry_after=None)
+    assert 0.0 < wait <= 60.0
+    assert http._host_cooldowns["slow.test"].streak == 1025

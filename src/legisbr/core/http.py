@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import bisect
 import codecs
+import inspect
 import ipaddress
 import json
 import logging
@@ -73,6 +74,10 @@ def _clean_reason(reason: str | None) -> str:
 
 class _BlockedAddressError(ValueError):
     """Non-retryable SSRF error raised when a host resolves to a non-public IP."""
+
+
+class ResponseTooLargeError(ValueError):
+    """Non-retryable error raised when an HTTP response exceeds configured byte limits."""
 
 
 def _check_public_ip(host: str) -> None:
@@ -247,7 +252,9 @@ def _parse_retry_after(headers: Any) -> float | None:
 
 
 def _retry_backoff(attempt: int) -> float:
-    return min(30.0, 1.0 * (2 ** max(0, attempt - 1))) + random.uniform(0.0, 1.5)
+    return min(30.0, 1.0 * (2 ** min(max(0, attempt - 1), 5))) + random.uniform(
+        0.0, 1.5
+    )
 
 
 _CHARSET_HEAD_BYTES = 8192
@@ -269,8 +276,10 @@ def _valid_charset(name: str | None) -> str | None:
     if not cleaned:
         return None
     try:
-        codecs.lookup(cleaned)
+        info = codecs.lookup(cleaned)
     except LookupError:
+        return None
+    if not getattr(info, "_is_text_encoding", True):
         return None
     return cleaned
 
@@ -342,10 +351,11 @@ class Response:
             except UnicodeDecodeError:
                 charset = "cp1252"
         charset = charset.lower()
-        # Browsers (WHATWG) decode these labels as windows-1252; Ceará relies on it.
-        if charset in {"iso-8859-1", "latin-1", "latin1", "us-ascii", "ascii"}:
+        canonical = codecs.lookup(charset).name
+        # Browsers (WHATWG) decode Latin-1/ASCII labels as windows-1252; Ceará relies on it.
+        if canonical in {"iso8859-1", "ascii"}:
             return "cp1252"
-        if head.startswith(b"\xef\xbb\xbf") and codecs.lookup(charset).name == "utf-8":
+        if head.startswith(b"\xef\xbb\xbf") and canonical == "utf-8":
             return "utf-8-sig"
         if decoded is not None:
             self.__dict__["text"] = decoded
@@ -394,6 +404,65 @@ class Response:
         return msg.get_filename() or "document"
 
 
+def _validate_positive_bytes(value: int | None, name: str) -> None:
+    if value is not None and (
+        isinstance(value, bool) or not isinstance(value, int) or value < 1
+    ):
+        raise ValueError(f"{name} must be positive")
+
+
+async def _read_response_body(
+    response: Any,
+    url: str,
+    max_bytes: int | None,
+) -> bytes:
+    if max_bytes is None:
+        return await response.read()
+    raw_cl = _lookup_header(response.headers, "content-length")
+    if isinstance(raw_cl, str):
+        try:
+            declared = int(raw_cl.strip())
+        except ValueError:
+            declared = None
+        if declared is not None and declared > max_bytes:
+            close_fn = getattr(response, "close", None)
+            if callable(close_fn):
+                close_fn()
+            raise ResponseTooLargeError(
+                f"{url}: Content-Length {declared} exceeds limit of {max_bytes} bytes"
+            )
+    stream = getattr(response, "content", None)
+    if isinstance(stream, aiohttp.StreamReader):
+        chunk_iter = stream.iter_chunked(65536)
+    else:
+        iter_chunked = getattr(stream, "iter_chunked", None)
+        chunk_iter = (
+            iter_chunked(65536)
+            if callable(iter_chunked) and inspect.isasyncgenfunction(iter_chunked)
+            else None
+        )
+    if chunk_iter is not None:
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in chunk_iter:
+            total += len(chunk)
+            if total > max_bytes:
+                close_fn = getattr(response, "close", None)
+                if callable(close_fn):
+                    close_fn()
+                raise ResponseTooLargeError(
+                    f"{url}: response body exceeded limit of {max_bytes} bytes"
+                )
+            chunks.append(chunk)
+        return b"".join(chunks)
+    content = await response.read()
+    if len(content) > max_bytes:
+        raise ResponseTooLargeError(
+            f"{url}: response body exceeded limit of {max_bytes} bytes"
+        )
+    return content
+
+
 class HttpClient:
     def __init__(
         self,
@@ -411,12 +480,17 @@ class HttpClient:
         image_cache: ImageCache | None = None,
         url_validator: Callable[[str], None] | None = None,
         block_private_ips: bool = False,
+        max_response_bytes: int | None = None,
     ) -> None:
         if max_retries < 1:
             raise ValueError("max_retries must be positive")
         if not math.isfinite(pause_on_403) or pause_on_403 < 0:
             raise ValueError("pause_on_403 must be non-negative")
+        _validate_positive_bytes(max_response_bytes, "max_response_bytes")
+        if block_private_ips and proxy_service is not None:
+            raise ValueError("block_private_ips cannot be combined with proxy_service")
         self.max_retries = max_retries
+        self.max_response_bytes = max_response_bytes
         self.verify_ssl = verify_ssl
         self.legacy_tls_ciphers = legacy_tls_ciphers
         self._rps = rps
@@ -564,7 +638,7 @@ class HttpClient:
             else:
                 base_pause = max(
                     retry_after or 0.0,
-                    min(60.0, 2.0 * (2 ** (state.streak - 1))),
+                    min(60.0, 2.0 * (2 ** min(state.streak - 1, 5))),
                 )
             pause = min(60.0, base_pause + random.uniform(0.0, 0.5))
             state.resume_at = max(state.resume_at, now + pause)
@@ -720,8 +794,16 @@ class HttpClient:
         ok_statuses: tuple[int, ...] = (),
         timeout: float = 120,
         use_proxy: bool = True,
+        max_bytes: int | None = None,
         **kwargs: Any,
     ) -> Response:
+        _validate_positive_bytes(max_bytes, "max_bytes")
+        if max_bytes is None:
+            byte_limit = self.max_response_bytes
+        elif self.max_response_bytes is None:
+            byte_limit = max_bytes
+        else:
+            byte_limit = min(self.max_response_bytes, max_bytes)
         manual_redirects = (
             self.url_validator is not None or self.block_private_ips
         ) and kwargs.get("allow_redirects", True) is not False
@@ -736,6 +818,10 @@ class HttpClient:
                 self.stats["requests"] += 1
                 self.stats["retries"] += attempt.retry_state.attempt_number > 1
                 self._validate_target_url(url)
+                if self.block_private_ips and self.proxy_service and use_proxy:
+                    raise ValueError(
+                        "block_private_ips cannot be combined with proxy_service"
+                    )
                 proxy = (
                     await self.proxy_service.get_proxy()
                     if self.proxy_service and use_proxy
@@ -772,14 +858,29 @@ class HttpClient:
                         direct_limiter = self._direct_limiter(url)
                         if self._resume_at == 0.0 and not self._host_cooldowns:
                             await direct_limiter.acquire()
-                            # Checked after the limiter: a block may begin while this waits.
-                            if self._resume_at != 0.0 or self._host_cooldowns:
-                                while (pause := self._pause_remaining(host)) > 0.0:
-                                    await asyncio.sleep(pause)
-                                    if self._pause_remaining(host) > 0.0:
+                            # Checked after the limiter: a block or limiter swap may occur while waiting.
+                            active_limiter = self._direct_limiter(url)
+                            if (
+                                self._resume_at != 0.0
+                                or self._host_cooldowns
+                                or active_limiter is not direct_limiter
+                            ):
+                                need_acquire = active_limiter is not direct_limiter
+                                while True:
+                                    pause = self._pause_remaining(host)
+                                    if pause > 0.0:
+                                        await asyncio.sleep(pause)
+                                        need_acquire = True
                                         continue
-                                    direct_limiter = self._direct_limiter(url)
+                                    active_limiter = self._direct_limiter(url)
+                                    if (
+                                        not need_acquire
+                                        and active_limiter is direct_limiter
+                                    ):
+                                        break
+                                    direct_limiter = active_limiter
                                     await direct_limiter.acquire()
+                                    need_acquire = False
                         else:
                             while True:
                                 pause = self._pause_remaining(host)
@@ -788,7 +889,10 @@ class HttpClient:
                                     continue
                                 direct_limiter = self._direct_limiter(url)
                                 await direct_limiter.acquire()
-                                if self._pause_remaining(host) <= 0.0:
+                                if (
+                                    self._pause_remaining(host) <= 0.0
+                                    and self._direct_limiter(url) is direct_limiter
+                                ):
                                     break
 
                     try:
@@ -978,7 +1082,9 @@ class HttpClient:
                                         response.status,
                                         _clean_reason(response.reason),
                                     )
-                                content = await response.read()
+                                content = await _read_response_body(
+                                    response, current_url, byte_limit
+                                )
                                 self.stats["bytes"] += len(content)
                                 if (
                                     not proxy

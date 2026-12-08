@@ -307,20 +307,39 @@ def readable_text(text: str, *, strict_ocr_layer: bool = False) -> bool:
     return True
 
 
+def _apply_legal_break_regexes(text: str) -> str:
+    out = _HEADING_BREAK_RE.sub(r"\1\n\n\2", text)
+    out = _ARTICLE_PARAGRAPH_BREAK_RE.sub(r"\1\n\n\2", out)
+    out = _CAPS_HEADING_ART_RE.sub(r"\1\n\n\2", out)
+    return _ROMAN_INCISO_BREAK_RE.sub(r"\1\n\n\2", out)
+
+
 def _restore_legal_line_breaks(md: str) -> str:
     """Restore paragraph breaks on single-spaced legal PDFs (digital & plain fallback).
 
     Handles ``TÍTULO``/``CAPÍTULO``/``SEÇÃO``, ``Art. N``, ``Artigo N``, ``Art. 1.º``,
     bold ``**Art. 104.**``, italic ``*`` terminators, quoted ``"Art.``/``“§``,
     ``Parágrafo único``, and plain/bold Roman incisos without breaking inline citations.
+    Leaves GFM table rows (``| ...``) and Markdown image lines (``![...``) untouched.
     """
     if not md:
         return md
-    out = _HEADING_BREAK_RE.sub(r"\1\n\n\2", md)
-    out = _ARTICLE_PARAGRAPH_BREAK_RE.sub(r"\1\n\n\2", out)
-    out = _CAPS_HEADING_ART_RE.sub(r"\1\n\n\2", out)
-    out = _ROMAN_INCISO_BREAK_RE.sub(r"\1\n\n\2", out)
-    return out
+    lines = md.split("\n")
+    if not any(ln.lstrip().startswith(("|", "![")) for ln in lines):
+        return _apply_legal_break_regexes(md)
+    out_chunks: list[str] = []
+    prose_buf: list[str] = []
+    for line in lines:
+        if line.lstrip().startswith(("|", "![")):
+            if prose_buf:
+                out_chunks.append(_apply_legal_break_regexes("\n".join(prose_buf)))
+                prose_buf.clear()
+            out_chunks.append(line)
+        else:
+            prose_buf.append(line)
+    if prose_buf:
+        out_chunks.append(_apply_legal_break_regexes("\n".join(prose_buf)))
+    return "\n".join(out_chunks)
 
 
 # ---------------------------------------------------------------------------
@@ -398,11 +417,11 @@ class _PageAnalysis:
 
 
 def _normalize_pdfium_soft_hyphens(text: str) -> str:
-    """Clean PDFium soft-hyphen marker (U+0002 / STX)."""
-    if "\x02" not in text:
+    """Clean PDFium soft-hyphen markers (U+0002 STX and U+FFFE)."""
+    if "\x02" not in text and "\ufffe" not in text:
         return text
-    text = re.sub(r"\x02\r?\n", "", text)
-    return text.replace("\x02", "-")
+    text = re.sub(r"[\x02\ufffe]\r?\n", "", text)
+    return text.replace("\ufffe", "").replace("\x02", "-")
 
 
 def _analyze_page(
@@ -896,6 +915,8 @@ def _extract_visual_lines(page: pdfium.PdfPage) -> list[_LineBox]:
                 continue
             s = match.start() + (len(seg) - len(seg.lstrip()))
             e = s + len(txt) - 1
+            while e > s and full[e] in ("\x02", "\ufffe"):
+                e -= 1
             probes = (s, (s + e) // 2, e) if e - s >= 2 else (s, e)
             vx0 = math.inf
             vx1 = -math.inf
@@ -904,7 +925,7 @@ def _extract_visual_lines(page: pdfium.PdfPage) -> list[_LineBox]:
             got_any = False
             for idx in probes:
                 ch = full[idx]
-                if ch.isspace() or ch == "\x02":
+                if ch.isspace() or ch in ("\x02", "\ufffe"):
                     continue
                 if get_box(tp_raw, idx, c_left, c_right, c_bottom, c_top):
                     lx, rx = c_left.value, c_right.value
@@ -1088,11 +1109,11 @@ def _join_lines_to_paragraphs(lines: list[_LineBox]) -> str:
         if buf:
             joined = buf[0]
             for nxt in buf[1:]:
-                if joined.endswith("\x02"):
+                if joined.endswith(("\x02", "\ufffe")):
                     joined = joined[:-1] + nxt
                 else:
                     joined = f"{joined} {nxt}"
-            joined = joined.replace("\x02", "-")
+            joined = joined.replace("\ufffe", "").replace("\x02", "-")
             joined = re.sub(r" {2,}", " ", joined).strip()
             if joined:
                 paragraphs.append(joined)

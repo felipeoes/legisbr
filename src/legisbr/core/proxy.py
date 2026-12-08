@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import time
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 import aiohttp
@@ -15,6 +17,7 @@ _ALLOWED_PROXY_SCHEMES = frozenset(
     {"http", "https", "socks4", "socks4a", "socks5", "socks5h"}
 )
 _ENDPOINT_TIMEOUT = aiohttp.ClientTimeout(total=15)
+_MAX_ENDPOINT_BYTES = 5 * 1024 * 1024
 
 
 def _with_scheme(proxy: str) -> str:
@@ -91,6 +94,7 @@ def _safe_endpoint_error(exc: Exception, endpoint: str, label: str) -> str:
     try:
         parts = urlsplit(endpoint)
         for secret in (
+            parts.username,
             parts.password,
             parts.query,
             parts.path if parts.path not in ("", "/") else None,
@@ -100,6 +104,55 @@ def _safe_endpoint_error(exc: Exception, endpoint: str, label: str) -> str:
     except ValueError:
         pass
     return msg
+
+
+async def _read_bounded_endpoint_text(response: Any, max_bytes: int) -> str:
+    """Read proxy endpoint text while enforcing *max_bytes* before buffering."""
+    headers = getattr(response, "headers", None)
+    if headers is not None and hasattr(headers, "get"):
+        raw_cl = headers.get("Content-Length") or headers.get("content-length")
+        if isinstance(raw_cl, str):
+            try:
+                declared = int(raw_cl.strip())
+            except ValueError:
+                declared = None
+            if declared is not None and declared > max_bytes:
+                close_fn = getattr(response, "close", None)
+                if callable(close_fn):
+                    close_fn()
+                raise ValueError(
+                    f"Proxy endpoint response too large ({declared} > {max_bytes} bytes)"
+                )
+    stream = getattr(response, "content", None)
+    if isinstance(stream, aiohttp.StreamReader):
+        chunk_iter = stream.iter_chunked(65536)
+    else:
+        iter_chunked = getattr(stream, "iter_chunked", None)
+        chunk_iter = (
+            iter_chunked(65536)
+            if callable(iter_chunked) and inspect.isasyncgenfunction(iter_chunked)
+            else None
+        )
+    if chunk_iter is not None:
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in chunk_iter:
+            total += len(chunk)
+            if total > max_bytes:
+                close_fn = getattr(response, "close", None)
+                if callable(close_fn):
+                    close_fn()
+                raise ValueError(
+                    f"Proxy endpoint response exceeded limit of {max_bytes} bytes"
+                )
+            chunks.append(chunk)
+        charset = getattr(response, "charset", None)
+        encoding = charset if isinstance(charset, str) and charset else "utf-8"
+        return b"".join(chunks).decode(encoding, errors="replace")
+    text = await response.text()
+    if len(text.encode("utf-8")) > max_bytes:
+        raise ValueError(f"Proxy endpoint response exceeded limit of {max_bytes} bytes")
+    return text
 
 
 class ProxyService:
@@ -165,7 +218,9 @@ class ProxyService:
                         endpoint, timeout=_ENDPOINT_TIMEOUT
                     ) as response:
                         if response.status == 200:
-                            content = await response.text()
+                            content = await _read_bounded_endpoint_text(
+                                response, _MAX_ENDPOINT_BYTES
+                            )
                             endpoint_proxies = _parse_proxy_list(content)
                             all_proxies.extend(endpoint_proxies)
                             sources.append(f"endpoint ({len(endpoint_proxies)})")

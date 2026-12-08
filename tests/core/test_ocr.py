@@ -198,7 +198,7 @@ async def test_pdf_rendering_is_decoupled_from_llm_sem_and_bounded_by_render_sem
     assert render_peak == 4
 
 
-def test_ocr_defaults_dpi_validation_and_jpeg_batch_rendering() -> None:
+async def test_ocr_defaults_dpi_validation_and_jpeg_batch_rendering() -> None:
     default_ocr = OCR("test")
     assert default_ocr.concurrency == 24
     assert default_ocr.dpi == 120
@@ -206,7 +206,7 @@ def test_ocr_defaults_dpi_validation_and_jpeg_batch_rendering() -> None:
     with pytest.raises(ValueError, match="positive"):
         OCR("test", dpi=0)
     ocr_low = OCR("test", dpi=100)
-    parts = ocr_low._render_batch(pdf_bytes(), 0, 1)
+    parts = await ocr_low._render_batch_async(pdf_bytes(), [0])
     assert len(parts) == 1
     assert parts[0].media_type == "image/jpeg"
     assert parts[0].data.startswith(b"\xff\xd8\xff")
@@ -772,7 +772,7 @@ async def test_ocr_pdf_page_count_uses_render_sem_and_pdf_input_bypasses_slice(
     # Out-of-range batch with pdf_input=True raises ValueError via strict=True.
     ocr2 = OCR("test", batch_size=1, concurrency=1, pdf_input=True)
     with pytest.raises(ValueError, match="out of range"):
-        ocr2._render_batch(_pdf_with_pages(2), 0, 5)
+        await ocr2._render_batch_async(_pdf_with_pages(2), [0, 1, 2, 3, 4])
 
 
 async def test_ocr_pdf_rendering_is_picklable_under_real_process_executor(
@@ -997,3 +997,36 @@ async def test_ocr_doc_limit_bounded_by_concurrency_under_low_memory(
         out = await asyncio.wait_for(ocr_low.pdf(_pdf_with_pages(6)), timeout=3.0)
     assert out == "\n\n".join(["ok"] * 6)
     assert peak_in_flight <= 2
+
+
+async def test_ocr_retry_skips_quota_exceeded_and_content_filter_errors() -> None:
+    import pydantic_ai.exceptions as pe
+
+    from legisbr.core.ocr import _is_retryable_ocr_error
+
+    quota_err = pe.ModelQuotaExceededError(model_name="gpt-4o", message="no credits")
+    assert _is_retryable_ocr_error(quota_err) is False
+
+    http_quota_cls = getattr(pe, "_HTTPModelQuotaExceededError", None)
+    assert http_quota_cls is not None
+    http_quota_err = http_quota_cls(
+        status_code=429, model_name="gpt-4o", body="insufficient_quota"
+    )
+    assert _is_retryable_ocr_error(http_quota_err) is False
+
+    filter_err = pe.ContentFilterError("blocked")
+    assert _is_retryable_ocr_error(filter_err) is False
+
+    # End-to-end: OCR._run fails on attempt 1 without retrying _HTTPModelQuotaExceededError.
+    ocr = OCR("test", batch_size=1, concurrency=1)
+    attempts = 0
+
+    async def fail_quota(messages, info):
+        nonlocal attempts
+        attempts += 1
+        raise http_quota_err
+
+    with ocr.agent.override(model=FunctionModel(fail_quota)):
+        with pytest.raises(OCRError):
+            await ocr.pdf(_pdf_with_pages(1))
+    assert attempts == 1
