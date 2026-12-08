@@ -4,6 +4,7 @@ import asyncio
 import json
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import aclosing
 from typing import Any
 from urllib.parse import urlencode
 
@@ -102,18 +103,19 @@ class SergipeLegsonScraper(BaseScraper):
         async def fetch_page(page: int) -> list[dict]:
             return first if page == 1 else (await self._acts_page(year, value, page))[0]
 
-        async for act in self.paginate(fetch_page, total_pages):
-            yield {
-                "year": year,
-                "type": name,
-                "title": f"{name} {act['number']} de {year}",
-                "summary": act.get("summary") or "",
-                "number": act["number"],
-                "date": (act.get("actDate") or "")[:10],
-                "publication_date": (act.get("publicationDate") or "")[:10],
-                # By id: decree numbers restarted in 2022, so number is not unique.
-                "document_url": f"{API_URL}/{act['id']}/act",
-            }
+        async with aclosing(self.paginate(fetch_page, total_pages)) as acts:
+            async for act in acts:
+                yield {
+                    "year": year,
+                    "type": name,
+                    "title": f"{name} {act['number']} de {year}",
+                    "summary": act.get("summary") or "",
+                    "number": act["number"],
+                    "date": (act.get("actDate") or "")[:10],
+                    "publication_date": (act.get("publicationDate") or "")[:10],
+                    # By id: decree numbers restarted in 2022, so number is not unique.
+                    "document_url": f"{API_URL}/{act['id']}/act",
+                }
 
     @staticmethod
     def _format_details_number(raw_number: str) -> str:

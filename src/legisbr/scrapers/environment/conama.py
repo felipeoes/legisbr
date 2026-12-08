@@ -3,6 +3,7 @@ import logging
 import re
 import urllib.parse
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 from typing import Any
 
 from bs4 import BeautifulSoup
@@ -284,7 +285,8 @@ class ConamaScraper(BaseScraper):
         doc_origin = doc_info.get("porigem", "")
         resp = await self.http.request(doc_url)
         content_type = (resp.content_type or "").lower()
-        is_html = "html" in content_type
+        sniffed = sniff_extension(resp.content)
+        is_html = sniffed == ".html" or (sniffed is None and "html" in content_type)
         if is_html:
             soup = self._clean_dou_html(resp.soup())
             text_markdown = await self.markdown(html=str(soup), base_url=doc_url)
@@ -304,9 +306,7 @@ class ConamaScraper(BaseScraper):
             )
             text_markdown = self._clean_pdf_markdown(text_markdown)
             raw = body
-            content_ext = sniff_extension(body) or detect_extension(
-                resp.content_type, resp.filename
-            )
+            content_ext = sniffed or detect_extension(resp.content_type, resp.filename)
         text_markdown = text_markdown.strip() if text_markdown else text_markdown
         if text_markdown is None or not text_markdown.strip():
             logger.warning(
@@ -366,28 +366,31 @@ class ConamaScraper(BaseScraper):
                 else await self._fetch_page_norms(page * limit, str(year))
             )
 
-        async for ref in self.paginate(
-            fetch_page, calc_pages(int(data["total"]), limit) - 1, start=0
-        ):
-            if ref.get("aid") is None:
-                logger.info(f"Skipping CONAMA {ref.get('numero')}/{year}: no file")
-                continue
-            url = urllib.parse.urljoin(
-                self.base_url,
-                f"?option=com_sisconama&task=arquivo.download&id={ref.get('aid')}",
+        async with aclosing(
+            self.paginate(
+                fetch_page, calc_pages(int(data["total"]), limit) - 1, start=0
             )
-            doc_status = ref.get("status")
-            situation = (
-                DEFAULT_INVALID_SITUATION
-                if doc_status and self._situation_regex.search(str(doc_status))
-                else DEFAULT_VALID_SITUATION
-            )
-            yield {
-                **ref,
-                "year": year,
-                "title": f"{ref.get('nomeato', '')} CONAMA Nº {ref.get('numero', '')}/{year}",
-                "type": ref.get("nomeato", ""),
-                "summary": ref.get("descricao") or "",
-                "document_url": url,
-                "situation": situation,
-            }
+        ) as refs:
+            async for ref in refs:
+                if ref.get("aid") is None:
+                    logger.info(f"Skipping CONAMA {ref.get('numero')}/{year}: no file")
+                    continue
+                url = urllib.parse.urljoin(
+                    self.base_url,
+                    f"?option=com_sisconama&task=arquivo.download&id={ref.get('aid')}",
+                )
+                doc_status = ref.get("status")
+                situation = (
+                    DEFAULT_INVALID_SITUATION
+                    if doc_status and self._situation_regex.search(str(doc_status))
+                    else DEFAULT_VALID_SITUATION
+                )
+                yield {
+                    **ref,
+                    "year": year,
+                    "title": f"{ref.get('nomeato', '')} CONAMA Nº {ref.get('numero', '')}/{year}",
+                    "type": ref.get("nomeato", ""),
+                    "summary": ref.get("descricao") or "",
+                    "document_url": url,
+                    "situation": situation,
+                }

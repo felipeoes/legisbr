@@ -3,7 +3,9 @@ from __future__ import annotations
 import json
 import logging
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import aclosing
+from contextvars import Token
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -12,10 +14,13 @@ from urllib.parse import unquote, urljoin, urlsplit
 from bs4 import BeautifulSoup, Tag
 
 from legisbr.core.convert import clean_norm_soup, valid_markdown
-from legisbr.core.document import Document
+from legisbr.core.document import DocRef, Document, clean_title
 from legisbr.core.http import HttpError
 from legisbr.core.query import (
+    Query,
     SearchCapabilities,
+    UnsupportedQueryError,
+    matches_query,
     normalize_number,
     normalize_search_text,
 )
@@ -636,9 +641,16 @@ class ICMBioScraper(BaseScraper):
             )
         return entries
 
-    async def _get_govbr_archive(self, year: int) -> dict[NormKey, _GovBrEntry]:
+    async def _get_govbr_archive(
+        self,
+        year: int,
+        *,
+        failed_years: set[int] | None = None,
+    ) -> dict[NormKey, _GovBrEntry]:
         """Lazily fetch and cache the gov.br/icmbio portarias archive for *year*."""
         if year not in GOVBR_ARCHIVE_YEARS:
+            return {}
+        if failed_years is not None and year in failed_years:
             return {}
         cached = self._govbr_archives.get(year)
         if cached is not None:
@@ -655,20 +667,27 @@ class ICMBioScraper(BaseScraper):
                 logger.debug(
                     "ICMBIO | gov.br portarias archive returned 404 for year=%s", year
                 )
+                self._govbr_archives[year] = {}
             else:
+                if failed_years is not None:
+                    failed_years.add(year)
                 error_ref: dict[str, Any] = {"year": year, "document_url": page_url}
                 search_handler = _search_error_handler.get()
                 if search_handler is not None:
                     await search_handler(error_ref, exc)
                 else:
                     await self.error(error_ref, exc)
-            self._govbr_archives[year] = {}
             return {}
         self._govbr_archives[year] = entries
         return entries
 
     async def _match_govbr_entry(
-        self, title: str, link_dou: str, row_year: int
+        self,
+        title: str,
+        link_dou: str,
+        row_year: int,
+        *,
+        failed_years: set[int] | None = None,
     ) -> tuple[NormKey | None, _GovBrEntry | None]:
         """Look up a PowerBI row in gov.br/icmbio using strict (kind, number, year)."""
         title_key = self._extract_norm_key(title, default_year=row_year)
@@ -684,7 +703,7 @@ class ICMBioScraper(BaseScraper):
         if title_key is not None and title_key not in candidates:
             candidates.append(title_key)
         for key in candidates:
-            archive = await self._get_govbr_archive(key[2])
+            archive = await self._get_govbr_archive(key[2], failed_years=failed_years)
             entry = archive.get(key)
             if entry is not None:
                 return (key, entry)
@@ -829,10 +848,10 @@ class ICMBioScraper(BaseScraper):
             )
             return await self.fetch_pdf({**doc_info, "document_url": fallback_url})
 
-    async def list_documents(self, year: int | None) -> AsyncIterator[dict]:
-        target_years = range(year, year + 1) if year is not None else self.years
+    async def _iter_documents(self, target_years: range) -> AsyncIterator[dict]:
         seen_keys: set[NormKey] = set()
         seen_urls: set[str] = set()
+        failed_years: set[int] = set()
         dictionaries: dict[str, list] = {}
         restart = None
         seen_tokens = set()
@@ -849,7 +868,10 @@ class ICMBioScraper(BaseScraper):
                 if row_year is not None and row_year in target_years:
                     link_dou = self._extract_dou_link(row)
                     matched_key, entry = await self._match_govbr_entry(
-                        row.get("ato", ""), link_dou, row_year
+                        row.get("ato", ""),
+                        link_dou,
+                        row_year,
+                        failed_years=failed_years,
                     )
                     if entry is not None:
                         govbr_url = entry.url
@@ -872,7 +894,9 @@ class ICMBioScraper(BaseScraper):
         for archive_year in target_years:
             if archive_year not in GOVBR_ARCHIVE_YEARS:
                 continue
-            archive = await self._get_govbr_archive(archive_year)
+            archive = await self._get_govbr_archive(
+                archive_year, failed_years=failed_years
+            )
             for key, entry in archive.items():
                 if key in seen_keys or entry.url in seen_urls:
                     continue
@@ -886,3 +910,56 @@ class ICMBioScraper(BaseScraper):
                     "document_url": entry.url,
                     "situation": "não consta",
                 }
+
+    async def list_documents(self, year: int | None) -> AsyncIterator[dict]:
+        target_years = range(year, year + 1) if year is not None else self.years
+        async with aclosing(self._iter_documents(target_years)) as refs:
+            async for ref in refs:
+                yield ref
+
+    async def search_refs(
+        self,
+        query: Query,
+        *,
+        strict_native: bool = False,
+        on_error: Callable[[DocRef, Exception], Awaitable[None] | None] | None = None,
+    ) -> AsyncIterator[DocRef]:
+        """Search PowerBI and restrict gov.br archive lookups to ``query.year_range``."""
+        if strict_native and not self.capabilities.supports_query(query):
+            raise UnsupportedQueryError(
+                f"{self.name} does not natively support {query!r} "
+                f"(capabilities={self.capabilities!r})"
+            )
+        if query.limit == 0:
+            return
+
+        target_years = query.year_range(self.years)
+
+        async def _on_search_error(ref: DocRef, exc: Exception) -> None:
+            await self._report_search_error(ref, exc, on_error)
+
+        yielded = 0
+        token: Token | None = None
+        try:
+            token = _search_error_handler.set(_on_search_error)
+            async with aclosing(self._iter_documents(target_years)) as refs:
+                async for raw_ref in refs:
+                    _search_error_handler.reset(token)
+                    token = None
+                    ref = dict(raw_ref)
+                    if isinstance(ref.get("title"), str):
+                        ref["title"] = clean_title(ref["title"])
+                    if matches_query(ref, query):
+                        yield ref
+                        yielded += 1
+                        if query.limit is not None and yielded >= query.limit:
+                            return
+                    token = _search_error_handler.set(_on_search_error)
+        except Exception as exc:
+            if token is not None:
+                _search_error_handler.reset(token)
+                token = None
+            await self._report_search_error({"year": None}, exc, on_error)
+        finally:
+            if token is not None:
+                _search_error_handler.reset(token)

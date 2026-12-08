@@ -6,6 +6,7 @@ import io
 import logging
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import aclosing
 from dataclasses import replace
 from urllib.parse import quote, urlencode, urljoin
 
@@ -819,14 +820,15 @@ class MGAlmgScraper(BaseScraper):
                 else await self._get_docs_links(self._build_search_url(year, page))
             )
 
-        async for ref in self.paginate(fetch_page, total_pages):
-            yield {
-                "year": year,
-                "situation": self._infer_title_situation(ref.get("title", "")),
-                **ref,
-                "title": clean_title(ref["title"]),
-                "document_url": urljoin(self.base_url, ref["_html_link"]),
-            }
+        async with aclosing(self.paginate(fetch_page, total_pages)) as refs:
+            async for ref in refs:
+                yield {
+                    "year": year,
+                    "situation": self._infer_title_situation(ref.get("title", "")),
+                    **ref,
+                    "title": clean_title(ref["title"]),
+                    "document_url": urljoin(self.base_url, ref["_html_link"]),
+                }
 
     async def list_documents(self, year: int) -> AsyncIterator[dict]:
         url = _CSV_DOWNLOAD_URL.format(year=year)
@@ -911,9 +913,10 @@ class MGAlmgScraper(BaseScraper):
             filter_query = replace(filter_query, type=canonical_type)
             type_codes = _TYPE_NAME_TO_CODES.get(canonical_type) or [""]
 
-        query_number = (
-            (normalize_number(query.number) or query.number) if query.number else ""
-        )
+        query_number = ""
+        if query.number:
+            head = query.number.partition("/")[0]
+            query_number = normalize_number(head) or query.number
         target_years: list[int | None] = (
             [None]
             if query.years is None

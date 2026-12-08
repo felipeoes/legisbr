@@ -6,6 +6,7 @@ import logging
 import re
 from collections import defaultdict
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 from contextvars import ContextVar
 from datetime import datetime
 from typing import Any
@@ -400,6 +401,7 @@ class CearaAleceScraper(BaseScraper):
             url = self._format_search_url(norm_type_id, 1)
             soup = (await self.http.request(url, timeout=60)).soup()
             pages = self._extract_total_pages(soup)
+            staged: dict[int, list[dict]] = defaultdict(list)
             for page in range(1, pages + 1):
                 page_url = (
                     url if page == 1 else self._format_search_url(norm_type_id, page)
@@ -414,9 +416,11 @@ class CearaAleceScraper(BaseScraper):
                     except (TypeError, ValueError):
                         continue
                     page_years.append(ref_year)
-                    self._prefetched_docs[ref_year][norm_type].append(ref)
+                    staged[ref_year].append(ref)
                 if min_year and page_years and max(page_years) < min_year:
                     break
+            for ref_year, year_refs in staged.items():
+                self._prefetched_docs[ref_year][norm_type].extend(year_refs)
             self._loaded_categories.add(norm_type)
 
     async def _ensure_static_category(self, norm_type: str, norm_type_id: str) -> None:
@@ -472,20 +476,21 @@ class CearaAleceScraper(BaseScraper):
                     )
                 )
 
-            async for ref in self.paginate(fetch_page, pages):
-                try:
-                    ref_year = int(ref["year"])
-                except (TypeError, ValueError):
-                    continue
-                if ref_year != year:
-                    continue
-                yield {
-                    **ref,
-                    "year": year,
-                    "type": norm_type,
-                    "document_url": ref["document_url"],
-                    "situation": DEFAULT_VALID_SITUATION,
-                }
+            async with aclosing(self.paginate(fetch_page, pages)) as refs:
+                async for ref in refs:
+                    try:
+                        ref_year = int(ref["year"])
+                    except (TypeError, ValueError):
+                        continue
+                    if ref_year != year:
+                        continue
+                    yield {
+                        **ref,
+                        "year": year,
+                        "type": norm_type,
+                        "document_url": ref["document_url"],
+                        "situation": DEFAULT_VALID_SITUATION,
+                    }
             return
 
         if norm_type in self.STATIC_INDEX_TYPES:

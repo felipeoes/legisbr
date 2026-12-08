@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 from bs4 import BeautifulSoup
 from conftest import make_mock_response, make_scraper
@@ -20,29 +20,6 @@ def _make_scraper(**kwargs) -> ConamaScraper:
         _situation_regex=re.compile("Revogad|Revogação", re.IGNORECASE),
         **kwargs,
     )
-
-
-def _make_api_response(rows: list[dict], total: int | None = None) -> MagicMock:
-    """Mock aiohttp response returning a CONAMA-shaped JSON payload."""
-    resp = MagicMock()
-    resp.__bool__ = lambda s: True
-    payload = {
-        "data": {"rows": rows, "total": total if total is not None else len(rows)}
-    }
-    resp.json = AsyncMock(return_value=payload)
-    resp.content_type = "application/json"
-    return resp
-
-
-def _make_http_response(
-    body: bytes, content_type: str = "application/pdf"
-) -> MagicMock:
-    """Mock aiohttp response for a document download."""
-    resp = MagicMock()
-    resp.__bool__ = lambda s: True
-    resp.read = AsyncMock(return_value=body)
-    resp.content_type = content_type
-    return resp
 
 
 def _sample_row(**overrides) -> dict:
@@ -482,3 +459,55 @@ class TestConamaRegressions:
         assert doc.raw_ext == ".docx"
         assert fake_b2m.await_args.args[1] == "application/octet-stream"
         assert fake_b2m.await_args.args[2] == doc_url
+
+    async def test_fetch_sniffs_content_before_trusting_content_type_header(
+        self, monkeypatch
+    ):
+        from legisbr.scrapers.environment import conama as conama_mod
+
+        # 1) PDF bytes mislabeled as text/html must route to bytes_to_markdown (not resp.soup()).
+        scraper_pdf = _make_scraper()
+        scraper_pdf.http.request = AsyncMock(
+            return_value=make_mock_response(
+                b"%PDF-1.4\nfake pdf payload", content_type="text/html; charset=utf-8"
+            )
+        )
+        fake_b2m = AsyncMock(
+            return_value="Art. 1º " + "Resolução CONAMA em PDF válido. " * 10
+        )
+        monkeypatch.setattr(conama_mod, "bytes_to_markdown", fake_b2m)
+
+        doc_pdf = await scraper_pdf.fetch(
+            {"aid": 77, "year": 2024, "numero": "501", "nomeato": "Resolução"}
+        )
+        assert doc_pdf is not None
+        assert doc_pdf.raw_ext == ".pdf"
+        assert doc_pdf.document_url.endswith("id=77")
+        fake_b2m.assert_awaited_once()
+
+        # 2) Full DOU HTML served as application/octet-stream must route through HTML cleaning.
+        scraper_html = _make_scraper()
+        body_text = "Art. 1º " + "Resolução CONAMA publicada no Diário Oficial. " * 10
+        dou_html = (
+            "<!doctype html><html><body>"
+            '<div class="texto-dou">'
+            "<p>Publicação DOU nº 10, de 15/01/2024, pág. 5</p>"
+            f"<p>{body_text}</p>"
+            "</div></body></html>"
+        ).encode("utf-8")
+        scraper_html.http.request = AsyncMock(
+            return_value=make_mock_response(
+                dou_html, content_type="application/octet-stream"
+            )
+        )
+        fake_b2m_unused = AsyncMock(side_effect=AssertionError("should not call b2m"))
+        monkeypatch.setattr(conama_mod, "bytes_to_markdown", fake_b2m_unused)
+
+        doc_html = await scraper_html.fetch(
+            {"aid": 78, "year": 2024, "numero": "502", "nomeato": "Resolução"}
+        )
+        assert doc_html is not None
+        assert doc_html.raw_ext == ".html"
+        assert doc_html.document_url.endswith("id=78")
+        assert "Publicação DOU" not in doc_html.text_markdown
+        assert "Resolução CONAMA publicada" in doc_html.text_markdown

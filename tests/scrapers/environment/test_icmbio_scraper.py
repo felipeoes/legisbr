@@ -1253,9 +1253,13 @@ class TestICMBioGovBrIntegrationPipeline:
             ],
         ]
 
-        # 1) Normal listing: 503 on portarias-2015 is reported once, cached as {},
-        #    and all 2015/2016 PowerBI/DOU norms + 2016 gov.br supplement still yield.
+        # 1) Normal listing: 503 on portarias-2015 is reported once per pass without
+        #    permanently poisoning _govbr_archives, and all 2015/2016 PowerBI/DOU norms
+        #    + 2016 gov.br supplement still yield.
         govbr_2015_hits = 0
+        fail_2015 = True
+        pdf_2015 = "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2015/portaria_99_15_marco_2015.pdf"
+        html_2015 = f'<html><body><table><tr><td><a href="{pdf_2015}">99/2015</a></td><td>Portaria de 15 de março</td><td>Suplemento 2015.</td></tr></table></body></html>'
 
         async def fake_request(url, method="GET", **kwargs):
             nonlocal govbr_2015_hits
@@ -1263,7 +1267,9 @@ class TestICMBioGovBrIntegrationPipeline:
                 return make_mock_json_response(_powerbi_body(pbi_rows))
             if url == govbr_2015_url:
                 govbr_2015_hits += 1
-                raise HttpError(url, 503, "Service Unavailable")
+                if fail_2015:
+                    raise HttpError(url, 503, "Service Unavailable")
+                return make_mock_response(html_2015)
             if url == govbr_2016_url:
                 return make_mock_response(html_2016)
             raise HttpError(url, 404, "Not Found")
@@ -1274,7 +1280,7 @@ class TestICMBioGovBrIntegrationPipeline:
         async with store:
             refs = [ref async for ref in scraper.list_documents(None)]
             assert govbr_2015_hits == 1
-            assert scraper._govbr_archives[2015] == {}
+            assert 2015 not in scraper._govbr_archives
             assert scraper._result.errors == 1
             assert {r["document_url"] for r in refs} == {
                 dou_2015_a,
@@ -1285,7 +1291,19 @@ class TestICMBioGovBrIntegrationPipeline:
             cur = store.connection.execute("SELECT year, url FROM errors")
             assert [tuple(row) for row in cur.fetchall()] == [(2015, govbr_2015_url)]
 
+            # Subsequent call recovers once the transient 503 clears.
+            fail_2015 = False
+            refs_retry = [ref async for ref in scraper.list_documents(None)]
+            assert govbr_2015_hits == 2
+            assert 2015 in scraper._govbr_archives
+            assert pdf_2015 in {r["document_url"] for r in refs_retry}
+
+            # HTTP 404 IS permanently cached as {} so absent years are not re-fetched.
+            assert await scraper._get_govbr_archive(2014) == {}
+            assert scraper._govbr_archives[2014] == {}
+
         # 2) search_refs(): 503 routes to on_error without polluting self.store!
+        fail_2015 = True
         govbr_2015_hits = 0
         search_store = Store(":memory:", save_raw=False)
         search_scraper = make_scraper(
@@ -1318,6 +1336,54 @@ class TestICMBioGovBrIntegrationPipeline:
                 ).fetchone()[0]
                 == 0
             )
+
+    async def test_search_refs_only_fetches_requested_govbr_archive_years(self):
+        from legisbr.core.query import Query
+
+        requested_urls: list[str] = []
+        govbr_2020_url = GOVBR_PORTARIAS_URL.format(year=2020)
+        pdf_2020 = "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2020/portaria_77_10_maio_2020.pdf"
+        html_2020 = f'<html><body><table><tr><td><a href="{pdf_2020}">77/2020</a></td><td>Portaria de 10 de maio</td><td>Suplemento 2020.</td></tr></table></body></html>'
+        dou_2024 = (
+            "https://www.in.gov.br/web/dou/-/portaria-n-10-de-10-de-marco-de-2024-1"
+        )
+        dou_2020 = (
+            "https://www.in.gov.br/web/dou/-/portaria-n-20-de-20-de-abril-de-2020-2"
+        )
+        pbi_rows = [
+            [
+                "em vigência",
+                _epoch_ms(2024, 3, 10),
+                "DOU 46",
+                "Ementa 2024",
+                dou_2024,
+                "Portaria ICMBio 10 de 2024",
+                "Gestão",
+            ],
+            [
+                "em vigência",
+                _epoch_ms(2020, 4, 20),
+                "DOU 75",
+                "Ementa 2020",
+                dou_2020,
+                "Portaria ICMBio 20 de 2020",
+                "Gestão",
+            ],
+        ]
+
+        async def fake_request(url, method="GET", **kwargs):
+            requested_urls.append(url)
+            if url == QUERY_URL:
+                return make_mock_json_response(_powerbi_body(pbi_rows))
+            if url == govbr_2020_url:
+                return make_mock_response(html_2020)
+            raise AssertionError(f"Unexpected gov.br fetch for unrelated year: {url}")
+
+        scraper = make_scraper(ICMBioScraper, years=range(2011, 2026))
+        scraper.http.request = AsyncMock(side_effect=fake_request)
+        refs = [ref async for ref in scraper.search_refs(Query(years=2020))]
+        assert {r["document_url"] for r in refs} == {dou_2020, pdf_2020}
+        assert requested_urls == [QUERY_URL, govbr_2020_url]
 
 
 INTEGRATION_YEAR = 2026

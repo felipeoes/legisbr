@@ -4,6 +4,7 @@ import asyncio
 import json
 import re
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 from typing import Any
 
 from bs4 import BeautifulSoup, NavigableString, Tag
@@ -985,14 +986,17 @@ class DFSinjScraper(BaseScraper):
             )
             return rows
 
-        async for ref in self.paginate(
-            fetch_page, calc_pages(total, self._display_length) - 1, start=0
-        ):
-            yield {
-                **ref,
-                "year": year,
-                "situation": ref.get("situation") or DEFAULT_VALID_SITUATION,
-            }
+        async with aclosing(
+            self.paginate(
+                fetch_page, calc_pages(total, self._display_length) - 1, start=0
+            )
+        ) as refs:
+            async for ref in refs:
+                yield {
+                    **ref,
+                    "year": year,
+                    "situation": ref.get("situation") or DEFAULT_VALID_SITUATION,
+                }
 
 
 DFSinjScraper._STOP_NEXT_HEADING_RE = _build_stop_next_heading_re(

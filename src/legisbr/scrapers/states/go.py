@@ -2,6 +2,7 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 from urllib.parse import urlencode, urljoin
 
 from bs4 import BeautifulSoup, Tag
@@ -457,10 +458,19 @@ class LegislaGoias(BaseScraper):
         url = self._build_search_url(year, page=page)
         response = await self.http.request(url)
         data = response.json()
-        return data.get("resultados") or []
+        if not isinstance(data, dict) or not isinstance(data.get("resultados"), list):
+            raise ValueError(
+                f"Malformed Goiás listing response for year={year} page={page}"
+            )
+        return data["resultados"]
 
     async def list_documents(self, year: int) -> AsyncIterator[dict]:
         data = (await self.http.request(self._build_search_url(year, page=1))).json()
+        if not isinstance(data, dict):
+            raise ValueError(f"Malformed Goiás listing response for year={year} page=1")
+        pages = calc_pages(data["total_resultados"], 100)
+        if pages > 0 and not isinstance(data.get("resultados"), list):
+            raise ValueError(f"Malformed Goiás listing response for year={year} page=1")
 
         async def fetch_page(page: int) -> list[dict]:
             return (
@@ -469,22 +479,21 @@ class LegislaGoias(BaseScraper):
                 else await self._fetch_search_page(year, page)
             )
 
-        async for ref in self.paginate(
-            fetch_page, calc_pages(data["total_resultados"], 100)
-        ):
-            norm_type = ref.get("tipo_legislacao") or {}
-            row_situation = (
-                (ref.get("estado_legislacao") or {}).get("nome") or ""
-            ).strip()
-            row_summary = _decode_cp1252_c1((ref.get("ementa") or "").strip())
-            yield {
-                **ref,
-                "year": year,
-                "type": norm_type.get("nome", ""),
-                "title": f"{norm_type.get('nome', '')} {ref.get('numero', '')} de {ref.get('ano', year)}".strip(),
-                "summary": row_summary,
-                "document_url": self._build_document_url(
-                    ref["id"], norm_type.get("id"), ref.get("numero", "")
-                ),
-                "situation": row_situation or DEFAULT_VALID_SITUATION,
-            }
+        async with aclosing(self.paginate(fetch_page, pages)) as refs:
+            async for ref in refs:
+                norm_type = ref.get("tipo_legislacao") or {}
+                row_situation = (
+                    (ref.get("estado_legislacao") or {}).get("nome") or ""
+                ).strip()
+                row_summary = _decode_cp1252_c1((ref.get("ementa") or "").strip())
+                yield {
+                    **ref,
+                    "year": year,
+                    "type": norm_type.get("nome", ""),
+                    "title": f"{norm_type.get('nome', '')} {ref.get('numero', '')} de {ref.get('ano', year)}".strip(),
+                    "summary": row_summary,
+                    "document_url": self._build_document_url(
+                        ref["id"], norm_type.get("id"), ref.get("numero", "")
+                    ),
+                    "situation": row_situation or DEFAULT_VALID_SITUATION,
+                }

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import pytest
 from bs4 import BeautifulSoup
@@ -64,14 +64,6 @@ def _make_search_result(
         "tipo_legislacao": {"nome": tipo_nome, "id": tipo_id},
         "estado_legislacao": {"nome": "Vigente"},
     }
-
-
-def _make_response(data: dict) -> MagicMock:
-    resp = MagicMock()
-    resp.__bool__ = MagicMock(return_value=True)
-    resp.json = AsyncMock(return_value=data)
-    resp.read = AsyncMock(return_value=b"%PDF fake content")
-    return resp
 
 
 class TestTypesConstant(TypesConstantTests):
@@ -423,3 +415,21 @@ class TestGoiasRegressions:
 
         with pytest.raises(ValueError, match="Missing PDF link"):
             await scraper._process_pdf_link("   ", 55, {"year": 2020, "title": "Lei 1"})
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "bad_payload",
+        [
+            {"erro": "rate limit"},
+            {"resultados": None},
+            {"resultados": "invalid"},
+            ["not-a-dict"],
+        ],
+    )
+    async def test_fetch_search_page_rejects_malformed_json(self, bad_payload):
+        scraper = _make_scraper()
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_json_response(bad_payload)
+        )
+        with pytest.raises(ValueError, match="Malformed Goiás listing response"):
+            await scraper._fetch_search_page(2020, 2)

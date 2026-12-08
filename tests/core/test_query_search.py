@@ -268,6 +268,23 @@ async def test_camara_native_search_url_and_early_limit():
     assert qs["geral"] == ["licitações"]
     assert qs["situacao"] == ["Não consta revogação expressa"]
 
+    # Slash-qualified norm number splits before native `numero=` query parameter.
+    scraper.http.request = AsyncMock(return_value=make_mock_response(html))
+    slash_refs = [
+        ref
+        async for ref in scraper.search_refs(
+            Query(years=2021, type="Lei Ordinária", number="14.133/2021", limit=1),
+            strict_native=True,
+        )
+    ]
+    assert len(slash_refs) == 1
+    assert "14.133" in slash_refs[0]["title"]
+    slash_qs = parse_qs(
+        urlsplit(scraper.http.request.await_args.args[0]).query,
+        keep_blank_values=True,
+    )
+    assert slash_qs["numero"] == ["14133"]
+
 
 async def test_sapl_native_search_skips_assuntonorma_and_lazy_setup():
     scraper = make_scraper(ParaibaAlpbScraper)
@@ -325,7 +342,7 @@ async def test_sapl_native_search_skips_assuntonorma_and_lazy_setup():
             )
         ]
 
-    # Lazy _ensure_subjects() is idempotent on repeated setup() calls.
+    # Lazy _ensure_subjects() is idempotent across repeated calls.
     scraper.http.request = AsyncMock(
         return_value=make_mock_json_response(
             {
@@ -334,8 +351,8 @@ async def test_sapl_native_search_skips_assuntonorma_and_lazy_setup():
             }
         )
     )
-    await scraper.setup()
-    await scraper.setup()
+    await scraper._ensure_subjects()
+    await scraper._ensure_subjects()
     assert scraper.subjects == {7: "Saúde"}
     scraper.http.request.assert_awaited_once()
 
@@ -369,12 +386,39 @@ async def test_sp_native_search_avoids_situation_loop_and_filters_natively():
     ]
     assert len(refs) == 1
     assert refs[0]["document_url"] == "https://www.al.sp.gov.br/norma/555"
+    assert refs[0]["situation"] == "Não informada"
+    assert refs[0]["situation"] != DEFAULT_VALID_SITUATION
     scraper.http.request.assert_awaited_once()
     qs = parse_qs(urlsplit(scraper.http.request.await_args.args[0]).query)
     assert qs["ano"] == ["2024"]
     assert qs["numero"] == ["17890"]
     assert qs["idTipoNorma"] == ["9"]
     assert "idsSituacao" not in qs
+
+    # Unfiltered SP search_refs still produces a valid Document on fetch().
+    scraper.http.request = AsyncMock(
+        return_value=make_mock_response(
+            "<html><body><p>Art. 1º "
+            + ("Dispõe sobre transparência fiscal. " * 6)
+            + "</p></body></html>"
+        )
+    )
+    fetched_doc = await scraper.fetch(refs[0])
+    assert fetched_doc.situation == "Não informada"
+
+    # Slash-qualified number splits before native ALESP `numero=` parameter.
+    scraper.http.request = AsyncMock(return_value=make_mock_json_response(payload))
+    slash_refs = [
+        ref
+        async for ref in scraper.search_refs(
+            Query(years=2024, type="Lei", number="17.890/2024", limit=5),
+            strict_native=True,
+        )
+    ]
+    assert len(slash_refs) == 1
+    assert slash_refs[0]["situation"] == "Não informada"
+    slash_qs = parse_qs(urlsplit(scraper.http.request.await_args.args[0]).query)
+    assert slash_qs["numero"] == ["17890"]
 
     # With situation filter, idsSituacao is passed natively.
     scraper.http.request = AsyncMock(return_value=make_mock_json_response(payload))
@@ -435,6 +479,22 @@ async def test_mg_native_search_builds_num_q_ano_tipo_url():
     assert qs["num"] == ["24500"]
     assert qs["q"] == ["educação"]
     assert qs["tipo"] == ["LEI"]
+
+    # Slash-qualified norm number splits before native `num=` parameter.
+    scraper.http.request = AsyncMock(return_value=make_mock_response(html))
+    slash_refs = [
+        ref
+        async for ref in scraper.search_refs(
+            Query(years=2024, type="Lei", number="24.500/2024", limit=1),
+            strict_native=True,
+        )
+    ]
+    assert len(slash_refs) == 1
+    assert "24.500" in slash_refs[0]["title"]
+    slash_qs = parse_qs(
+        urlsplit(scraper.http.request.await_args.args[0]).query, keep_blank_values=True
+    )
+    assert slash_qs["num"] == ["24500"]
 
     with pytest.raises(UnsupportedQueryError):
         [

@@ -250,7 +250,7 @@ def _format_conslegis_date(raw: Any) -> str:
 def _infer_conslegis_situation(descricao: str) -> str:
     if descricao and _CONSLEGIS_REVOKED_RE.search(descricao):
         return DEFAULT_INVALID_SITUATION
-    return DEFAULT_VALID_SITUATION
+    return "Em Vigor"
 
 
 class ESAlesScraper(BaseScraper):
@@ -285,7 +285,7 @@ class ESAlesScraper(BaseScraper):
 
     name = "ESPIRITO_SANTO"
     types = TYPES
-    situations = {}
+    situations = SITUATIONS
     base_url = "https://www3.al.es.gov.br"
     capabilities = SearchCapabilities(
         native_year=True,
@@ -677,7 +677,7 @@ class ESAlesScraper(BaseScraper):
             raise ValueError("Missing Espírito Santo document link")
         if is_conslegis or _CONSLEGIS_HOST in str(doc_link):
             doc_info["document_url"] = str(doc_link)
-            doc_info.setdefault("situation", DEFAULT_VALID_SITUATION)
+            doc_info.setdefault("situation", "Em Vigor")
             doc = await self.fetch_pdf(doc_info)
             cleaned = _clean_markdown(doc.text_markdown, doc.summary, doc_type=doc.type)
             if not cleaned or not cleaned.strip():

@@ -23,37 +23,6 @@ def _make_scraper(**kwargs) -> AlagoasSefazScraper:
     )
 
 
-def _make_api_response(
-    rows: list[dict], total: int | None = None, per_page: int = 10
-) -> MagicMock:
-    """Mock aiohttp response returning a SEFAZ-shaped JSON payload."""
-    resp = MagicMock()
-    resp.__bool__ = lambda s: True
-    payload = {
-        "registrosTotais": total if total is not None else len(rows),
-        "registrosPorPagina": per_page,
-        "documentos": rows,
-    }
-    resp.json = AsyncMock(return_value=payload)
-    return resp
-
-
-def _make_doc_response(
-    pdf_bytes: bytes, filename: str = "decreto_001.pdf"
-) -> MagicMock:
-    """Mock aiohttp response for a document download (base64 JSON payload)."""
-    resp = MagicMock()
-    resp.__bool__ = lambda s: True
-    payload = {
-        "arquivo": {
-            "base64": base64.b64encode(pdf_bytes).decode(),
-            "nomeArquivo": filename,
-        }
-    }
-    resp.json = AsyncMock(return_value=payload)
-    return resp
-
-
 def _sample_row(**overrides) -> dict:
     base = {
         "setor": None,
@@ -686,3 +655,20 @@ class TestAlagoasSearchRefs:
         assert len(recorded) == 1
         assert recorded[0].title == "listing page 2"
         assert "503" in recorded[0].message
+
+    @pytest.mark.parametrize(
+        "bad_payload",
+        [
+            {"erro": "sessao expirada"},
+            {"documentos": None},
+            {"documentos": "invalid"},
+            ["not-a-dict"],
+        ],
+    )
+    async def test_fetch_page_norms_rejects_malformed_json(self, bad_payload):
+        scraper = _make_scraper()
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_json_response(bad_payload)
+        )
+        with pytest.raises(ValueError, match="Malformed Alagoas listing response"):
+            await scraper._fetch_page_norms(2, scraper._build_params(2020))

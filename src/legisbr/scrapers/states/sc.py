@@ -271,12 +271,15 @@ class SantaCatarinaScraper(BaseScraper):
                     for href, title in items
                 ]
 
-            async for ref in self.paginate(fetch_page, total_pages, start=2):
-                href = ref.pop("_href")
-                if href in seen:
-                    continue
-                seen.add(href)
-                yield ref
+            async with aclosing(
+                self.paginate(fetch_page, total_pages, start=2)
+            ) as refs:
+                async for ref in refs:
+                    href = ref.pop("_href")
+                    if href in seen:
+                        continue
+                    seen.add(href)
+                    yield ref
             return
 
         page = 2

@@ -394,3 +394,95 @@ async def test_rj_status_scoped_before_cleaning(status, expected):
     ref = {**document().model_dump(), "_html_link": "https://example.org/doc"}
     ref.pop("text_markdown")
     assert (await scraper.fetch(ref)).situation == expected
+
+
+def test_all_scraper_paginate_calls_are_wrapped_in_aclosing():
+    import ast
+    from pathlib import Path
+
+    scrapers_dir = Path(__file__).resolve().parents[2] / "src" / "legisbr" / "scrapers"
+    unwrapped: list[str] = []
+
+    for path in sorted(scrapers_dir.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        parents: dict[ast.AST, ast.AST] = {}
+        for node in ast.walk(tree):
+            for child in ast.iter_child_nodes(node):
+                parents[child] = node
+
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "paginate"
+            ):
+                parent = parents.get(node)
+                grandparent = parents.get(parent) if parent is not None else None
+                great_grandparent = (
+                    parents.get(grandparent) if grandparent is not None else None
+                )
+                is_aclosing_call = (
+                    isinstance(parent, ast.Call)
+                    and (
+                        (
+                            isinstance(parent.func, ast.Name)
+                            and parent.func.id == "aclosing"
+                        )
+                        or (
+                            isinstance(parent.func, ast.Attribute)
+                            and parent.func.attr == "aclosing"
+                        )
+                    )
+                    and len(parent.args) == 1
+                    and parent.args[0] is node
+                )
+                is_async_with = isinstance(grandparent, ast.withitem) and isinstance(
+                    great_grandparent, ast.AsyncWith
+                )
+                if not (is_aclosing_call and is_async_with):
+                    rel = path.relative_to(scrapers_dir.parents[2])
+                    unwrapped.append(f"{rel}:{node.lineno}")
+
+    assert unwrapped == [], f"Unwrapped paginate() calls: {unwrapped}"
+
+
+async def test_paginate_early_break_cancels_tasks_immediately():
+    import asyncio
+
+    from legisbr.core.query import Query
+    from legisbr.scrapers.states.pa import ParaAlepaScraper
+
+    scraper = make_scraper(ParaAlepaScraper, workers=8)
+    page1_html = """
+    <html><body>
+      <span id="result-count">200</span>
+      <table id="leis"><tbody id="tbody-leis">
+        <tr>
+          <td class="td-num">nº 1 <small>2024</small></td>
+          <td class="td-ementa">Dispõe sobre teste.</td>
+          <td><a class="btn-pdf-t" href="/pdfs/lei1.pdf">PDF</a></td>
+        </tr>
+      </tbody></table>
+      <div id="paginacao"><a href="?ano=2024&amp;tipo=3&amp;p=20">20</a></div>
+    </body></html>
+    """
+    never_finished = asyncio.Event()
+    baseline_tasks = asyncio.all_tasks()
+
+    async def fake_request(url: str, **_kwargs):
+        if "p=1" in url:
+            return make_mock_response(page1_html)
+        await never_finished.wait()
+        return make_mock_response(page1_html)
+
+    scraper.http.request = AsyncMock(side_effect=fake_request)
+    refs = [
+        ref
+        async for ref in scraper.search_refs(
+            Query(years=2024, type="Lei Ordinária", limit=1),
+            strict_native=True,
+        )
+    ]
+    assert len(refs) == 1
+    leaked = asyncio.all_tasks() - baseline_tasks
+    assert leaked == set(), f"Leaked paginate tasks after early break: {leaked}"

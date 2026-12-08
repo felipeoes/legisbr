@@ -5,6 +5,7 @@ import base64
 import logging
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import aclosing
 from typing import Any
 from urllib.parse import quote
 
@@ -106,17 +107,17 @@ class AlagoasSefazScraper(BaseScraper):
         return self.base_url
 
     async def _fetch_page_norms(self, page: int, params: dict) -> list[dict]:
-        """Fetch a single page of norm listings and return the document rows.
-
-        Returns an empty list on failure so callers can safely extend their
-        collection without additional error handling.
-        """
+        """Fetch a single page of norm listings and return the document rows."""
         try:
             response = await self.http.request(
                 self._build_url(page), method="POST", json=params
             )
             data = response.json()
-            return data.get("documentos") or []
+            if not isinstance(data, dict) or not isinstance(
+                data.get("documentos"), list
+            ):
+                raise ValueError(f"Malformed Alagoas listing response on page {page}")
+            return data["documentos"]
         except Exception as e:
             logger.warning(f"Failed to fetch Alagoas norm page: {e}")
             raise
@@ -259,9 +260,13 @@ class AlagoasSefazScraper(BaseScraper):
         data = (
             await self.http.request(self._build_url(), method="POST", json=params)
         ).json()
+        if not isinstance(data, dict):
+            raise ValueError("Malformed Alagoas listing response on page 1")
         pages = calc_pages(
             data["registrosTotais"], data.get("registrosPorPagina") or 10
         )
+        if pages > 0 and not isinstance(data.get("documentos"), list):
+            raise ValueError("Malformed Alagoas listing response on page 1")
         # SEFAZ AL's /consultar?pagina=N backend suffers server-side page collisions
         # at high listing concurrency (>4 in-flight POSTs). Keep listing bounded
         # while all 64 fetch workers run at full speed on /visualizarDocumento.
@@ -275,35 +280,38 @@ class AlagoasSefazScraper(BaseScraper):
             return [{"_page": page, "_rows": rows}]
 
         seen_urls: set[str] = set()
-        async for batch in self.paginate(fetch_page, pages):
-            page_num = int(batch["_page"])
-            rows = batch["_rows"]
-            refs = [
-                ref for row in rows if (ref := self._row_to_ref(row, year)) is not None
-            ]
-            if (
-                page_num > 1
-                and refs
-                and all(ref["document_url"] in seen_urls for ref in refs)
-            ):
-                # Re-fetch once serially if the server echoed an adjacent page.
-                try:
-                    async with list_sem:
-                        retry_rows = await self._fetch_page_norms(page_num, params)
-                except Exception as exc:
-                    await self.error({"title": f"listing page {page_num}"}, exc)
-                    continue
+        async with aclosing(self.paginate(fetch_page, pages)) as batches:
+            async for batch in batches:
+                page_num = int(batch["_page"])
+                rows = batch["_rows"]
                 refs = [
                     ref
-                    for row in retry_rows
+                    for row in rows
                     if (ref := self._row_to_ref(row, year)) is not None
                 ]
-            for ref in refs:
-                url = ref["document_url"]
-                if url in seen_urls:
-                    continue
-                seen_urls.add(url)
-                yield ref
+                if (
+                    page_num > 1
+                    and refs
+                    and all(ref["document_url"] in seen_urls for ref in refs)
+                ):
+                    # Re-fetch once serially if the server echoed an adjacent page.
+                    try:
+                        async with list_sem:
+                            retry_rows = await self._fetch_page_norms(page_num, params)
+                    except Exception as exc:
+                        await self.error({"title": f"listing page {page_num}"}, exc)
+                        continue
+                    refs = [
+                        ref
+                        for row in retry_rows
+                        if (ref := self._row_to_ref(row, year)) is not None
+                    ]
+                for ref in refs:
+                    url = ref["document_url"]
+                    if url in seen_urls:
+                        continue
+                    seen_urls.add(url)
+                    yield ref
 
     async def search_refs(
         self,
@@ -348,10 +356,18 @@ class AlagoasSefazScraper(BaseScraper):
                         self._build_url(1), method="POST", json=params
                     )
                 ).json()
+                if (
+                    not isinstance(first, dict)
+                    or not isinstance(first.get("registrosTotais"), int)
+                    or isinstance(first.get("registrosTotais"), bool)
+                ):
+                    raise ValueError("Malformed Alagoas search response on page 1")
                 pages = calc_pages(
-                    first.get("registrosTotais") or 0,
+                    first["registrosTotais"],
                     first.get("registrosPorPagina") or 10,
                 )
+                if pages > 0 and not isinstance(first.get("documentos"), list):
+                    raise ValueError("Malformed Alagoas search response on page 1")
             except Exception as exc:
                 await self._report_search_error(
                     {"year": year, "document_url": self._build_url(1)}, exc, on_error

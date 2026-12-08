@@ -107,9 +107,9 @@ class TestClassAttributes(ScraperClassTests):
     SCRAPER_CLS = ESAlesScraper
     STATE_NAME = "Espirito Santo"
 
-    def test_situations_empty_in_instance(self):
+    def test_situations_populated_in_instance(self):
         scraper = _make_scraper()
-        assert scraper.situations == {}
+        assert scraper.situations == SITUATIONS
 
 
 class TestFormatSearchUrl:
@@ -833,7 +833,7 @@ class TestConslegisHybrid:
         dec_r = refs[0]
         assert dec_r["_conslegis"] is True
         assert dec_r["document_url"].endswith("/AtoNormativo/101")
-        assert dec_r["situation"] == DEFAULT_VALID_SITUATION
+        assert dec_r["situation"] == "Em Vigor"
 
         # Conslegis Decreto-S infers Revogada from *Revogada note
         dec_s = refs[1]
@@ -1206,3 +1206,44 @@ class TestConslegisHybrid:
         assert "LD001.html" in search_refs[0]["document_url"]
         assert search_refs[1]["_conslegis"] is True
         assert "2/2015" in search_refs[1]["title"]
+
+    async def test_search_refs_em_vigor_matches_valid_conslegis_norms(self):
+        scraper = _make_scraper()
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_json_response(
+                [
+                    _make_conslegis_item(
+                        "00005914/2025",
+                        "DECRETO-R",
+                        descricao="Dispõe sobre organização administrativa.",
+                    ),
+                    _make_conslegis_item(
+                        "00005915/2025",
+                        "DECRETO-R",
+                        descricao="Dispõe sobre norma anterior. *Revogada pelo Decreto 6000/2025.",
+                    ),
+                ]
+            )
+        )
+
+        em_vigor = [
+            ref
+            async for ref in scraper.search_refs(
+                Query(years=2025, type="Decreto-R", situation="Em Vigor"),
+                strict_native=True,
+            )
+        ]
+        assert len(em_vigor) == 1
+        assert "5914" in em_vigor[0]["title"]
+        assert em_vigor[0]["situation"] == "Em Vigor"
+
+        revogadas = [
+            ref
+            async for ref in scraper.search_refs(
+                Query(years=2025, type="Decreto-R", situation="Revogada"),
+                strict_native=True,
+            )
+        ]
+        assert len(revogadas) == 1
+        assert "5915" in revogadas[0]["title"]
+        assert revogadas[0]["situation"] == DEFAULT_INVALID_SITUATION

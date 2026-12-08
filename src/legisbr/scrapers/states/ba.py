@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import re
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 from typing import Any
 from urllib.parse import unquote, urlencode, urljoin
 
@@ -434,10 +435,11 @@ class BahiaLegislaScraper(BaseScraper):
                 )
             )
 
-        async for ref in self.paginate(fetch_page, pages - 1, start=0):
-            yield {
-                "year": year,
-                "situation": DEFAULT_VALID_SITUATION,
-                **ref,
-                "document_url": urljoin(self.base_url, ref["_html_link"]),
-            }
+        async with aclosing(self.paginate(fetch_page, pages - 1, start=0)) as refs:
+            async for ref in refs:
+                yield {
+                    "year": year,
+                    "situation": DEFAULT_VALID_SITUATION,
+                    **ref,
+                    "document_url": urljoin(self.base_url, ref["_html_link"]),
+                }

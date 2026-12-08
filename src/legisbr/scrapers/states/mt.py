@@ -3,6 +3,7 @@ import logging
 import asyncio
 import re
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 from typing import Any
 from urllib.parse import urlencode, urljoin
 
@@ -349,13 +350,14 @@ class MTAlmtScraper(BaseScraper):
                 )
             )
 
-        async for ref in self.paginate(
-            fetch_page, calc_pages(self._get_total_norms(soup), 10)
-        ):
-            yield {
-                "year": year,
-                "situation": DEFAULT_VALID_SITUATION,
-                **ref,
-                "is_historic": historic,
-                "document_url": urljoin(self.base_url, ref["norm_link"]),
-            }
+        async with aclosing(
+            self.paginate(fetch_page, calc_pages(self._get_total_norms(soup), 10))
+        ) as refs:
+            async for ref in refs:
+                yield {
+                    "year": year,
+                    "situation": DEFAULT_VALID_SITUATION,
+                    **ref,
+                    "is_historic": historic,
+                    "document_url": urljoin(self.base_url, ref["norm_link"]),
+                }

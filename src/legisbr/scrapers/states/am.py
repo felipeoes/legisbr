@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 from typing import Any
 from urllib.parse import parse_qs, urljoin, urlsplit
 
@@ -259,21 +260,24 @@ class LegislaAMScraper(BaseScraper):
             window_max = cur_max
             last_page = 0
             last_has_next = False
-            async for batch in self.paginate(fetch_page, window_end, start=next_start):
-                page = batch["_page"]
-                sig = batch["_sig"]
-                refs = batch["_refs"]
-                if sig in seen_pages:
-                    raise ValueError("Amazonas pagination did not advance")
-                seen_pages.add(sig)
-                advanced = True
-                _, page_max, page_has_next, _ = page_meta[page]
-                window_max = max(window_max, page_max)
-                if page >= last_page:
-                    last_page = page
-                    last_has_next = page_has_next
-                for ref in refs:
-                    yield self._build_ref(ref, year, norm_type)
+            async with aclosing(
+                self.paginate(fetch_page, window_end, start=next_start)
+            ) as batches:
+                async for batch in batches:
+                    page = batch["_page"]
+                    sig = batch["_sig"]
+                    refs = batch["_refs"]
+                    if sig in seen_pages:
+                        raise ValueError("Amazonas pagination did not advance")
+                    seen_pages.add(sig)
+                    advanced = True
+                    _, page_max, page_has_next, _ = page_meta[page]
+                    window_max = max(window_max, page_max)
+                    if page >= last_page:
+                        last_page = page
+                        last_has_next = page_has_next
+                    for ref in refs:
+                        yield self._build_ref(ref, year, norm_type)
 
             hit_end = any(
                 page_meta[p][0]

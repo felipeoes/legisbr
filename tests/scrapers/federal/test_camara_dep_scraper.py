@@ -607,3 +607,45 @@ class TestCamaraRegressions:
             keep_blank_values=True,
         )
         assert qs["numero"] == ["14133"]
+
+    @pytest.mark.asyncio
+    async def test_search_refs_reports_malformed_page_and_accepts_empty_marker(self):
+        from legisbr.core.query import Query
+
+        scraper = build_unit_scraper()
+        # 1) Unparseable error page with no count, no items, and no empty-results marker -> reported error
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_response(
+                "<html><body><h1>Serviço temporariamente indisponível</h1></body></html>"
+            )
+        )
+        errors: list[Exception] = []
+        refs = [
+            r
+            async for r in scraper.search_refs(
+                Query(years=2024, number="999999"),
+                strict_native=True,
+                on_error=lambda _ref, exc: errors.append(exc),
+            )
+        ]
+        assert refs == []
+        assert len(errors) == 1
+        assert isinstance(errors[0], ValueError)
+
+        # 2) Explicit empty-results banner -> clean empty result with zero errors
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_response(
+                '<html><body><div class="busca-info__resultado busca-info__resultado--informado">  Nenhum documento encontrado</div></body></html>'
+            )
+        )
+        errors.clear()
+        refs = [
+            r
+            async for r in scraper.search_refs(
+                Query(years=2024, number="999999"),
+                strict_native=True,
+                on_error=lambda _ref, exc: errors.append(exc),
+            )
+        ]
+        assert refs == []
+        assert errors == []

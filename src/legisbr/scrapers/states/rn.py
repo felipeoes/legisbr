@@ -1,6 +1,7 @@
 from __future__ import annotations
 import re
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 
 from bs4 import BeautifulSoup
@@ -146,13 +147,14 @@ class RNAlrnScraper(BaseScraper):
                 else await self._get_docs_links(self._format_search_url(year, page))
             )
 
-        async for ref in self.paginate(fetch_page, pages):
-            if not self._is_state_norm(ref["title"]):
-                continue
-            yield {
-                "year": year,
-                "situation": DEFAULT_VALID_SITUATION,
-                **ref,
-                "type": self._infer_norm_type(ref["title"]),
-                "document_url": urljoin(self.base_url, ref["_pdf_link"]),
-            }
+        async with aclosing(self.paginate(fetch_page, pages)) as refs:
+            async for ref in refs:
+                if not self._is_state_norm(ref["title"]):
+                    continue
+                yield {
+                    "year": year,
+                    "situation": DEFAULT_VALID_SITUATION,
+                    **ref,
+                    "type": self._infer_norm_type(ref["title"]),
+                    "document_url": urljoin(self.base_url, ref["_pdf_link"]),
+                }

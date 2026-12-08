@@ -1,6 +1,7 @@
 from __future__ import annotations
 import re
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 from typing import Any
 from urllib.parse import urlencode, urljoin
 
@@ -115,13 +116,16 @@ class ParaAlepaScraper(BaseScraper):
             url = self._search_url(year, value, page)
             return self._parse_rows((await self.http.request(url)).soup())
 
-        async for ref in self.paginate(fetch_page, self._total_pages(first)):
-            yield {
-                **ref,
-                "title": f"{name} nº {ref['norm_number']}/{ref['year']}",
-                "type": name,
-                "situation": DEFAULT_VALID_SITUATION,
-            }
+        async with aclosing(
+            self.paginate(fetch_page, self._total_pages(first))
+        ) as refs:
+            async for ref in refs:
+                yield {
+                    **ref,
+                    "title": f"{name} nº {ref['norm_number']}/{ref['year']}",
+                    "type": name,
+                    "situation": DEFAULT_VALID_SITUATION,
+                }
 
     async def fetch(self, ref: dict) -> Document:
         return await self.fetch_pdf(ref)

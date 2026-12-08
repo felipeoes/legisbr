@@ -1,6 +1,7 @@
 from __future__ import annotations
 import re
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 from typing import Any
 from urllib.parse import urlencode, urljoin
 
@@ -104,10 +105,11 @@ class AmapaAlapScraper(BaseScraper):
         total, refs = self._parse_listing(response.soup(), year, name)
         for ref in refs:
             yield ref
-        async for ref in self.paginate(
-            fetch_page, calc_pages(total, _PAGE_SIZE), start=2
-        ):
-            yield ref
+        async with aclosing(
+            self.paginate(fetch_page, calc_pages(total, _PAGE_SIZE), start=2)
+        ) as page_refs:
+            async for ref in page_refs:
+                yield ref
 
     async def fetch(self, ref: dict) -> Document:
         if not ref.get("_html_link"):

@@ -4,6 +4,7 @@ import asyncio
 import logging
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import aclosing
 from dataclasses import replace
 from datetime import date, timedelta
 from urllib.parse import parse_qs, quote_plus, unquote_plus, urljoin, urlparse
@@ -315,6 +316,24 @@ class CamaraDepScraper(BaseScraper):
             )
         except (TypeError, ValueError, IndexError):
             return None
+
+    @staticmethod
+    def _is_empty_search_results(soup: BeautifulSoup) -> bool:
+        """Return True when the page explicitly indicates zero search matches."""
+        info = soup.find("div", class_="busca-info__resultado")
+        text = (
+            info.get_text(" ", strip=True)
+            if info is not None
+            else soup.get_text(" ", strip=True)
+        )
+        return bool(
+            re.search(
+                r"nenhum\s+(?:documento|resultado)\s+encontrado"
+                r"|n[aã]o\s+foram\s+encontrados\s+(?:documentos|resultados)",
+                text,
+                re.IGNORECASE,
+            )
+        )
 
     @staticmethod
     def _strip_prefix(value: str, prefix: str) -> str:
@@ -657,7 +676,8 @@ class CamaraDepScraper(BaseScraper):
                 return self._parse_listing_page_documents(first_soup)
             return await self._get_docs_links(f"{url}&pagina={page}")
 
-        return [ref async for ref in self.paginate(fetch_page, calc_pages(total, 20))]
+        async with aclosing(self.paginate(fetch_page, calc_pages(total, 20))) as refs:
+            return [ref async for ref in refs]
 
     async def _collect_slice(
         self,
@@ -876,9 +896,10 @@ class CamaraDepScraper(BaseScraper):
             else:
                 norm_type_id = quote_plus(query.type)
 
-        query_number = (
-            (normalize_number(query.number) or query.number) if query.number else ""
-        )
+        query_number = ""
+        if query.number:
+            head = query.number.partition("/")[0]
+            query_number = normalize_number(head) or query.number
         target_years: list[int | None] = (
             [None]
             if query.years is None
@@ -899,6 +920,14 @@ class CamaraDepScraper(BaseScraper):
                 first_soup = (await self.http.request(base_search_url)).soup()
                 total = self._extract_total_results(first_soup)
                 first_items = self._parse_listing_page_documents(first_soup)
+                if (
+                    total is None
+                    and not first_items
+                    and not self._is_empty_search_results(first_soup)
+                ):
+                    raise ValueError(
+                        f"Malformed federal legislation search page: {base_search_url}"
+                    )
                 total_pages = (
                     calc_pages(total, 20)
                     if total is not None

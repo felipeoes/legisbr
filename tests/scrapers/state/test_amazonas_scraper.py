@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import pytest
 from bs4 import BeautifulSoup
@@ -42,12 +42,6 @@ def _make_doc_soup(text: str = "A" * 200) -> BeautifulSoup:
     """Build a minimal document page BeautifulSoup with norm text."""
     html = f'<html><body><div class="materia rounded"><p>{text}</p></div></body></html>'
     return BeautifulSoup(html, "lxml")
-
-
-def _make_response(soup: BeautifulSoup) -> MagicMock:
-    mock = MagicMock()
-    mock.__bool__ = lambda s: True
-    return mock
 
 
 class TestTypesConstant(TypesConstantTests):

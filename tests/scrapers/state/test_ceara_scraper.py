@@ -826,3 +826,47 @@ class TestCearaRegressions:
         )
         with pytest.raises(ValueError, match="Year"):
             scraper.construct_url("Lei Ordinária", "lei1.htm", None)
+
+    async def test_ensure_paginated_category_is_atomic_on_partial_page_failure(self):
+        from legisbr.core.http import HttpError
+
+        p1 = (
+            "<html><body><table><tr><th>Nr</th></tr>"
+            "<tr><td>0001/2024</td><td>2024-01-01</td><td>Ato 1</td>"
+            '<td>Ok</td><td>Ok</td><td><a href="https://www.al.ce.gov.br/doc/1">Ver</a></td></tr>'
+            "</table>"
+            '<ul class="pagination">'
+            '<li><a href="?categoria=ato-normativo&amp;page=2">2</a></li>'
+            "</ul></body></html>"
+        )
+        p2 = (
+            "<html><body><table><tr><th>Nr</th></tr>"
+            "<tr><td>0002/2024</td><td>2024-01-02</td><td>Ato 2</td>"
+            '<td>Ok</td><td>Ok</td><td><a href="https://www.al.ce.gov.br/doc/2">Ver</a></td></tr>'
+            "</table></body></html>"
+        )
+        scraper = make_scraper(CearaAleceScraper, years=range(2024, 2025))
+        fail_page2 = True
+
+        async def fake_request(url: str, **_kw):
+            if "page=2" in url:
+                if fail_page2:
+                    raise HttpError(url, 503, "transient")
+                return make_mock_response(p2)
+            return make_mock_response(p1)
+
+        scraper.http.request = AsyncMock(side_effect=fake_request)
+
+        with pytest.raises(HttpError):
+            await scraper._ensure_paginated_category("Ato Normativo", "ato-normativo")
+        assert "Ato Normativo" not in scraper._loaded_categories
+        assert scraper._prefetched_docs == {}
+
+        fail_page2 = False
+        await scraper._ensure_paginated_category("Ato Normativo", "ato-normativo")
+        assert "Ato Normativo" in scraper._loaded_categories
+        cached = scraper._prefetched_docs[2024]["Ato Normativo"]
+        assert [r["document_url"] for r in cached] == [
+            "https://www.al.ce.gov.br/doc/1",
+            "https://www.al.ce.gov.br/doc/2",
+        ]

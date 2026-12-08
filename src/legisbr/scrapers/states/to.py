@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 from typing import Any
 from urllib.parse import urljoin
 
@@ -250,11 +251,12 @@ class TocantinsScraper(BaseScraper):
                 return first_docs
             return await self._get_docs_links_page(norm_type_id, year, page)
 
-        async for ref in self.paginate(fetch_page, pages):
-            yield {
-                "year": year,
-                "type": norm_type,
-                "situation": DEFAULT_VALID_SITUATION,
-                **ref,
-                "document_url": ref["_pdf_link"],
-            }
+        async with aclosing(self.paginate(fetch_page, pages)) as refs:
+            async for ref in refs:
+                yield {
+                    "year": year,
+                    "type": norm_type,
+                    "situation": DEFAULT_VALID_SITUATION,
+                    **ref,
+                    "document_url": ref["_pdf_link"],
+                }

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import aclosing
 from dataclasses import replace
 from typing import Any
 from urllib.parse import urlencode, urlsplit
@@ -165,8 +166,9 @@ class SaoPauloAlespScraper(BaseScraper):
             return data["content"]
 
         pages = calc_pages(first["totalElements"], PAGE_SIZE)
-        async for row in self.paginate(fetch_page, pages - 1, start=0):
-            yield self._row_to_ref(row, year=year, situation=situation)
+        async with aclosing(self.paginate(fetch_page, pages - 1, start=0)) as rows:
+            async for row in rows:
+                yield self._row_to_ref(row, year=year, situation=situation)
 
     @staticmethod
     def _resolve_situations(query_situation: str) -> list[tuple[str, int]]:
@@ -205,7 +207,8 @@ class SaoPauloAlespScraper(BaseScraper):
                 return
             base_params["idTipoNorma"] = matched_type[1]
         if query.number is not None:
-            base_params["numero"] = normalize_number(query.number) or query.number
+            head = query.number.partition("/")[0]
+            base_params["numero"] = normalize_number(head) or query.number
         target_situations: list[tuple[str, int | None]]
         if query.situation is not None:
             matched_sits = self._resolve_situations(query.situation)
@@ -213,7 +216,7 @@ class SaoPauloAlespScraper(BaseScraper):
                 return
             target_situations = [(label, sit_id) for label, sit_id in matched_sits]
         else:
-            target_situations = [(DEFAULT_VALID_SITUATION, None)]
+            target_situations = [("Não informada", None)]
 
         page_size = (
             min(PAGE_SIZE, max(20, query.limit))
