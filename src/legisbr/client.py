@@ -80,6 +80,7 @@ class AsyncClient:
         on_error: Callable[[ErrorRecord], Awaitable[None] | None] | None = None,
         url_validator: Callable[[str], None] | None = None,
         block_private_ips: bool = False,
+        max_response_bytes: int | None = None,
     ) -> None:
         if workers is not None and workers < 1:
             raise ValueError("workers must be positive")
@@ -87,6 +88,12 @@ class AsyncClient:
             raise ValueError("rps must be positive")
         if image_cache_mb < 1:
             raise ValueError("image_cache_mb must be positive")
+        if max_response_bytes is not None and (
+            isinstance(max_response_bytes, bool)
+            or not isinstance(max_response_bytes, int)
+            or max_response_bytes < 1
+        ):
+            raise ValueError("max_response_bytes must be positive")
 
         self._init_kwargs: dict[str, Any] = {
             "ocr": ocr,
@@ -103,6 +110,7 @@ class AsyncClient:
             "on_error": on_error,
             "url_validator": url_validator,
             "block_private_ips": block_private_ips,
+            "max_response_bytes": max_response_bytes,
         }
 
         self.low_memory = low_memory
@@ -114,6 +122,7 @@ class AsyncClient:
         self.on_error = on_error
         self.url_validator = url_validator
         self.block_private_ips = block_private_ips
+        self._max_response_bytes = max_response_bytes
 
         if low_memory:
             self.workers: int | None = min(workers, 4) if workers is not None else 4
@@ -149,6 +158,10 @@ class AsyncClient:
         self._scrapers: dict[str, BaseScraper] = {}
         self._setup_done: set[str] = set()
         self._setup_locks: dict[str, asyncio.Lock] = {}
+
+    @property
+    def max_response_bytes(self) -> int | None:
+        return self._max_response_bytes
 
     def _check_open(self) -> None:
         if self._closed:
@@ -276,6 +289,7 @@ class AsyncClient:
             image_cache=ImageCache(max_bytes=self.image_cache_mb * 1024 * 1024),
             url_validator=self.url_validator,
             block_private_ips=self.block_private_ips,
+            max_response_bytes=self._max_response_bytes,
         )
         self._http_clients[spec.code] = http
         return http
@@ -950,6 +964,7 @@ class Client:
         on_error: Callable[[ErrorRecord], Awaitable[None] | None] | None = None,
         url_validator: Callable[[str], None] | None = None,
         block_private_ips: bool = False,
+        max_response_bytes: int | None = None,
     ) -> None:
         self._async_client = AsyncClient(
             ocr=ocr,
@@ -966,6 +981,7 @@ class Client:
             on_error=on_error,
             url_validator=url_validator,
             block_private_ips=block_private_ips,
+            max_response_bytes=max_response_bytes,
         )
         self._init_kwargs = dict(self._async_client._init_kwargs)
         self._loop_thread = _LoopThread()
@@ -1029,6 +1045,10 @@ class Client:
     @property
     def block_private_ips(self) -> bool:
         return self._async_client.block_private_ips
+
+    @property
+    def max_response_bytes(self) -> int | None:
+        return self._async_client.max_response_bytes
 
     def __enter__(self) -> Self:
         if self._closed:

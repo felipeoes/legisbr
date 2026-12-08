@@ -1207,3 +1207,48 @@ async def test_mcp_create_and_run_accept_explicit_databases_mapping(
     assert len(captured) == 1
     assert captured[0][0] == (None,)
     assert captured[0][1]["databases"] == databases
+
+
+async def test_mcp_default_client_factory_configures_max_response_bytes():
+    from unittest.mock import AsyncMock, MagicMock
+
+    from legisbr.core.http import ResponseTooLargeError
+    from legisbr.mcp_server import _default_client_factory
+    from legisbr.registry import get_spec
+
+    expected_cap = 100 * 1024 * 1024
+    async with _default_client_factory() as client:
+        assert client.max_response_bytes == expected_cap
+        http = client._get_http_client(get_spec("federal"))
+        assert http.max_response_bytes == expected_cap
+
+        oversized_resp = MagicMock()
+        oversized_resp.status = 200
+        oversized_resp.reason = "OK"
+        oversized_resp.url = "https://www2.camara.leg.br/legin/fed/lei/2024/huge.pdf"
+        oversized_resp.headers = {
+            "Content-Type": "application/pdf",
+            "Content-Length": str(expected_cap + 1),
+        }
+        oversized_resp.content = None
+        oversized_resp.close = MagicMock()
+        oversized_resp.read = AsyncMock(
+            side_effect=AssertionError("Oversized response body must not be read")
+        )
+
+        class _RespCM:
+            async def __aenter__(self):
+                return oversized_resp
+
+            async def __aexit__(self, *exc):
+                return None
+
+        fake_session = MagicMock()
+        fake_session.closed = False
+        fake_session.close = AsyncMock()
+        fake_session.request = MagicMock(return_value=_RespCM())
+        http._default_session = fake_session
+
+        with pytest.raises(ResponseTooLargeError, match="exceeds limit"):
+            await http.request("https://www2.camara.leg.br/legin/fed/lei/2024/huge.pdf")
+        oversized_resp.close.assert_called_once()

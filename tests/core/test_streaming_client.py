@@ -1405,3 +1405,120 @@ def test_close_sync_client_resources_on_loop_thread_tracks_shutdown_task():
     assert thread is None or not thread.is_alive()
     assert observed_tracked is True
     assert not client_mod._SHUTDOWN_TASKS
+
+
+async def test_client_forwards_and_validates_max_response_bytes():
+    from legisbr.client import Client
+
+    async with AsyncClient() as default_client:
+        assert default_client.max_response_bytes is None
+        assert (
+            default_client._get_http_client(get_spec("sp")).max_response_bytes is None
+        )
+
+    limit = 64 * 1024 * 1024
+    async with AsyncClient(max_response_bytes=limit) as capped_client:
+        assert capped_client.max_response_bytes == limit
+        assert capped_client._init_kwargs["max_response_bytes"] == limit
+        http = capped_client._get_http_client(get_spec("sp"))
+        assert http.max_response_bytes == limit
+
+    with Client(max_response_bytes=limit) as sync_client:
+        assert sync_client.max_response_bytes == limit
+        assert sync_client._init_kwargs["max_response_bytes"] == limit
+        http = sync_client._async_client._get_http_client(get_spec("sp"))
+        assert http.max_response_bytes == limit
+
+    for bad in (0, -10, True, False, 1.5):
+        with pytest.raises(ValueError, match="max_response_bytes"):
+            AsyncClient(max_response_bytes=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="max_response_bytes"):
+            Client(max_response_bytes=bad)  # type: ignore[arg-type]
+
+
+async def test_client_get_and_fetch_ref_pb_skip_assuntonorma():
+    """#25: AsyncClient.get(Source.PB, ...) and fetch_ref must not hit /api/norma/assuntonorma/."""
+    import json
+
+    from legisbr import Source
+
+    doc_url = (
+        "https://sapl3.al.pb.leg.br/media/sapl/public/normajuridica/2024/1/lei_123.html"
+    )
+    html_body = (
+        "<html><body><h1>Lei Ordinária nº 123/2024</h1>"
+        "<p>Art. 1º Dispõe sobre a transparência administrativa no Estado da Paraíba "
+        "e dá outras providências correlatas.</p></body></html>"
+    ).encode()
+    search_payload = json.dumps(
+        {
+            "pagination": {"total_pages": 1},
+            "results": [
+                {
+                    "id": 123,
+                    "numero": "123",
+                    "ano": 2024,
+                    "tipo": 2,
+                    "__str__": "Lei Ordinária nº 123/2024",
+                    "ementa": "Dispõe sobre transparência administrativa.",
+                    "assuntos": [1, 2],
+                    "data": "2024-03-15",
+                    "texto_integral": doc_url,
+                }
+            ],
+        }
+    ).encode()
+
+    # 1. AsyncClient.get(Source.PB, ...) runs native search_refs + fetch_ref without assuntonorma.
+    get_urls: list[str] = []
+
+    async def fake_pb_request(url: str, *args, **kwargs) -> Response:
+        if "assuntonorma" in url:
+            raise AssertionError(f"Unexpected assuntonorma request: {url}")
+        get_urls.append(url)
+        if "/api/norma/normajuridica/" in url:
+            return Response(
+                url, 200, {"Content-Type": "application/json"}, search_payload
+            )
+        if url == doc_url:
+            return Response(url, 200, {"Content-Type": "text/html"}, html_body)
+        raise AssertionError(f"Unexpected PB URL: {url}")
+
+    async with AsyncClient() as client:
+        pb_http = client._get_http_client(get_spec(Source.PB))
+        pb_http.request = fake_pb_request  # type: ignore[method-assign]
+        doc = await client.get(Source.PB, year=2024, number=123)
+        assert doc.title == "Lei Ordinária nº 123/2024"
+        assert "Art. 1º" in doc.text_markdown
+        assert any("/api/norma/normajuridica/" in u for u in get_urls)
+        assert doc_url in get_urls
+        assert not any("assuntonorma" in u for u in get_urls)
+
+    # 2. Direct AsyncClient.fetch_ref(Source.PB, ...) on a fresh client also skips assuntonorma.
+    fetch_urls: list[str] = []
+
+    async def fake_pb_fetch_request(url: str, *args, **kwargs) -> Response:
+        if "assuntonorma" in url:
+            raise AssertionError(f"Unexpected assuntonorma request: {url}")
+        fetch_urls.append(url)
+        if url == doc_url:
+            return Response(url, 200, {"Content-Type": "text/html"}, html_body)
+        raise AssertionError(f"Unexpected PB URL: {url}")
+
+    async with AsyncClient() as client:
+        pb_http = client._get_http_client(get_spec(Source.PB))
+        pb_http.request = fake_pb_fetch_request  # type: ignore[method-assign]
+        doc2 = await client.fetch_ref(
+            Source.PB,
+            {
+                "year": 2024,
+                "type": "Lei Ordinária",
+                "title": "Lei Ordinária nº 123/2024",
+                "situation": "Não consta revogação expressa",
+                "document_url": doc_url,
+                "_pdf_link": doc_url,
+            },
+        )
+        assert doc2.title == "Lei Ordinária nº 123/2024"
+        assert "Art. 1º" in doc2.text_markdown
+        assert fetch_urls == [doc_url]

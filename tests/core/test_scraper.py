@@ -384,3 +384,29 @@ def test_split_query_number_and_norm_ref_raw_payload_empty_document_url():
     )
     assert ref.url == "https://www.al.sp.gov.br/norma/1"
     assert ref.raw_payload()["document_url"] == "https://www.al.sp.gov.br/norma/1"
+
+
+async def test_base_scraper_markdown_passes_default_max_image_bytes():
+    from legisbr.core.http import Response
+    from legisbr.core.images import DEFAULT_MAX_IMAGE_BYTES
+
+    seen_calls: list[tuple[str, dict]] = []
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"A" * 200
+
+    async def fake_request(url: str, *args, **kwargs):
+        seen_calls.append((url, dict(kwargs)))
+        return Response(url, 200, {"Content-Type": "image/png"}, png_bytes)
+
+    http = HttpClient()
+    http.request = fake_request  # type: ignore[method-assign]
+    scraper = _SimpleScraper(http=http, years=range(2024, 2025), workers=1)
+
+    md = await scraper.markdown(
+        html='<p>Art. 1º Texto da lei.</p><img src="/brasao.png" alt="Brasao">',
+        base_url="https://example.org/normas/1.html",
+    )
+
+    assert len(seen_calls) == 1
+    assert seen_calls[0][0] == "https://example.org/brasao.png"
+    assert seen_calls[0][1]["max_bytes"] == DEFAULT_MAX_IMAGE_BYTES
+    assert "data:image/png;base64," in md

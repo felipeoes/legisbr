@@ -34,6 +34,7 @@ _MAX_LIVE_SEARCH_LIMIT = 20
 _MAX_CHARS = 200_000
 _MAX_CACHED_REFS = 512
 _REF_TTL_SECONDS = 30 * 60
+_MAX_LIVE_RESPONSE_BYTES = 100 * 1024 * 1024
 _ALLOWED_PORTS: frozenset[int] = frozenset({80, 443})
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 
@@ -330,6 +331,7 @@ def _default_client_factory() -> Any:
     return AsyncClient(
         url_validator=_validate_portal_url,
         block_private_ips=True,
+        max_response_bytes=_MAX_LIVE_RESPONSE_BYTES,
     )
 
 

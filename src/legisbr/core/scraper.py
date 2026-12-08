@@ -26,7 +26,7 @@ from legisbr.core.convert import (
 )
 from legisbr.core.document import DocRef, Document, clean_title
 from legisbr.core.http import HttpClient
-from legisbr.core.images import ImageCache
+from legisbr.core.images import DEFAULT_MAX_IMAGE_BYTES, ImageCache
 from legisbr.core.ocr import OCR, usage_scope
 from legisbr.core.pdf import PdfExecutor
 from legisbr.core.query import (
@@ -867,7 +867,9 @@ class BaseScraper:
 
     async def markdown(self, *, html: str, base_url: str | None = None) -> str:
         async def fetch_image(url: str) -> bytes:
-            return (await self.http.request(url)).content
+            return (
+                await self.http.request(url, max_bytes=DEFAULT_MAX_IMAGE_BYTES)
+            ).content
 
         return await html_to_markdown(
             html, base_url or self.base_url, fetch_image, cache=self.image_cache
