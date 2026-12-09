@@ -159,6 +159,26 @@ def test_resolve_license_priority_and_override():
     assert check_licenses.is_allowed_extras(entry_missing.expression) is False
 
 
+def test_colorama_manual_override_resolves_generic_bsd_classifier():
+    """Windows-only colorama==0.4.6 sets only the generic BSD classifier on PyPI."""
+    dist_colorama = _FakeDist(
+        [
+            ("Name", "colorama"),
+            ("Version", "0.4.6"),
+            ("Classifier", "License :: OSI Approved :: BSD License"),
+        ]
+    )
+    entry = check_licenses.resolve_license(dist_colorama)
+    assert entry == check_licenses.AuditEntry(
+        name="colorama",
+        version="0.4.6",
+        expression="BSD-3-Clause",
+        source="override",
+    )
+    assert check_licenses.is_allowed_core(entry.expression) is True
+    assert check_licenses.is_allowed_extras(entry.expression) is True
+
+
 def test_current_environment_passes_extras_license_audit():
     entries, violations = check_licenses.audit_environment(mode="extras", exclude=set())
     assert entries

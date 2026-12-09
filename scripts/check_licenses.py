@@ -44,6 +44,10 @@ MANUAL_OVERRIDES: dict[str, str] = {
     # PyPI wheel leaves `License` blank and sets only generic `BSD License` classifier.
     # Upstream repository (mwilliamson/python-cobble) LICENSE file is BSD-2-Clause.
     "cobble": "BSD-2-Clause",
+    # PyPI wheel leaves `License` blank and sets only generic `BSD License` classifier.
+    # Upstream repository (tartley/colorama) LICENSE.txt is BSD-3-Clause (Windows-only
+    # dependency of pytest/tqdm).
+    "colorama": "BSD-3-Clause",
     # PyPI wheel bundles `LICENSE` (Apache-2.0) while omitting PEP 639 / core metadata `License` fields.
     "mistralai": "Apache-2.0",
     # PyPI wheel sets generic `License: BSD`; bundled LICENSE is BSD-3-Clause.
