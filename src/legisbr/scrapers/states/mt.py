@@ -5,7 +5,7 @@ import re
 from collections.abc import AsyncIterator
 from contextlib import aclosing
 from typing import Any
-from urllib.parse import urlencode, urljoin
+from urllib.parse import urlencode, urljoin, urlsplit
 
 from bs4 import BeautifulSoup
 
@@ -43,6 +43,22 @@ HISTORIC_TYPES = {
     "Regulamento": "regulamento",
 }
 SITUATIONS = {}
+
+_CHALLENGE_HTML_RE = re.compile(
+    r"challenges\.cloudflare\.com/turnstile"
+    r"|cf-turnstile"
+    r"|/cdn-cgi/challenge-platform"
+    r"|cf_chl_opt",
+    re.IGNORECASE,
+)
+_CHALLENGE_ACTION_RE = re.compile(r"(?:^|/)challenge(?:$|[/?#])", re.IGNORECASE)
+_EMPTY_RESULTS_RE = re.compile(
+    r"nenhum(?:a)?\s+(?:registro|norma(?:\s+jur[ií]dica)?|resultado|ato|documento)"
+    r"(?:\s+(?:foi\s+)?encontrad[oa])?"
+    r"|n[aã]o\s+(?:foram\s+encontrados?|foi\s+encontrad[oa]|h[aá])\s+(?:nenhum(?:a)?\s+)?"
+    r"(?:registros?|normas?|resultados?|atos?)",
+    re.IGNORECASE,
+)
 
 
 class MTAlmtScraper(BaseScraper):
@@ -110,6 +126,26 @@ class MTAlmtScraper(BaseScraper):
             title, list(HISTORIC_TYPES if is_historic else TYPES)
         )
 
+    @staticmethod
+    def _raise_if_challenge(soup: BeautifulSoup | None, *, url: str = "") -> None:
+        """Raise ``ValueError`` when ALMT serves an anti-bot/Cloudflare challenge page."""
+        url_is_challenge = bool(
+            url
+            and "challenge"
+            in {seg.lower() for seg in urlsplit(url).path.split("/") if seg}
+        )
+        is_turnstile = bool(soup is not None and _CHALLENGE_HTML_RE.search(str(soup)))
+        form_is_challenge = bool(
+            soup is not None and soup.find("form", action=_CHALLENGE_ACTION_RE)
+        )
+        if url_is_challenge or is_turnstile or form_is_challenge:
+            detail = f" ({url})" if url_is_challenge else ""
+            if is_turnstile:
+                raise ValueError(
+                    f"ALMT response blocked by anti-bot challenge (Cloudflare Turnstile){detail}"
+                )
+            raise ValueError(f"ALMT response blocked by anti-bot challenge{detail}")
+
     async def _set_token(self, *, historic: bool = False) -> None:
         """Get token for search request (optional — field was removed from the form)."""
         if historic:
@@ -118,7 +154,9 @@ class MTAlmtScraper(BaseScraper):
         else:
             url = f"{self.base_url}/norma-juridica"
             field_name = "almt_form_norma_juridica_ato_busca_avancada[_token]"
-        soup = (await self.http.request(url)).soup()
+        response = await self.http.request(url)
+        soup = response.soup()
+        self._raise_if_challenge(soup, url=response.url)
         token = ""
         if soup:
             token_element = soup.find("input", {"name": field_name})
@@ -179,14 +217,23 @@ class MTAlmtScraper(BaseScraper):
             }
             return f"{self.base_url}/norma-juridica?{urlencode(params)}"
 
-    def _get_total_norms(self, soup: BeautifulSoup) -> int:
-        """Get total number of norms from search page"""
+    def _get_total_norms(self, soup: BeautifulSoup | None, *, url: str = "") -> int:
+        """Get total number of norms from a search page, rejecting challenge/malformed HTML."""
+        self._raise_if_challenge(soup, url=url)
         if not soup:
-            return 0
-        total_items = self.regex_total_items.search(str(soup))
+            raise ValueError("Malformed ALMT listing response: empty HTML")
+        raw_html = str(soup)
+        page_text = soup.get_text(" ", strip=True)
+        total_items = self.regex_total_items.search(
+            raw_html
+        ) or self.regex_total_items.search(page_text)
         if total_items:
             return int(total_items.group(1).replace(".", ""))
-        return 0
+        if _EMPTY_RESULTS_RE.search(page_text):
+            return 0
+        raise ValueError(
+            "Malformed ALMT listing response: missing total count and empty-results marker"
+        )
 
     def _extract_docs_from_soup(
         self, soup: BeautifulSoup, is_historic: bool = False
@@ -235,11 +282,15 @@ class MTAlmtScraper(BaseScraper):
 
     async def _get_docs_links(self, url: str, is_historic: bool = False) -> list:
         """Fetch a search-results page and return document dicts."""
-        soup = (await self.http.request(url)).soup()
+        response = await self.http.request(url)
+        soup = response.soup()
+        self._raise_if_challenge(soup, url=response.url)
         if not soup:
-            logger.error(f"Failed to get soup for url: {url}")
-            return []
-        return self._extract_docs_from_soup(soup, is_historic)
+            raise ValueError(f"Malformed ALMT listing response for {url}: empty HTML")
+        docs = self._extract_docs_from_soup(soup, is_historic)
+        if not docs:
+            self._get_total_norms(soup, url=response.url)
+        return docs
 
     @staticmethod
     def _extract_ficha_field(
@@ -284,6 +335,8 @@ class MTAlmtScraper(BaseScraper):
             raise exc from exc.__cause__
         ficha, compilado = ficha_task.result(), compilado_task.result()
         ficha_soup, compilado_soup = ficha.soup(), compilado.soup()
+        self._raise_if_challenge(ficha_soup, url=ficha.url)
+        self._raise_if_challenge(compilado_soup, url=compilado.url)
         author = self._extract_ficha_field(ficha_soup, re.compile("Autor:|Autores:"))
         publication = self._extract_ficha_field(ficha_soup, "Publicação:")
         date = self._extract_ficha_field(ficha_soup, "Data da promulgação:")
@@ -337,9 +390,11 @@ class MTAlmtScraper(BaseScraper):
         historic = year <= self.max_year_historic
         if historic and self.historic_token is None:
             await self._set_token(historic=True)
-        soup = (
-            await self.http.request(self._build_search_url("", year, 1, historic))
-        ).soup()
+        response = await self.http.request(
+            self._build_search_url("", year, 1, historic)
+        )
+        soup = response.soup()
+        total = self._get_total_norms(soup, url=response.url)
 
         async def fetch_page(page: int) -> list[dict]:
             return (
@@ -350,9 +405,7 @@ class MTAlmtScraper(BaseScraper):
                 )
             )
 
-        async with aclosing(
-            self.paginate(fetch_page, calc_pages(self._get_total_norms(soup), 10))
-        ) as refs:
+        async with aclosing(self.paginate(fetch_page, calc_pages(total, 10))) as refs:
             async for ref in refs:
                 yield {
                     "year": year,

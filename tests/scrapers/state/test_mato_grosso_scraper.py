@@ -143,9 +143,10 @@ class TestBuildSearchUrl:
 
 
 class TestGetTotalNorms:
-    def test_empty_soup_returns_zero(self):
+    def test_empty_soup_raises_value_error(self):
         scraper = _make_scraper()
-        assert scraper._get_total_norms(None) == 0
+        with pytest.raises(ValueError, match="empty HTML"):
+            scraper._get_total_norms(None)
 
     def test_extracts_total_from_html(self):
         scraper = _make_scraper()
@@ -159,11 +160,69 @@ class TestGetTotalNorms:
         soup = BeautifulSoup(html, "lxml")
         assert scraper._get_total_norms(soup) == 1234
 
-    def test_returns_zero_when_not_found(self):
+    @pytest.mark.parametrize(
+        "html",
+        [
+            "<html><body><p>Total de registros: 0</p></body></html>",
+            "<html><body><p>Total de registros: <strong>0</strong></p></body></html>",
+            '<html><body><div class="alert alert-info">Nenhum registro encontrado.</div></body></html>',
+            "<html><body><p>Nenhuma norma jurídica encontrada.</p></body></html>",
+            "<html><body><p>Nenhum resultado encontrado para o filtro.</p></body></html>",
+            "<html><body><p>Não foram encontrados registros.</p></body></html>",
+        ],
+    )
+    def test_legitimate_empty_listing_returns_zero(self, html: str):
         scraper = _make_scraper()
-        html = "<html><body><p>No matching norms</p></body></html>"
         soup = BeautifulSoup(html, "lxml")
         assert scraper._get_total_norms(soup) == 0
+
+    @pytest.mark.parametrize(
+        ("html", "url"),
+        [
+            (
+                '<html><head><script src="https://challenges.cloudflare.com/turnstile/v0/api.js"></script></head>'
+                '<body><form action="/challenge"><div class="cf-turnstile" data-sitekey="abc"></div></form></body></html>',
+                "https://www.al.mt.gov.br/challenge?destination=%2Fnorma-juridica",
+            ),
+            (
+                '<html><body><div class="cf-turnstile" data-sitekey="xyz"></div></body></html>',
+                "",
+            ),
+            (
+                '<html><body><script src="/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1"></script></body></html>',
+                "",
+            ),
+            (
+                '<html><body><form method="post" action="/challenge?destination=%2Fnorma-juridica"></form></body></html>',
+                "",
+            ),
+            (
+                "<html><body><p>Verificando seu navegador...</p></body></html>",
+                "https://www.al.mt.gov.br/challenge?destination=%2Fnorma-juridica",
+            ),
+        ],
+    )
+    def test_cloudflare_turnstile_or_challenge_raises_value_error(
+        self, html: str, url: str
+    ):
+        scraper = _make_scraper()
+        soup = BeautifulSoup(html, "lxml")
+        with pytest.raises(ValueError, match="anti-bot challenge"):
+            scraper._get_total_norms(soup, url=url)
+
+    @pytest.mark.parametrize(
+        "html",
+        [
+            "<html><body><p>No matching norms</p></body></html>",
+            "<html><body><h1>502 Bad Gateway</h1></body></html>",
+            "<html><body></body></html>",
+        ],
+    )
+    def test_malformed_non_listing_html_raises_value_error(self, html: str):
+        scraper = _make_scraper()
+        soup = BeautifulSoup(html, "lxml")
+        with pytest.raises(ValueError, match="Malformed ALMT listing response"):
+            scraper._get_total_norms(soup)
 
 
 class TestExtractDocsFromSoup:
@@ -520,3 +579,106 @@ class TestFetch:
         assert exc_info2.value.status == 504
         assert exc_info2.value.__cause__ is root_cause
         assert ficha_cancelled is True
+
+
+class TestChallengeAndMalformedListingValidation:
+    async def test_list_documents_and_run_report_error_on_turnstile_redirect(self):
+        from legisbr.core.http import Response
+
+        turnstile_html = (
+            '<html><head><script src="https://challenges.cloudflare.com/turnstile/v0/api.js"></script></head>'
+            '<body><form action="/challenge?destination=%2Fnorma-juridica">'
+            '<div class="cf-turnstile" data-sitekey="0x4AAAA"></div>'
+            "</form></body></html>"
+        )
+        challenge_resp = Response(
+            "https://www.al.mt.gov.br/challenge?destination=%2Fnorma-juridica",
+            200,
+            {"Content-Type": "text/html"},
+            turnstile_html.encode(),
+        )
+        scraper = _make_scraper(years=range(2018, 2019))
+        scraper.http.request = AsyncMock(return_value=challenge_resp)
+
+        async with scraper:
+            with pytest.raises(ValueError, match="Cloudflare Turnstile"):
+                _ = [r async for r in scraper.list_documents(2018)]
+
+            result = await scraper.run()
+            assert result.docs == 0
+            assert result.errors == 1
+
+    async def test_page2_challenge_and_historic_token_challenge_report_errors(self):
+        from legisbr.core.http import Response
+
+        page1_html = _make_docs_html(10, is_historic=False).replace(
+            "Total de registros: 10", "Total de registros: 12"
+        )
+        challenge_resp = Response(
+            "https://www.al.mt.gov.br/challenge?destination=%2Fnorma-juridica",
+            200,
+            {"Content-Type": "text/html"},
+            b'<html><body><div class="cf-turnstile"></div></body></html>',
+        )
+
+        # Direct _get_docs_links on a challenged page raises visibly.
+        scraper_direct = _make_scraper()
+        scraper_direct.http.request = AsyncMock(return_value=challenge_resp)
+        with pytest.raises(ValueError, match="anti-bot challenge"):
+            await scraper_direct._get_docs_links(
+                "https://www.al.mt.gov.br/norma-juridica?page=2"
+            )
+
+        # Through list_documents pagination, page 2 challenge is recorded as an error.
+        async def request_page2_challenge(url: str, **_):
+            if "page=2" in url:
+                return challenge_resp
+            return make_mock_response(page1_html)
+
+        scraper = _make_scraper()
+        scraper.http.request = AsyncMock(side_effect=request_page2_challenge)
+        async with scraper:
+            refs = [r async for r in scraper.list_documents(2020)]
+            assert len(refs) == 10
+            assert scraper._result.errors == 1
+
+        # Historic token prefetch hitting /challenge raises visibly.
+        scraper_hist = _make_scraper()
+        scraper_hist.historic_token = None
+        scraper_hist.http.request = AsyncMock(return_value=challenge_resp)
+        with pytest.raises(ValueError, match="anti-bot challenge"):
+            _ = [r async for r in scraper_hist.list_documents(1970)]
+
+    @pytest.mark.parametrize(
+        "empty_html",
+        [
+            "<html><body><p>Total de registros: 0</p></body></html>",
+            '<html><body><div class="alert">Nenhum registro encontrado.</div></body></html>',
+        ],
+    )
+    async def test_list_documents_and_run_preserve_legitimate_empty_year(
+        self, empty_html: str
+    ):
+        scraper = _make_scraper(years=range(2024, 2025))
+        scraper.http.request = AsyncMock(return_value=make_mock_response(empty_html))
+
+        async with scraper:
+            refs = [r async for r in scraper.list_documents(2024)]
+            assert refs == []
+            result = await scraper.run()
+            assert result.docs == 0
+            assert result.errors == 0
+
+    async def test_fetch_raises_on_challenge_response(self):
+        from legisbr.core.http import Response
+
+        challenge_resp = Response(
+            "https://www.al.mt.gov.br/challenge?destination=%2Fnorma-juridica",
+            200,
+            {"Content-Type": "text/html"},
+            b'<html><body><div class="cf-turnstile"></div></body></html>',
+        )
+        scraper = _make_scraper()
+        scraper.http.request = AsyncMock(return_value=challenge_resp)
+        with pytest.raises(ValueError, match="Cloudflare Turnstile"):
+            await scraper.fetch(_make_doc_info())

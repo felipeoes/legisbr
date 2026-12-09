@@ -23,6 +23,7 @@ import math
 import multiprocessing
 import os
 import re
+import sys
 import threading
 import time
 import weakref
@@ -2450,14 +2451,54 @@ def default_pdf_workers() -> int:
     return min(2, os.cpu_count() or 1)
 
 
+def _unspawnable_main_file() -> str | None:
+    """Return ``__main__.__file__`` when ``spawn`` workers cannot re-execute it.
+
+    Python's ``multiprocessing`` ``spawn`` context skips ``__main__`` path
+    re-execution when ``__main__.__spec__.name`` is set (e.g. ``python -m``,
+    directories, zipapps) or when ``__main__.__file__`` is absent (e.g.
+    ``python -c`` or REPL).  When ``__main__.__file__`` points to a synthetic
+    or missing path such as ``"<stdin>"`` (``python - <<'EOF'``), spawned
+    workers fail during bootstrap with ``FileNotFoundError`` ->
+    ``BrokenProcessPool``.
+    """
+    main_module = sys.modules.get("__main__")
+    if main_module is None:
+        return None
+    if getattr(getattr(main_module, "__spec__", None), "name", None) is not None:
+        return None
+    main_path = getattr(main_module, "__file__", None)
+    if main_path is None:
+        return None
+    try:
+        raw_path = os.fspath(main_path)
+    except TypeError:
+        return repr(main_path)
+    if not isinstance(raw_path, str):
+        raw_path = os.fsdecode(raw_path)
+    if raw_path == "<stdin>":
+        return raw_path
+    resolved = raw_path
+    if not os.path.isabs(resolved):
+        orig_dir = getattr(
+            getattr(multiprocessing, "process", None), "ORIGINAL_DIR", None
+        )
+        if orig_dir is not None:
+            resolved = os.path.join(orig_dir, resolved)
+    if not os.path.isfile(os.path.normpath(resolved)):
+        return raw_path
+    return None
+
+
 class PdfRunner:
     """Bounded async executor for CPU/GIL-bound PDF extraction work.
 
     - ``"auto"`` (default): uses a bounded ``spawn`` ``ProcessPoolExecutor``
       so PDF extraction never stalls the event loop (<10 ms max tick gap),
-      transparently falling back to ``"thread"`` mode if pool creation fails
-      with ``PermissionError`` or ``OSError`` (e.g. ``/dev/shm``-less AWS Lambda
-      or restricted containers).
+      transparently falling back to ``"thread"`` mode if ``__main__.__file__``
+      is not a runnable file on disk for ``spawn`` (e.g. piped ``python -`` /
+      ``"<stdin>"``) or if pool creation fails with ``PermissionError`` or
+      ``OSError`` (e.g. ``/dev/shm``-less AWS Lambda or restricted containers).
     - ``"process"``: requires a ``spawn`` ``ProcessPoolExecutor`` (no fallback).
     - ``"thread"``: runs inside ``asyncio.to_thread`` serialized by a per-loop
       ``asyncio.Semaphore(1)`` (never spawns child processes).
@@ -2494,6 +2535,18 @@ class PdfRunner:
             return max(0, self.max_workers)
         return default_pdf_workers()
 
+    def _uses_thread(self) -> bool:
+        if self.executor_mode == "thread" or self._effective_workers() <= 0:
+            return True
+        if self.executor_mode != "auto":
+            return False
+        with self._lock:
+            if self._process_unavailable:
+                return True
+            if self._pool is not None:
+                return False
+        return _unspawnable_main_file() is not None
+
     def _ensure_pool(self, workers: int) -> ProcessPoolExecutor:
         with self._lock:
             if self._pool is None:
@@ -2515,6 +2568,24 @@ class PdfRunner:
         workers = self._effective_workers()
         with self._lock:
             unavailable = self._process_unavailable
+            has_pool = self._pool is not None
+        if (
+            self.executor_mode == "auto"
+            and workers > 0
+            and not unavailable
+            and not has_pool
+            and (unspawnable := _unspawnable_main_file()) is not None
+        ):
+            with self._lock:
+                first_fallback = not self._process_unavailable
+                self._process_unavailable = True
+            if first_fallback:
+                logger.warning(
+                    "PDF ProcessPoolExecutor unavailable (__main__.__file__=%r is not a "
+                    "runnable file for spawn); falling back to thread mode",
+                    unspawnable,
+                )
+            unavailable = True
         use_thread = (
             self.executor_mode == "thread"
             or workers <= 0
@@ -2687,10 +2758,7 @@ async def pdf_to_markdown(
     them back into their exact document order.
     """
     runner = _resolve_runner(executor, max_workers)
-    yield_pages = runner.executor_mode == "thread" or (
-        runner.executor_mode == "auto"
-        and (runner._process_unavailable or runner._effective_workers() <= 0)
-    )
+    yield_pages = runner._uses_thread()
     res = await run_pdf_task(
         _extract_pdf_core,
         data,

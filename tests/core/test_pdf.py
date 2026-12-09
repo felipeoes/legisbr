@@ -1669,3 +1669,224 @@ class TestScannedSpeedRevocationAndDirectPageOcr:
         assert "![image](data:image/png;base64,AAAA. Art. 3º)" in restored
         assert "Fim anterior.\n\nArt. 1º Novo artigo." in restored
         assert "Encerramento.\n\nArt. 4º Proximo." in restored
+
+
+class TestPdfRunnerMainFileFallback:
+    def test_unspawnable_main_file_classification(self, monkeypatch, tmp_path):
+        import multiprocessing.process as mp_proc
+        import sys
+        import types
+
+        # 1. Piped stdin (<stdin>) without __spec__ -> unspawnable.
+        monkeypatch.setitem(
+            sys.modules,
+            "__main__",
+            types.SimpleNamespace(__file__="<stdin>", __spec__=None),
+        )
+        assert pdf_mod._unspawnable_main_file() == "<stdin>"
+
+        # 2. Missing file path without __spec__ -> unspawnable.
+        missing = str(tmp_path / "does_not_exist.py")
+        monkeypatch.setitem(
+            sys.modules,
+            "__main__",
+            types.SimpleNamespace(__file__=missing, __spec__=None),
+        )
+        assert pdf_mod._unspawnable_main_file() == missing
+
+        # 3. python -c / REPL (no __file__) -> spawnable.
+        monkeypatch.setitem(
+            sys.modules, "__main__", types.SimpleNamespace(__spec__=None)
+        )
+        assert pdf_mod._unspawnable_main_file() is None
+
+        # 4. Normal existing .py script -> spawnable.
+        script = tmp_path / "run.py"
+        script.write_text("print('ok')\n", encoding="utf-8")
+        monkeypatch.setitem(
+            sys.modules,
+            "__main__",
+            types.SimpleNamespace(__file__=str(script), __spec__=None),
+        )
+        assert pdf_mod._unspawnable_main_file() is None
+
+        # 5. Relative __file__ resolved against multiprocessing.process.ORIGINAL_DIR -> spawnable.
+        monkeypatch.setattr(mp_proc, "ORIGINAL_DIR", str(tmp_path))
+        monkeypatch.setitem(
+            sys.modules,
+            "__main__",
+            types.SimpleNamespace(__file__="run.py", __spec__=None),
+        )
+        assert pdf_mod._unspawnable_main_file() is None
+
+        # 6. python -m / zipapp (__spec__.name set) -> spawn uses init_main_from_name -> spawnable.
+        monkeypatch.setitem(
+            sys.modules,
+            "__main__",
+            types.SimpleNamespace(
+                __file__=str(tmp_path / "app.pyz" / "__main__.py"),
+                __spec__=types.SimpleNamespace(name="legisbr.__main__"),
+            ),
+        )
+        assert pdf_mod._unspawnable_main_file() is None
+
+    async def test_auto_executor_falls_back_to_thread_on_unspawnable_main_file(
+        self, monkeypatch, caplog
+    ):
+        import sys
+        import types
+
+        monkeypatch.setitem(
+            sys.modules,
+            "__main__",
+            types.SimpleNamespace(__file__="<stdin>", __spec__=None),
+        )
+
+        def fail_pool(*args, **kwargs):
+            raise AssertionError(
+                "ProcessPoolExecutor must not be constructed in auto mode on <stdin>"
+            )
+
+        monkeypatch.setattr(pdf_mod, "ProcessPoolExecutor", fail_pool)
+
+        runner = PdfRunner(executor="auto", max_workers=2)
+        assert runner._uses_thread() is True
+        pdf = make_digital_pdf("Art. 1º " + "Texto legal estadual. " * 10)
+        with caplog.at_level("WARNING", logger="legisbr.core.pdf"):
+            res = await runner.run(pdf_mod._extract_pdf_core, pdf, 0.1, False, False)
+        assert res.markdown is not None and "Art. 1º" in res.markdown
+        assert runner._process_unavailable is True
+        assert runner._pool is None
+        assert "<stdin>" in caplog.text
+        assert "falling back to thread mode" in caplog.text
+
+        # Explicit executor="process" keeps its no-fallback contract.
+        strict_runner = PdfRunner(executor="process", max_workers=1)
+        assert strict_runner._uses_thread() is False
+        with pytest.raises(AssertionError, match="ProcessPoolExecutor"):
+            await strict_runner.run(pdf_mod._extract_pdf_core, pdf, 0.1, False, False)
+
+    def test_piped_stdin_subprocess_uses_thread_fallback_while_dash_c_and_script_use_spawn(
+        self, tmp_path
+    ):
+        import subprocess
+        import sys
+
+        stdin_script = """
+import asyncio
+import os
+import sys
+import pypdf
+from io import BytesIO
+from legisbr.core.pdf import PdfRunner, pdf_to_markdown
+
+assert sys.modules["__main__"].__file__ == "<stdin>"
+
+async def main():
+    runner = PdfRunner(executor="auto", max_workers=1)
+    try:
+        pid = await runner.run(os.getpid)
+        assert pid == os.getpid(), f"Expected thread fallback in same PID, got {pid}"
+        assert runner._process_unavailable is True
+        assert runner._pool is None
+    finally:
+        runner.shutdown(wait=True)
+
+    # Also verify pdf_to_markdown end-to-end via default auto executor on piped stdin.
+    writer = pypdf.PdfWriter()
+    page = writer.add_blank_page(width=595, height=842)
+    font = pypdf.generic.DictionaryObject({
+        pypdf.generic.NameObject("/Type"): pypdf.generic.NameObject("/Font"),
+        pypdf.generic.NameObject("/Subtype"): pypdf.generic.NameObject("/Type1"),
+        pypdf.generic.NameObject("/BaseFont"): pypdf.generic.NameObject("/Helvetica"),
+    })
+    page[pypdf.generic.NameObject("/Resources")] = pypdf.generic.DictionaryObject({
+        pypdf.generic.NameObject("/Font"): pypdf.generic.DictionaryObject({
+            pypdf.generic.NameObject("/F1"): writer._add_object(font),
+        })
+    })
+    stream = pypdf.generic.DecodedStreamObject()
+    lines = [
+        b"BT /F1 12 Tf 50 760 Td (Art. 1o Norma extraida via entrada padrao com sucesso no modo auto.) Tj ET",
+        b"BT /F1 12 Tf 50 735 Td (Art. 2o Disposicoes complementares sobre procedimentos administrativos estaduais.) Tj ET",
+        b"BT /F1 12 Tf 50 710 Td (Art. 3o Esta lei entra em vigor na data de sua publicacao no diario oficial.) Tj ET",
+    ]
+    stream.set_data(b"\\n".join(lines))
+    page[pypdf.generic.NameObject("/Contents")] = writer._add_object(stream)
+    buf = BytesIO()
+    writer.write(buf)
+    md = await pdf_to_markdown(buf.getvalue(), executor="auto")
+    assert "Art. 1o" in md
+    print("STDIN_OK")
+
+asyncio.run(main())
+"""
+        proc_stdin = subprocess.run(
+            [sys.executable, "-"],
+            input=stdin_script,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert proc_stdin.returncode == 0, (
+            f"Piped stdin failed (rc={proc_stdin.returncode}):\n"
+            f"stdout={proc_stdin.stdout}\nstderr={proc_stdin.stderr}"
+        )
+        assert "STDIN_OK" in proc_stdin.stdout
+
+        dash_c_script = (
+            "import asyncio, os, sys\n"
+            "from legisbr.core.pdf import PdfRunner\n"
+            "assert getattr(sys.modules['__main__'], '__file__', None) is None\n"
+            "async def main():\n"
+            "    r = PdfRunner(executor='auto', max_workers=1)\n"
+            "    try:\n"
+            "        pid = await r.run(os.getpid)\n"
+            "        assert pid != os.getpid(), 'python -c should still spawn a worker'\n"
+            "        assert r._process_unavailable is False\n"
+            "    finally:\n"
+            "        r.shutdown(wait=True)\n"
+            "asyncio.run(main())\n"
+            "print('DASH_C_OK')\n"
+        )
+        proc_c = subprocess.run(
+            [sys.executable, "-c", dash_c_script],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert proc_c.returncode == 0, (
+            f"python -c failed (rc={proc_c.returncode}):\n"
+            f"stdout={proc_c.stdout}\nstderr={proc_c.stderr}"
+        )
+        assert "DASH_C_OK" in proc_c.stdout
+
+        script_path = tmp_path / "run_pdf.py"
+        script_path.write_text(
+            "import asyncio, os, sys\n"
+            "from legisbr.core.pdf import PdfRunner\n"
+            "async def main():\n"
+            "    r = PdfRunner(executor='auto', max_workers=1)\n"
+            "    try:\n"
+            "        pid = await r.run(os.getpid)\n"
+            "        assert pid != os.getpid(), 'normal script should still spawn a worker'\n"
+            "        assert r._process_unavailable is False\n"
+            "    finally:\n"
+            "        r.shutdown(wait=True)\n"
+            "if __name__ == '__main__':\n"
+            "    assert os.path.isfile(sys.modules['__main__'].__file__)\n"
+            "    asyncio.run(main())\n"
+            "    print('SCRIPT_OK')\n",
+            encoding="utf-8",
+        )
+        proc_script = subprocess.run(
+            [sys.executable, str(script_path)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert proc_script.returncode == 0, (
+            f"script.py failed (rc={proc_script.returncode}):\n"
+            f"stdout={proc_script.stdout}\nstderr={proc_script.stderr}"
+        )
+        assert "SCRIPT_OK" in proc_script.stdout
