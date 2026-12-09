@@ -1,78 +1,30 @@
-"""Tests for SantaCatarinaScraper.
+"Parser and metadata regression tests for santa_catarina_scraper."
 
-Covers:
-- TYPES constant: 2 types (Legislativo/Executivo), values are 'legislativo'/'executivo'
-- SITUATIONS constant: empty list
-- Class docstring accessible (__doc__ is not None)
-- _iterate_situations NOT set
-- _format_search_url: correct URL construction
-- _get_docs_links:
-  - failed soup → stops iteration and returns []
-  - no ato-normativo links → empty list
-  - valid links → correct doc dicts
-  - deduplication via seen_hrefs
-  - ementa extracted from card div
-- _get_doc_data:
-  - missing document_url → None
-  - already scraped → None
-  - failed soup → None + _save_doc_error
-  - invalid markdown (_valid_markdown) → None + _save_doc_error
-  - valid markdown → correct dict with inferred norm_type
-- norm type inference from title (_RE_TYPE_FROM_TITLE):
-  - "LEI" prefix → "Lei"
-  - "DECRETO" prefix → "Decreto"
-  - "DEC-123" abbreviation → "Decreto"
-- unknown prefix → title-prefix fallback
-
-Run with:
-    .venv/bin/pytest tests/test_santa_catarina_scraper.py -v
-"""
-
-from unittest.mock import AsyncMock
+from __future__ import annotations
 
 import pytest
-from base_tests import ScraperClassTests, SituationsConstantTests, TypesConstantTests
-from bs4 import BeautifulSoup
-from conftest import make_base_scraper, make_failed_request
-
-from src.scraper.state_legislation.santa_catarina import (
-    SITUATIONS,
-    TYPES,
-    SantaCatarinaScraper,
+from conftest import make_mock_response, make_scraper
+from parser_assertions import (
+    ScraperClassTests,
+    SituationsConstantTests,
+    TypesConstantTests,
 )
 
-# ---------------------------------------------------------------------------
-# Factory helper
-# ---------------------------------------------------------------------------
+from legisbr.core.query import Query
+from legisbr.core.scraper import BaseScraper
+from legisbr.scrapers.states.sc import SITUATIONS, TYPES, SantaCatarinaScraper
 
 
 def _make_scraper(**kwargs) -> SantaCatarinaScraper:
-    """Instantiate SantaCatarinaScraper bypassing __init__ (no network, no I/O)."""
-    return make_base_scraper(
-        SantaCatarinaScraper,
-        "https://leis.alesc.sc.gov.br",
-        "SANTA_CATARINA",
-        TYPES,
-        situations=SITUATIONS,
-        **kwargs,
-    )
-
-
-# ---------------------------------------------------------------------------
-# TYPES constant
-# ---------------------------------------------------------------------------
+    """Instantiate SantaCatarinaScraper with injected dependencies."""
+    return make_scraper(SantaCatarinaScraper, **kwargs)
 
 
 class TestTypesConstant(TypesConstantTests):
     TYPES = TYPES
-    EXPECTED_COUNT = 2
-    REQUIRED_KEYS = {"Legislativo", "Executivo"}
+    EXPECTED_COUNT = 3
+    REQUIRED_KEYS = {"Constituição Estadual", "Legislativo", "Executivo"}
     REQUIRE_INT_VALUES = False
-
-
-# ---------------------------------------------------------------------------
-# SITUATIONS constant
-# ---------------------------------------------------------------------------
 
 
 class TestSituationsConstant(SituationsConstantTests):
@@ -81,266 +33,520 @@ class TestSituationsConstant(SituationsConstantTests):
     EXPECTED_EMPTY = True
 
 
-# ---------------------------------------------------------------------------
-# Class-level attributes
-# ---------------------------------------------------------------------------
-
-
 class TestClassAttributes(ScraperClassTests):
     SCRAPER_CLS = SantaCatarinaScraper
     STATE_NAME = "Santa Catarina"
 
 
-# ---------------------------------------------------------------------------
-# _format_search_url
-# ---------------------------------------------------------------------------
+_FOOTER = (
+    '<footer><ul><li><a href="/ato-normativo/legislativo/52785">Completa</a></li>'
+    '<li><a href="/ato-normativo/legislativo/52785">Constituição</a></li></ul></footer>'
+)
 
 
-class TestFormatSearchUrl:
-    def test_includes_path(self):
-        scraper = _make_scraper()
-        url = scraper._format_search_url("legislativo", 2023)
-        assert "legislativo" in url
-
-    def test_includes_year(self):
-        scraper = _make_scraper()
-        url = scraper._format_search_url("legislativo", 2023)
-        assert "ano=2023" in url
-
-    def test_starts_with_base_url(self):
-        scraper = _make_scraper()
-        url = scraper._format_search_url("executivo", 2020)
-        assert url.startswith("https://leis.alesc.sc.gov.br")
-
-    def test_executivo_url(self):
-        scraper = _make_scraper()
-        url = scraper._format_search_url("executivo", 2022)
-        assert url == "https://leis.alesc.sc.gov.br/executivo?ano=2022"
+def _listing(cards: str = "") -> str:
+    """Every listing page repeats the constitution links in its footer."""
+    return f"<html><body><p>Resultados da Pesquisa</p>{cards}{_FOOTER}</body></html>"
 
 
-# ---------------------------------------------------------------------------
-# HTML helpers for _get_docs_links
-# ---------------------------------------------------------------------------
-
-
-def _make_link_soup(links_html: str) -> BeautifulSoup:
-    html = f"<html><body>{links_html}</body></html>"
-    return BeautifulSoup(html, "html.parser")
-
-
-def _make_card_html(
-    href: str = "/ato-normativo/legislativo/123",
-    title: str = "Lei 1/2023",
-    ementa: str = "Dispõe sobre algo.",
-) -> str:
+def _card(href: str, title: str) -> str:
     return (
-        f'<div class="card-item">'
-        f'<a href="{href}">{title}</a>'
-        f'<div class="ementa">{ementa}</div>'
-        f"</div>"
+        f'<div class="mb-3 card"><div class="card-body"><div class="card-title h5">'
+        f'<span class="external-link-wrapper"><a href="{href}">{title}</a></span>'
+        f"</div></div></div>"
     )
 
 
-# ---------------------------------------------------------------------------
-# _get_docs_links
-# ---------------------------------------------------------------------------
-
-
-class TestGetDocsLinks:
-    @pytest.mark.asyncio
-    async def test_failed_soup_returns_empty(self):
+class TestListing:
+    async def test_footer_constitution_links_are_not_listed(self):
         scraper = _make_scraper()
-        failed = make_failed_request()
-        scraper.request_service.get_soup = AsyncMock(return_value=failed)
-        result = await scraper._get_docs_links("legislativo", 2023)
-        assert result == []
+        scraper.http.request.side_effect = [
+            make_mock_response(
+                _listing(_card("/ato-normativo/legislativo/1", "LEI Nº 1"))
+            ),
+            make_mock_response(_listing()),
+        ]
+        refs = [
+            ref async for ref in scraper.list_type(2024, "Legislativo", "legislativo")
+        ]
+        assert [ref["title"] for ref in refs] == ["LEI Nº 1"]
 
-    @pytest.mark.asyncio
-    async def test_no_links_returns_empty(self):
+    async def test_constitution_listed_once(self):
         scraper = _make_scraper()
-        soup_empty = BeautifulSoup(
-            "<html><body><p>Sem links</p></body></html>", "html.parser"
-        )
-        scraper.request_service.get_soup = AsyncMock(return_value=soup_empty)
-        result = await scraper._get_docs_links("legislativo", 2023)
-        assert result == []
+        scraper.http.request.side_effect = [
+            make_mock_response(
+                _listing(_card("/ato-normativo/legislativo/1", "LEI Nº 1"))
+            ),
+            make_mock_response(_listing()),
+            make_mock_response(
+                _listing(_card("/ato-normativo/executivo/2", "DEC-000002 01/01/2024"))
+            ),
+            make_mock_response(_listing()),
+        ]
+        refs = [ref async for ref in scraper.list_documents(2024)]
+        constitutions = [ref for ref in refs if "52785" in ref["document_url"]]
+        assert len(constitutions) == 1
+        assert constitutions[0]["type"] == "Constituição Estadual"
+        assert len(refs) == 3
 
-    @pytest.mark.asyncio
-    async def test_valid_link_returns_doc(self):
+    async def test_malformed_listing_raises(self):
         scraper = _make_scraper()
-        card = _make_card_html(
-            href="/ato-normativo/legislativo/42",
-            title="Lei 42/2023",
-            ementa="Dispõe sobre algo.",
-        )
-        soup = _make_link_soup(card)
-        # First call returns soup with links, subsequent calls return empty soup
-        empty_soup = BeautifulSoup("<html><body></body></html>", "html.parser")
-        scraper.request_service.get_soup = AsyncMock(
-            side_effect=[soup, empty_soup, empty_soup, empty_soup]
-        )
-        result = await scraper._get_docs_links("legislativo", 2023)
-        assert len(result) >= 1
-        doc = result[0]
-        assert doc["title"] == "Lei 42/2023"
-        assert "document_url" in doc
-        assert "https://leis.alesc.sc.gov.br" in doc["document_url"]
+        scraper.http.request.side_effect = [make_mock_response("<html>erro</html>")]
+        with pytest.raises(ValueError, match="listing"):
+            [ref async for ref in scraper.list_type(2024, "Executivo", "executivo")]
 
-    @pytest.mark.asyncio
-    async def test_deduplication_of_hrefs(self):
-        """Same href on two consecutive pages should only be added once."""
+    async def test_new_exibindo_and_nenhum_resultado_listing_pages(self):
         scraper = _make_scraper()
-        card = _make_card_html(
-            href="/ato-normativo/legislativo/99", title="Lei 99/2023"
+        page1 = (
+            "<html><body><p>Exibindo 1 - 5 de 264</p>"
+            f"{_card('/ato-normativo/legislativo/10', 'LEI Nº 10')}"
+            f"{_FOOTER}</body></html>"
         )
-        soup = _make_link_soup(card)
-        # Same soup returned twice → second page should be deduplicated
-        empty_soup = BeautifulSoup("<html><body></body></html>", "html.parser")
-        scraper.request_service.get_soup = AsyncMock(
-            side_effect=[soup, soup, empty_soup, empty_soup, empty_soup]
+        page2 = (
+            f"<html><body><p>Nenhum resultado encontrado.</p>{_FOOTER}</body></html>"
         )
-        result = await scraper._get_docs_links("legislativo", 2023)
-        hrefs = [doc["document_url"] for doc in result]
-        assert len(hrefs) == len(set(hrefs))
+        scraper.http.request.side_effect = [
+            make_mock_response(page1),
+            *(make_mock_response(page2) for _ in range(5)),
+        ]
+        refs = [
+            ref async for ref in scraper.list_type(2012, "Legislativo", "legislativo")
+        ]
+        assert [ref["title"] for ref in refs] == ["LEI Nº 10"]
 
-    @pytest.mark.asyncio
-    async def test_link_without_title_skipped(self):
+    async def test_listing_uses_page_size_50_parallel_paginate_and_deterministic_dedup(
+        self,
+    ):
+        import asyncio
+        from urllib.parse import parse_qs, urlsplit
+
+        scraper = _make_scraper(workers=4)
+        active = 0
+        max_active = 0
+        requested_urls: list[str] = []
+
+        async def fake_request(url: str, **_kwargs: object):
+            nonlocal active, max_active
+            requested_urls.append(url)
+            q = parse_qs(urlsplit(url).query)
+            page = int(q["page"][0])
+            if page == 1:
+                cards = _card("/ato-normativo/legislativo/1", "LEI Nº 1") + _card(
+                    "/ato-normativo/legislativo/2", "LEI Nº 2"
+                )
+                return make_mock_response(
+                    f"<html><body><p>Exibindo 1 - 50 de 200</p>{cards}{_FOOTER}</body></html>"
+                )
+            active += 1
+            max_active = max(max_active, active)
+            try:
+                # Reverse sleep so later pages finish first; output order must still be deterministic!
+                await asyncio.sleep(0.03 if page == 2 else 0.01)
+                if page == 2:
+                    # Repeats href /2 from page 1 and duplicates /3 within page 2.
+                    cards = (
+                        _card("/ato-normativo/legislativo/2", "LEI Nº 2")
+                        + _card("/ato-normativo/legislativo/3", "LEI Nº 3")
+                        + _card("/ato-normativo/legislativo/3", "LEI Nº 3")
+                    )
+                elif page == 3:
+                    # Repeats /3 from page 2 and adds /4.
+                    cards = _card("/ato-normativo/legislativo/3", "LEI Nº 3") + _card(
+                        "/ato-normativo/legislativo/4", "LEI Nº 4"
+                    )
+                elif page == 4:
+                    cards = _card("/ato-normativo/legislativo/5", "LEI Nº 5")
+                else:
+                    return make_mock_response(
+                        f"<html><body><p>Nenhum resultado encontrado.</p>{_FOOTER}</body></html>"
+                    )
+                return make_mock_response(
+                    f"<html><body><p>Exibindo {(page - 1) * 50 + 1} - {page * 50} de 200</p>{cards}{_FOOTER}</body></html>"
+                )
+            finally:
+                active -= 1
+
+        scraper.http.request.side_effect = fake_request
+        refs = [
+            ref async for ref in scraper.list_type(2024, "Legislativo", "legislativo")
+        ]
+
+        assert [ref["title"] for ref in refs] == [
+            "LEI Nº 1",
+            "LEI Nº 2",
+            "LEI Nº 3",
+            "LEI Nº 4",
+            "LEI Nº 5",
+        ]
+        assert all("_href" not in ref for ref in refs)
+        assert len(requested_urls) == 4
+        assert all("&pageSize=50&sort=data_desc" in url for url in requested_urls)
+        assert max_active >= 2
+
+    async def test_listing_parses_dot_formatted_total_and_skips_page2_for_single_page(
+        self,
+    ):
+        scraper = _make_scraper(workers=4)
+
+        async def fake_request(url: str, **_kwargs: object):
+            from urllib.parse import parse_qs, urlsplit
+
+            page = int(parse_qs(urlsplit(url).query)["page"][0])
+            if page > 25:
+                return make_mock_response(
+                    f"<html><body><p>Nenhum resultado encontrado.</p>{_FOOTER}</body></html>"
+                )
+            return make_mock_response(
+                f"<html><body><p>Exibindo 1 - 50 de 1.001</p>"
+                f"{_card(f'/ato-normativo/executivo/{page}', f'DEC-{page:06d} 01/01/2024')}"
+                f"{_FOOTER}</body></html>"
+            )
+
+        scraper.http.request.side_effect = fake_request
+        refs = [ref async for ref in scraper.list_type(2024, "Executivo", "executivo")]
+        # calc_pages(1001, 50) == 21 pages.
+        assert len(refs) == 21
+        assert scraper.http.request.await_count == 21
+
+        # Single page (total <= 50) makes only 1 HTTP request.
+        scraper.http.request.reset_mock()
+        scraper.http.request.side_effect = [
+            make_mock_response(
+                "<html><body><p>Exibindo 1 - 10 de 10</p>"
+                f"{_card('/ato-normativo/executivo/99', 'DEC-000099 01/01/2024')}"
+                f"{_FOOTER}</body></html>"
+            )
+        ]
+        single = [
+            ref async for ref in scraper.list_type(2024, "Executivo", "executivo")
+        ]
+        assert len(single) == 1
+        assert scraper.http.request.await_count == 1
+
+    async def test_empty_icon_link_before_titled_link_is_not_shadowed(self):
         scraper = _make_scraper()
-        # Link with empty text
-        html = '<html><body><a href="/ato-normativo/legislativo/1"></a></body></html>'
-        soup = BeautifulSoup(html, "html.parser")
-        empty_soup = BeautifulSoup("<html><body></body></html>", "html.parser")
-        scraper.request_service.get_soup = AsyncMock(
-            side_effect=[soup, empty_soup, empty_soup, empty_soup]
+        card_with_icon_first = (
+            '<div class="mb-3 card"><div class="card-body"><div class="card-title h5">'
+            '<a href="/ato-normativo/legislativo/42"><svg></svg></a>'
+            '<span class="external-link-wrapper">'
+            '<a href="/ato-normativo/legislativo/42">LEI Nº 42</a>'
+            "</span></div></div></div>"
         )
-        result = await scraper._get_docs_links("legislativo", 2023)
-        assert result == []
+        page1 = f"<html><body><p>Exibindo 1 - 1 de 1</p>{card_with_icon_first}{_FOOTER}</body></html>"
+        page2 = (
+            f"<html><body><p>Nenhum resultado encontrado.</p>{_FOOTER}</body></html>"
+        )
+        scraper.http.request.side_effect = [
+            make_mock_response(page1),
+            make_mock_response(page2),
+        ]
+        refs = [
+            ref async for ref in scraper.list_type(2012, "Legislativo", "legislativo")
+        ]
+        assert len(refs) == 1
+        assert refs[0]["title"] == "LEI Nº 42"
+        assert (
+            refs[0]["document_url"]
+            == "https://leis.alesc.sc.gov.br/ato-normativo/legislativo/42"
+        )
 
 
-# ---------------------------------------------------------------------------
-# _get_doc_data
-# ---------------------------------------------------------------------------
+def _doc_page(title: str) -> str:
+    return (
+        f"<html><head><title>{title}</title></head><body><nav>menu</nav>"
+        f"<p>{title}</p><p>Art. 1º Fica regulamentado o procedimento administrativo "
+        "estadual de teste.</p></body></html>"
+    )
 
 
-class TestGetDocData:
-    def _make_doc(self, **kwargs):
-        base = {
-            "document_url": "https://leis.alesc.sc.gov.br/ato-normativo/legislativo/42",
-            "title": "Lei 42/2023",
-            "year": 2023,
-            "summary": "Dispõe sobre algo.",
+class TestFetch:
+    @staticmethod
+    def _ref(
+        title: str, url: str = "https://leis.alesc.sc.gov.br/ato-normativo/executivo/1"
+    ) -> dict:
+        return {
+            "year": 2012,
+            "type": "Executivo",
+            "title": title,
+            "document_url": url,
+            "situation": "Não consta",
         }
-        base.update(kwargs)
-        return base
 
-    @pytest.mark.asyncio
-    async def test_missing_document_url_returns_none(self):
+    @pytest.mark.parametrize(
+        ("title", "expected"),
+        [
+            ("DEC-000952 08/05/2012", "Decreto"),
+            ("DEL-000414 13/03/1947", "Decreto-Lei"),
+            ("INT-000001 23/01/2012", "Instrução Normativa"),
+            ("MPV-000180 28/04/2010", "Medida Provisória"),
+            ("ONI-000001 07/03/2025", "Orientação Normativa"),
+            ("PRT-001365 21/08/2002", "Portaria"),
+            ("PRV-000001 09/08/2012", "Provimento"),
+            ("RES-000006 03/12/2001", "Resolução"),
+            ("LEI COMPLEMENTAR Nº 582, de 30 de novembro de 2012", "Lei Complementar"),
+            ("ATO DA MESA Nº 191, de 12 de abril de 2012", "Ato da Mesa"),
+        ],
+    )
+    async def test_type_from_site_code(self, title, expected):
         scraper = _make_scraper()
-        result = await scraper._get_doc_data(
-            {"title": "Lei 1/2023", "document_url": ""}
+        body = _doc_page(title)
+        scraper.http.request.side_effect = [make_mock_response(body)]
+        doc = await scraper.fetch(self._ref(title))
+        assert doc.type == expected
+        assert doc.raw == body.encode()
+        assert doc.raw_ext == ".html"
+        assert "procedimento administrativo" in doc.text_markdown
+
+    async def test_unknown_code_raises_instead_of_becoming_type(self):
+        scraper = _make_scraper()
+        scraper.http.request.side_effect = [make_mock_response(_doc_page("XYZ-000001"))]
+        with pytest.raises(ValueError, match="XYZ"):
+            await scraper.fetch(self._ref("XYZ-000001 23/01/2012"))
+
+    async def test_constitution_keeps_its_type(self):
+        scraper = _make_scraper()
+        title = "CONSTITUIÇÃO DO ESTADO DE SANTA CATARINA DE 1989"
+        scraper.http.request.side_effect = [make_mock_response(_doc_page(title))]
+        ref = {
+            **self._ref(title),
+            "type": "Constituição Estadual",
+            "constitution": True,
+        }
+        doc = await scraper.fetch(ref)
+        assert doc.type == "Constituição Estadual"
+
+    async def test_populates_summary_and_situation_from_executivo_meta_tags(self):
+        scraper = _make_scraper()
+        html = (
+            '<html><head><meta name="Ementa" content="APROVA A CLASSIFICAÇÃO DA\n  DESPESA PUBLICA.">'
+            '<meta name="Vigente" content="Sim"></head>'
+            "<body><p>DECRETO Nº 1.323</p><p>Art. 1º Fica aprovada a classificação da despesa estadual.</p></body></html>"
         )
-        assert result is None
+        scraper.http.request.side_effect = [make_mock_response(html)]
+        doc = await scraper.fetch(self._ref("DEC-001323 21/12/2012"))
+        assert doc.summary == "APROVA A CLASSIFICAÇÃO DA DESPESA PUBLICA."
+        assert doc.situation == "Vigente"
 
-    @pytest.mark.asyncio
-    async def test_already_scraped_returns_none(self):
+        html_nao = html.replace('content="Sim"', 'content="Nao"')
+        scraper.http.request.side_effect = [make_mock_response(html_nao)]
+        doc_nao = await scraper.fetch(self._ref("PRV-000001 09/08/2012"))
+        assert doc_nao.situation == "Não vigente"
+
+    async def test_populates_summary_and_revocation_from_legislativo_html(self):
         scraper = _make_scraper()
-        url = "https://leis.alesc.sc.gov.br/ato-normativo/legislativo/42"
-        scraper._scraped_keys = {(url, "Lei 42/2023")}
-        result = await scraper._get_doc_data(self._make_doc())
-        assert result is None
+        html = (
+            "<html><body>"
+            "<p>Consolidada e Revogada pela Lei nº 16.719/2015</p>"
+            '<p class="ementa">Institui o Dia Estadual\n do Garçom.</p>'
+            "<p>Art. 1º Fica instituído o Dia Estadual do Garçom no Estado de Santa Catarina.</p>"
+            "</body></html>"
+        )
+        scraper.http.request.side_effect = [make_mock_response(html)]
+        doc = await scraper.fetch(
+            self._ref(
+                "LEI Nº 15.805, de 13 de abril de 2012",
+                "https://leis.alesc.sc.gov.br/ato-normativo/legislativo/1",
+            )
+        )
+        assert doc.summary == "Institui o Dia Estadual do Garçom."
+        assert doc.situation == "Revogada"
 
-    @pytest.mark.asyncio
-    async def test_failed_soup_returns_none_and_saves_error(self):
+    async def test_extracts_revocation_after_stripping_large_header_nav_chrome(self):
         scraper = _make_scraper()
-        scraper._fetch_soup_and_mhtml = AsyncMock(side_effect=Exception("fetch failed"))
-        scraper._save_doc_error = AsyncMock()
-        result = await scraper._get_doc_data(self._make_doc())
-        assert result is None
-        scraper._save_doc_error.assert_called_once()
+        nav_items = "".join(f"<span>Item {i}</span>" for i in range(50))
+        html = (
+            f"<html><body><header><nav>{nav_items}</nav></header>"
+            "<main>"
+            "<p>Consolidada e Revogada pela Lei nº 16.719/2015</p>"
+            '<p class="ementa">Institui norma de teste.</p>'
+            "<p>Art. 1º Fica instituído o programa estadual de teste em Santa Catarina.</p>"
+            "</main></body></html>"
+        )
+        scraper.http.request.side_effect = [make_mock_response(html)]
+        doc = await scraper.fetch(
+            self._ref(
+                "LEI Nº 15.805, de 13 de abril de 2012",
+                "https://leis.alesc.sc.gov.br/ato-normativo/legislativo/1",
+            )
+        )
+        assert doc.situation == "Revogada"
 
-    @pytest.mark.asyncio
-    async def test_invalid_markdown_returns_none_and_saves_error(self):
+    async def test_search_refs_narrows_to_requested_type_only(self):
+        assert SantaCatarinaScraper.list_documents is BaseScraper.list_documents
+        scraper = _make_scraper(years=range(1946, 2026))
+        scraper.http.request.side_effect = [
+            make_mock_response(
+                _listing(_card("/ato-normativo/legislativo/1", "LEI Nº 1"))
+            ),
+            make_mock_response(_listing()),
+        ]
+        refs = [
+            ref
+            async for ref in scraper.search_refs(
+                Query(years=2024, type="Legislativo"), strict_native=True
+            )
+        ]
+        assert [ref["title"] for ref in refs] == ["LEI Nº 1"]
+        called_urls = [call.args[0] for call in scraper.http.request.await_args_list]
+        assert all("/legislativo?ano=2024" in url for url in called_urls)
+        assert not any("/executivo" in url for url in called_urls)
+
+        # Constitution is searchable by year 1989 with zero HTTP calls.
+        scraper.http.request.reset_mock()
+        const = [
+            ref
+            async for ref in scraper.search_refs(
+                Query(years=1989, type="Constituição Estadual"), strict_native=True
+            )
+        ]
+        assert len(const) == 1 and "52785" in const[0]["document_url"]
+        scraper.http.request.assert_not_awaited()
+
+    async def test_list_type_deduplicates_duplicate_hrefs_within_same_page(self):
         scraper = _make_scraper()
-        soup = BeautifulSoup("<html><body><p>Texto</p></body></html>", "html.parser")
-        scraper._fetch_soup_and_mhtml = AsyncMock(return_value=(soup, b"fake-mhtml"))
-        scraper._get_markdown = AsyncMock(return_value="short")
-        scraper._save_doc_error = AsyncMock()
-        result = await scraper._get_doc_data(self._make_doc())
-        assert result is None
-        scraper._save_doc_error.assert_called_once()
+        dup_cards = _card("/ato-normativo/legislativo/1", "LEI Nº 1") + _card(
+            "/ato-normativo/legislativo/1", "LEI Nº 1"
+        )
+        scraper.http.request.side_effect = [
+            make_mock_response(_listing(dup_cards)),
+            make_mock_response(_listing()),
+        ]
+        refs = [
+            ref async for ref in scraper.list_type(2024, "Legislativo", "legislativo")
+        ]
+        assert len(refs) == 1
 
-    @pytest.mark.asyncio
-    async def test_whitespace_markdown_returns_none(self):
-        scraper = _make_scraper()
-        soup = BeautifulSoup("<html><body><p>Texto</p></body></html>", "html.parser")
-        scraper._fetch_soup_and_mhtml = AsyncMock(return_value=(soup, b"fake-mhtml"))
-        scraper._get_markdown = AsyncMock(return_value="   \n\n   ")
-        scraper._save_doc_error = AsyncMock()
-        result = await scraper._get_doc_data(self._make_doc())
-        assert result is None
+    async def test_search_refs_supports_real_norm_types_with_branch_narrowing(self):
+        assert SantaCatarinaScraper.list_documents is BaseScraper.list_documents
+        scraper = _make_scraper(years=range(1946, 2026))
+        # Legislative norm type ("Lei") queries only /legislativo and excludes Lei Complementar.
+        leg_cards = _card(
+            "/ato-normativo/legislativo/1", "LEI Nº 15.805, de 13 de abril de 2024"
+        ) + _card(
+            "/ato-normativo/legislativo/2",
+            "LEI COMPLEMENTAR Nº 582, de 30 de novembro de 2024",
+        )
+        scraper.http.request.side_effect = [
+            make_mock_response(_listing(leg_cards)),
+            make_mock_response(_listing()),
+        ]
+        leis = [
+            ref
+            async for ref in scraper.search_refs(
+                Query(years=2024, type="Lei"), strict_native=True
+            )
+        ]
+        assert [ref["type"] for ref in leis] == ["Lei"]
+        assert [ref["title"] for ref in leis] == [
+            "LEI Nº 15.805, de 13 de abril de 2024"
+        ]
+        called_urls = [call.args[0] for call in scraper.http.request.await_args_list]
+        assert all("/legislativo?ano=2024" in url for url in called_urls)
 
-    @pytest.mark.asyncio
-    async def test_valid_markdown_returns_doc_with_fields(self):
-        scraper = _make_scraper()
-        soup = BeautifulSoup("<html><body><p>Texto</p></body></html>", "html.parser")
-        scraper._fetch_soup_and_mhtml = AsyncMock(return_value=(soup, b"fake-mhtml"))
-        valid_md = "# Lei 42/2023\n\n" + "Texto da lei. " * 30
-        scraper._get_markdown = AsyncMock(return_value=valid_md)
+        # Executive norm type ("Decreto") queries only /executivo and filters out Portaria.
+        scraper.http.request.reset_mock()
+        exec_cards = _card(
+            "/ato-normativo/executivo/10", "DEC-000952 08/05/2024"
+        ) + _card("/ato-normativo/executivo/11", "PRT-001365 21/08/2024")
+        scraper.http.request.side_effect = [
+            make_mock_response(_listing(exec_cards)),
+            make_mock_response(_listing()),
+        ]
+        decretos = [
+            ref
+            async for ref in scraper.search_refs(
+                Query(years=2024, type="Decreto"), strict_native=True
+            )
+        ]
+        assert [ref["type"] for ref in decretos] == ["Decreto"]
+        assert [ref["title"] for ref in decretos] == ["DEC-000952 08/05/2024"]
+        called_urls = [call.args[0] for call in scraper.http.request.await_args_list]
+        assert all("/executivo?ano=2024" in url for url in called_urls)
 
-        doc = self._make_doc(title="Lei 42/2023")
-        result = await scraper._get_doc_data(doc)
-        assert result is not None
-        assert result["text_markdown"] == valid_md.strip()
-        assert result["situation"] == "Não consta"
-        assert result["_content_extension"] == ".mhtml"
-        assert result["_raw_content"] == b"fake-mhtml"
+        # Unknown type returns early with 0 HTTP calls.
+        scraper.http.request.reset_mock()
+        unknown = [
+            ref
+            async for ref in scraper.search_refs(
+                Query(years=2024, type="TipoInexistente"), strict_native=True
+            )
+        ]
+        assert unknown == []
+        scraper.http.request.assert_not_awaited()
 
-    @pytest.mark.asyncio
-    async def test_norm_type_inferred_from_lei_prefix(self):
-        scraper = _make_scraper()
-        soup = BeautifulSoup("<html><body><p>Texto</p></body></html>", "html.parser")
-        scraper._fetch_soup_and_mhtml = AsyncMock(return_value=(soup, b"fake-mhtml"))
-        valid_md = "# Lei\n\n" + "Texto. " * 30
-        scraper._get_markdown = AsyncMock(return_value=valid_md)
-        doc = self._make_doc(title="LEI 42/2023")
-        result = await scraper._get_doc_data(doc)
-        assert result is not None
-        assert result["type"] == "Lei"
+    async def test_search_refs_routes_paginate_errors_to_on_error_and_resets_handler(
+        self,
+    ):
+        from urllib.parse import parse_qs, urlsplit
 
-    @pytest.mark.asyncio
-    async def test_norm_type_inferred_from_decreto_prefix(self):
-        scraper = _make_scraper()
-        soup = BeautifulSoup("<html><body><p>Texto</p></body></html>", "html.parser")
-        scraper._fetch_soup_and_mhtml = AsyncMock(return_value=(soup, b"fake-mhtml"))
-        valid_md = "# Decreto\n\n" + "Texto. " * 30
-        scraper._get_markdown = AsyncMock(return_value=valid_md)
-        doc = self._make_doc(title="DECRETO 10/2023")
-        result = await scraper._get_doc_data(doc)
-        assert result is not None
-        assert result["type"] == "Decreto"
+        from legisbr.core.http import HttpError
+        from legisbr.core.scraper import _search_error_handler
+        from legisbr.core.sink import ErrorRecord, NullSink
 
-    @pytest.mark.asyncio
-    async def test_norm_type_abbreviation_dec_expanded(self):
-        """DEC- abbreviation should map to 'Decreto'."""
-        scraper = _make_scraper()
-        soup = BeautifulSoup("<html><body><p>Texto</p></body></html>", "html.parser")
-        scraper._fetch_soup_and_mhtml = AsyncMock(return_value=(soup, b"fake-mhtml"))
-        valid_md = "# Decreto\n\n" + "Texto. " * 30
-        scraper._get_markdown = AsyncMock(return_value=valid_md)
-        doc = self._make_doc(title="DEC-123 de 2023")
-        result = await scraper._get_doc_data(doc)
-        assert result is not None
-        assert result["type"] == "Decreto"
+        store_errors: list[ErrorRecord] = []
+        search_errors: list[tuple[dict, Exception]] = []
+        scraper = _make_scraper(
+            years=range(1946, 2026),
+            workers=2,
+            store=NullSink(on_error=store_errors.append),
+        )
 
-    @pytest.mark.asyncio
-    async def test_norm_type_fallback_to_title_prefix(self):
-        """Titles with no known prefix fall back to the source title prefix."""
-        scraper = _make_scraper()
-        soup = BeautifulSoup("<html><body><p>Texto</p></body></html>", "html.parser")
-        scraper._fetch_soup_and_mhtml = AsyncMock(return_value=(soup, b"fake-mhtml"))
-        valid_md = "# Norma\n\n" + "Texto. " * 30
-        scraper._get_markdown = AsyncMock(return_value=valid_md)
-        doc = self._make_doc(title="Norma Especial 5/2023")
-        result = await scraper._get_doc_data(doc)
-        assert result is not None
-        assert result["type"] == "Norma Especial"
+        async def fake_request(url: str, **_kwargs: object):
+            page = int(parse_qs(urlsplit(url).query)["page"][0])
+            if page == 1:
+                # Include both a non-matching item (Lei Complementar) and a matching item (Lei)
+                # so the non-matching branch is exercised before paginating page 2+.
+                cards = _card(
+                    "/ato-normativo/legislativo/1",
+                    "LEI COMPLEMENTAR Nº 1, de 01 de janeiro de 2024",
+                ) + _card(
+                    "/ato-normativo/legislativo/2",
+                    "LEI Nº 10, de 02 de janeiro de 2024",
+                )
+                return make_mock_response(
+                    f"<html><body><p>Exibindo 1 - 50 de 150</p>{cards}{_FOOTER}</body></html>"
+                )
+            if page == 2:
+                raise HttpError(url, 503, "Service Unavailable")
+            cards = _card(
+                "/ato-normativo/legislativo/3",
+                "LEI Nº 30, de 03 de janeiro de 2024",
+            )
+            return make_mock_response(
+                f"<html><body><p>Exibindo 101 - 150 de 150</p>{cards}{_FOOTER}</body></html>"
+            )
+
+        scraper.http.request.side_effect = fake_request
+
+        refs: list[dict] = []
+        async for ref in scraper.search_refs(
+            Query(years=2024, type="Lei"),
+            strict_native=True,
+            on_error=lambda err_ref, exc: search_errors.append((err_ref, exc)),
+        ):
+            # ContextVar must be cleanly reset before yielding to caller.
+            assert _search_error_handler.get() is None
+            refs.append(ref)
+
+        assert _search_error_handler.get() is None
+        assert [r["title"] for r in refs] == [
+            "LEI Nº 10, de 02 de janeiro de 2024",
+            "LEI Nº 30, de 03 de janeiro de 2024",
+        ]
+        assert len(search_errors) == 1
+        assert search_errors[0][0] == {"title": "listing page 2"}
+        assert isinstance(search_errors[0][1], HttpError)
+        assert store_errors == []
+        assert scraper._result.errors == 0
+
+        # Early return via limit also leaves _search_error_handler cleanly reset.
+        limited = [
+            ref
+            async for ref in scraper.search_refs(
+                Query(years=2024, type="Lei", limit=1),
+                strict_native=True,
+                on_error=lambda err_ref, exc: search_errors.append((err_ref, exc)),
+            )
+        ]
+        assert len(limited) == 1
+        assert _search_error_handler.get() is None

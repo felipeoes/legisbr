@@ -1,37 +1,25 @@
-"""Tests for ICMBioScraper.
-
-Covers:
-- _build_query_payload — first page and pagination
-- _parse_dsr_rows — repeat bitmask, ValueDict resolution, epoch-ms dates
-- _classify_type — all type categories + tightened IN heuristic
-- _row_to_doc — valid and invalid rows, edge cases
-- _before_scrape — bucketing, skipped rows
-- _get_doc_data — already scraped, HTTP errors, missing div, empty markdown, happy path
-- _fetch_page — non-200 response, IC flag, RestartTokens
-- _scrape_year — no docs, has docs
-- Integration — live PowerBI API + DOU HTML pages (2026)
-"""
+"Parser and metadata regression tests for icmbio_scraper."
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import pytest
-from bs4 import BeautifulSoup
+from conftest import make_mock_json_response, make_mock_response, make_scraper
+from pdf_fixtures import make_digital_pdf
 
-from src.scraper.icmbio.scrape import (
+from legisbr.core.http import HttpError
+from legisbr.scrapers.environment.icmbio import (
     COLUMNS,
     DATASET_ID,
+    GOVBR_PORTARIAS_URL,
     MODEL_ID,
     PAGE_SIZE,
+    QUERY_URL,
     REPORT_ID,
     VISUAL_ID,
     ICMBioScraper,
 )
-
-# =========================================================================
-# _build_query_payload
-# =========================================================================
 
 
 class TestICMBioBuildQueryPayload:
@@ -41,7 +29,6 @@ class TestICMBioBuildQueryPayload:
             "SemanticQueryDataShapeCommand"
         ]["Binding"]
         window = binding["DataReduction"]["Primary"]["Window"]
-
         assert "RestartTokens" not in window
         assert window["Count"] == PAGE_SIZE
         assert payload["modelId"] == MODEL_ID
@@ -49,7 +36,6 @@ class TestICMBioBuildQueryPayload:
     def test_first_page_application_context(self):
         payload = ICMBioScraper._build_query_payload()
         ctx = payload["queries"][0]["ApplicationContext"]
-
         assert ctx["DatasetId"] == DATASET_ID
         assert ctx["Sources"][0]["ReportId"] == REPORT_ID
         assert ctx["Sources"][0]["VisualId"] == VISUAL_ID
@@ -61,7 +47,6 @@ class TestICMBioBuildQueryPayload:
             "SemanticQueryDataShapeCommand"
         ]["Binding"]
         window = binding["DataReduction"]["Primary"]["Window"]
-
         assert window["RestartTokens"] == tokens
 
     def test_select_has_all_columns(self):
@@ -69,18 +54,12 @@ class TestICMBioBuildQueryPayload:
         select = payload["queries"][0]["Query"]["Commands"][0][
             "SemanticQueryDataShapeCommand"
         ]["Query"]["Select"]
-
         col_names = [item["Column"]["Property"] for item in select]
         assert col_names == COLUMNS
 
     def test_version_field(self):
         payload = ICMBioScraper._build_query_payload()
         assert payload["version"] == "1.0.0"
-
-
-# =========================================================================
-# _parse_dsr_rows
-# =========================================================================
 
 
 class TestICMBioParseDsrRows:
@@ -113,7 +92,7 @@ class TestICMBioParseDsrRows:
                         "IN 1",
                         "Fauna",
                     ]
-                },
+                }
             ]
         )
         rows = ICMBioScraper._parse_dsr_rows(ds)
@@ -127,13 +106,11 @@ class TestICMBioParseDsrRows:
         assert r["assunto"] == "Fauna"
 
     def test_epoch_ms_converted_to_date_string(self):
-        # 1609459200000 ms = 2021-01-01 00:00:00 UTC
         ds = self._make_ds([{"C": ["em vigência", 1609459200000, "", "", "", "", ""]}])
         rows = ICMBioScraper._parse_dsr_rows(ds)
         assert rows[0]["publicacao"] == "01/01/2021"
 
     def test_repeat_bitmask_carries_previous_value(self):
-        # Row 0: all values set. Row 1: col 0 (condicao) repeats via R=1.
         ds = self._make_ds(
             [
                 {
@@ -161,12 +138,10 @@ class TestICMBioParseDsrRows:
             ]
         )
         rows = ICMBioScraper._parse_dsr_rows(ds)
-        assert rows[1]["condicao"] == "em vigência"  # repeated
+        assert rows[1]["condicao"] == "em vigência"
         assert rows[1]["ato"] == "IN 2"
 
     def test_value_dict_resolution(self):
-        # The schema row itself is processed as a data row (with no C → all empty).
-        # The actual data row is at index 1.
         schema_row = self._schema_row({0: "D0"})
         ds = self._make_ds(
             [
@@ -188,7 +163,6 @@ class TestICMBioParseDsrRows:
         rows = ICMBioScraper._parse_dsr_rows(
             ds, accumulated_dicts={"D0": ["revogado", "em vigência"]}
         )
-        # rows[0] is the schema row (all empty), rows[1] is the data row
         assert rows[1]["condicao"] == "em vigência"
 
     def test_value_dict_out_of_bounds_returns_empty(self):
@@ -207,14 +181,12 @@ class TestICMBioParseDsrRows:
                         "Fauna",
                     ]
                 },
-            ],
+            ]
         )
         rows = ICMBioScraper._parse_dsr_rows(ds, accumulated_dicts={"D0": ["revogado"]})
-        # rows[0] is the schema row (all empty), rows[1] is the data row
         assert rows[1]["condicao"] == ""
 
     def test_none_value_becomes_empty_string(self):
-        # Provide a row with fewer C values so some columns are None
         ds = self._make_ds([{"C": ["status"]}])
         rows = ICMBioScraper._parse_dsr_rows(ds)
         assert rows[0]["publicacao"] == ""
@@ -229,8 +201,6 @@ class TestICMBioParseDsrRows:
             ],
             value_dicts={"D0": ["em vigência", "revogado"]},
         )
-        # accumulated_dicts is empty → falls back to ds["ValueDicts"]
-        # rows[0] is the schema row (all empty), rows[1] is the data row
         rows = ICMBioScraper._parse_dsr_rows(ds, accumulated_dicts={})
         assert rows[1]["condicao"] == "em vigência"
 
@@ -243,16 +213,58 @@ class TestICMBioParseDsrRows:
             ],
             value_dicts={"D0": ["old_value"]},
         )
-        # accumulated contains more entries built across pages
-        # rows[0] is the schema row (all empty), rows[1] is the data row
         accumulated = {"D0": ["revogado", "em vigência com alteração"]}
         rows = ICMBioScraper._parse_dsr_rows(ds, accumulated_dicts=accumulated)
         assert rows[1]["condicao"] == "em vigência com alteração"
 
+    def test_null_bitmask_clears_previous_row_value(self):
+        ds = self._make_ds(
+            [
+                {
+                    "C": [
+                        "em vigência",
+                        1609459200000,
+                        "DOU 1",
+                        "Ementa 1",
+                        "https://in.gov.br/1",
+                        "IN 1",
+                        "Fauna",
+                    ]
+                },
+                {
+                    # Ø=1<<3 clears ementa (col 3), R=1<<0 repeats condicao (col 0)
+                    "C": [
+                        1617235200000,
+                        "DOU 2",
+                        "https://in.gov.br/2",
+                        "IN 2",
+                        "Flora",
+                    ],
+                    "R": 1,
+                    "Ø": 1 << 3,
+                },
+            ]
+        )
+        rows = ICMBioScraper._parse_dsr_rows(ds)
+        assert rows[1]["condicao"] == "em vigência"
+        assert rows[1]["ementa"] == ""
+        assert rows[1]["link_dou"] == "https://in.gov.br/2"
+        assert rows[1]["ato"] == "IN 2"
+        assert rows[1]["assunto"] == "Flora"
 
-# =========================================================================
-# _classify_type
-# =========================================================================
+    def test_value_dict_ignores_bool_and_negative_indices(self):
+        schema_row = self._schema_row({0: "D0"})
+        ds = self._make_ds(
+            [
+                schema_row,
+                {"C": [-1, 1609459200000, "", "", "https://in.gov.br/a", "IN 1", ""]},
+                {"C": [True, 1609459200000, "", "", "https://in.gov.br/b", "IN 2", ""]},
+            ],
+            value_dicts={"D0": ["revogado", "em vigência"]},
+        )
+        rows = ICMBioScraper._parse_dsr_rows(ds)
+        assert rows[1]["condicao"] == ""
+        assert rows[2]["condicao"] is True
 
 
 class TestICMBioClassifyType:
@@ -266,7 +278,6 @@ class TestICMBioClassifyType:
         assert ICMBioScraper._classify_type("IN 42, de 2024") == "Instrução Normativa"
 
     def test_in_without_digit_not_matched(self):
-        # "in texto" starts with "in " but has no digit — tightened heuristic
         assert (
             ICMBioScraper._classify_type("in texto sem número") != "Instrução Normativa"
         )
@@ -290,7 +301,6 @@ class TestICMBioClassifyType:
         )
 
     def test_in_digit_zero(self):
-        # "in 0" — numeric after "in " — should match
         assert ICMBioScraper._classify_type("in 0, de 2020") == "Instrução Normativa"
 
     def test_in_icmbio_prefix_maps_to_instrucao_normativa(self):
@@ -306,14 +316,9 @@ class TestICMBioClassifyType:
         )
 
 
-# =========================================================================
-# _row_to_doc
-# =========================================================================
-
-
 class TestICMBioRowToDoc:
     def _make_scraper(self):
-        scraper = object.__new__(ICMBioScraper)
+        scraper = make_scraper(ICMBioScraper)
         return scraper
 
     def _valid_row(self, **overrides):
@@ -393,137 +398,45 @@ class TestICMBioRowToDoc:
 
     def test_int_publicacao_does_not_crash(self):
         """Bug 4: if epoch-ms conversion fails, publicacao stays as int.
-        _row_to_doc must not raise AttributeError on int.strip()."""
+        _row_to_doc must return None instead of crashing or emitting a bogus year."""
         scraper = self._make_scraper()
-        # Before fix: int.strip() → AttributeError. After fix: str() conversion
-        # makes it parseable (though the year will be nonsensical).
         doc = scraper._row_to_doc(self._valid_row(publicacao=1609459200000))
-        # The key assertion: no AttributeError was raised
-        assert doc is not None or doc is None  # either outcome is fine, no crash
+        assert doc is None
 
+    @pytest.mark.parametrize("bad_date", ["2022", "01/01/1800", "01/01/2200"])
+    def test_rejects_dates_without_slash_or_out_of_range_year(self, bad_date):
+        scraper = self._make_scraper()
+        assert scraper._row_to_doc(self._valid_row(publicacao=bad_date)) is None
 
-# =========================================================================
-# _before_scrape
-# =========================================================================
-
-
-class TestICMBioBeforeScrape:
-    def _make_scraper(self, rows):
-        scraper = object.__new__(ICMBioScraper)
-        scraper.verbose = False
-        scraper._fetch_all_rows = AsyncMock(return_value=rows)
-        return scraper
-
-    def _valid_row(self, year_str="2022", link="https://www.in.gov.br/doc"):
-        return {
-            "condicao": "em vigência",
-            "publicacao": f"01/01/{year_str}",
-            "instrumento": "DOU 1",
-            "ementa": "Ementa",
-            "link_dou": link,
-            "ato": "Instrução Normativa Nº 1",
-            "assunto": "Fauna",
-        }
-
-    @pytest.mark.asyncio
-    async def test_all_valid_rows_bucketed(self):
-        rows = [
-            self._valid_row("2021"),
-            self._valid_row("2022"),
-            self._valid_row("2021"),
-        ]
-        scraper = self._make_scraper(rows)
-        await scraper._before_scrape()
-        assert 2021 in scraper._docs_by_year
-        assert 2022 in scraper._docs_by_year
-        assert len(scraper._docs_by_year[2021]) == 2
-        assert len(scraper._docs_by_year[2022]) == 1
-
-    @pytest.mark.asyncio
-    async def test_invalid_rows_skipped(self):
-        rows = [
-            self._valid_row("2022"),
-            self._valid_row("2022", link=""),  # no link → skipped
-            self._valid_row(
-                "2022", link="https://example.com/x"
-            ),  # wrong domain → skipped
-        ]
-        scraper = self._make_scraper(rows)
-        await scraper._before_scrape()
-        assert len(scraper._docs_by_year.get(2022, [])) == 1
-
-    @pytest.mark.asyncio
-    async def test_empty_rows_gives_empty_buckets(self):
-        scraper = self._make_scraper([])
-        await scraper._before_scrape()
-        assert scraper._docs_by_year == {}
-
-    @pytest.mark.asyncio
-    async def test_empty_rows_logs_warning(self):
-        """Bug 2: when PowerBI API returns no rows, a WARNING must be logged."""
-        from loguru import logger as _logger
-
-        scraper = self._make_scraper([])
-
-        messages = []
-        sink_id = _logger.add(lambda m: messages.append(str(m)), level="WARNING")
-        try:
-            await scraper._before_scrape()
-        finally:
-            _logger.remove(sink_id)
-
-        assert any("PowerBI API returned no rows" in m for m in messages)
-
-    @pytest.mark.asyncio
-    async def test_mixed_years_correct_bucketing(self):
-        rows = [
-            self._valid_row("2019"),
-            self._valid_row("2020"),
-            self._valid_row("2020"),
-            self._valid_row("2023"),
-        ]
-        scraper = self._make_scraper(rows)
-        await scraper._before_scrape()
-        assert len(scraper._docs_by_year[2019]) == 1
-        assert len(scraper._docs_by_year[2020]) == 2
-        assert len(scraper._docs_by_year[2023]) == 1
-
-
-# =========================================================================
-# _fetch_page
-# =========================================================================
+    @pytest.mark.parametrize(
+        "bad_link", ["javascript:in.gov.br/x", "ftp://in.gov.br/doc", "in.gov.br/doc"]
+    )
+    def test_rejects_non_http_dou_links(self, bad_link):
+        scraper = self._make_scraper()
+        assert scraper._row_to_doc(self._valid_row(link_dou=bad_link)) is None
 
 
 class TestICMBioFetchPage:
     def _make_scraper(self, response):
-        scraper = object.__new__(ICMBioScraper)
-        scraper.request_service = MagicMock()
-        scraper.request_service.make_request = AsyncMock(return_value=response)
+        scraper = make_scraper(ICMBioScraper)
+        scraper.http.request = AsyncMock(return_value=response)
         return scraper
 
     def _mock_response(self, status=200, body=None):
-        resp = MagicMock()
-        resp.status = status
-        resp.__bool__ = lambda self: True
+        import json
 
-        import json as _json
+        from legisbr.core.http import Response
 
-        async def _text(**kwargs):
-            return _json.dumps(body or {})
-
-        resp.text = _text
-        return resp
+        return Response("url", status, {}, json.dumps(body or {}).encode())
 
     @pytest.mark.asyncio
-    async def test_non_200_returns_none_and_is_complete(self):
-        failed = MagicMock()
-        failed.__bool__ = lambda self: False
-        failed.status = 503
-        scraper = self._make_scraper(failed)
-        ds, tokens, complete = await scraper._fetch_page()
-        assert ds is None
-        assert tokens is None
-        assert complete is True
+    async def test_http_failure_propagates(self):
+        from legisbr.core.http import HttpError
+
+        scraper = self._make_scraper(None)
+        scraper.http.request.side_effect = HttpError("url", 503, "unavailable")
+        with pytest.raises(HttpError):
+            await scraper._fetch_page()
 
     @pytest.mark.asyncio
     async def test_ic_true_means_complete(self):
@@ -531,16 +444,7 @@ class TestICMBioFetchPage:
             "results": [
                 {
                     "result": {
-                        "data": {
-                            "dsr": {
-                                "DS": [
-                                    {
-                                        "IC": True,
-                                        "PH": [{"DM0": []}],
-                                    }
-                                ]
-                            }
-                        }
+                        "data": {"dsr": {"DS": [{"IC": True, "PH": [{"DM0": []}]}]}}
                     }
                 }
             ]
@@ -579,528 +483,908 @@ class TestICMBioFetchPage:
         assert tokens == restart_tokens
 
     @pytest.mark.asyncio
-    async def test_invalid_json_returns_none(self):
-        """Bug 1: non-JSON response must not crash — returns (None, None, True)."""
-        resp = MagicMock()
-        resp.status = 200
-        resp.__bool__ = lambda self: True
+    async def test_invalid_json_raises(self):
+        from legisbr.core.http import Response
 
-        async def _text(**kwargs):
-            return "<html>Server Error</html>"
-
-        resp.text = _text
-        scraper = self._make_scraper(resp)
-        ds, tokens, complete = await scraper._fetch_page()
-        assert ds is None
-        assert tokens is None
-        assert complete is True
-
-    @pytest.mark.asyncio
-    async def test_none_intermediate_value_returns_none(self):
-        """Bug 5: None intermediate in DSR path must not crash — returns (None, None, True)."""
-        resp = self._mock_response(200, {"results": [{"result": {"data": None}}]})
-        scraper = self._make_scraper(resp)
-        ds, tokens, complete = await scraper._fetch_page()
-        assert ds is None
-        assert tokens is None
-        assert complete is True
-
-    @pytest.mark.asyncio
-    async def test_failed_request_reason_logged(self):
-        """Bug 3: FailedRequest.reason must appear in the log message."""
-        from loguru import logger as _logger
-
-        failed = MagicMock()
-        failed.__bool__ = lambda self: False
-        failed.reason = "HTTP 403 (failed after 5 attempts)"
-        failed.status = 403
-        scraper = self._make_scraper(failed)
-
-        messages = []
-        sink_id = _logger.add(lambda m: messages.append(str(m)), level="ERROR")
-        try:
+        scraper = self._make_scraper(
+            Response("url", 200, {}, b"<html>Server error</html>")
+        )
+        with pytest.raises(ValueError):
             await scraper._fetch_page()
-        finally:
-            _logger.remove(sink_id)
 
-        assert any("HTTP 403 (failed after 5 attempts)" in m for m in messages)
+    @pytest.mark.asyncio
+    async def test_invalid_response_structure_raises(self):
+        scraper = self._make_scraper(
+            self._mock_response(200, {"results": [{"result": {"data": None}}]})
+        )
+        with pytest.raises(TypeError):
+            await scraper._fetch_page()
 
     @pytest.mark.asyncio
     async def test_missing_ic_defaults_to_complete(self):
         body = {
-            "results": [
-                {
-                    "result": {
-                        "data": {
-                            "dsr": {
-                                "DS": [
-                                    {
-                                        "PH": [{"DM0": []}],
-                                        # no "IC" key
-                                    }
-                                ]
-                            }
-                        }
-                    }
-                }
-            ]
+            "results": [{"result": {"data": {"dsr": {"DS": [{"PH": [{"DM0": []}]}]}}}}]
         }
         scraper = self._make_scraper(self._mock_response(200, body))
         ds, tokens, complete = await scraper._fetch_page()
         assert complete is True
 
 
-# =========================================================================
-# _get_doc_data
-# =========================================================================
+def _ref(url: str) -> dict:
+    return {
+        "year": 2018,
+        "title": "Portaria 1039 de 29/11/2018",
+        "type": "Portaria",
+        "situation": "em vigência",
+        "document_url": url,
+    }
 
 
-class TestICMBioGetDocData:
-    def _make_scraper(self):
-        scraper = object.__new__(ICMBioScraper)
-        scraper.request_service = MagicMock()
-        scraper._scraped_keys = set()
-        scraper._is_already_scraped = MagicMock(return_value=False)
-        scraper._save_doc_result = AsyncMock(return_value=None)
-        scraper._save_doc_error = AsyncMock(return_value=None)
-        scraper._get_markdown = AsyncMock(return_value="# Converted markdown content")
-        scraper._clean_norm_soup = MagicMock(side_effect=lambda soup, **kwargs: soup)
-        scraper._wrap_html = MagicMock(
-            side_effect=lambda html: f"<html><body>{html}</body></html>"
-        )
-        return scraper
+_ARTICLE = (
+    '<html><body><div class="texto-dou"><p class="identifica">PORTARIA Nº 1.039</p>'
+    '<p class="ementa">Dispõe sobre algo.</p><p>Art. 1º Fica criado o conselho '
+    "consultivo da unidade de conservação federal.</p></div></body></html>"
+)
 
-    def _valid_doc_info(self):
-        return {
-            "year": 2022,
-            "title": "IN Nº 1",
-            "summary": "Ementa",
-            "type": "Instrução Normativa",
-            "document_url": "https://www.in.gov.br/web/dou/-/in-1",
-            "situation": "em vigência",
-            "subject": "Fauna",
-            "publication_info": "DOU 1",
-        }
 
-    def _make_response(self, status=200, html=""):
-        resp = MagicMock()
-        resp.status = status
-        resp.__bool__ = lambda self: True
+def _pdf() -> bytes:
+    return make_digital_pdf(
+        "Art. 1º Fica aprovado o plano de manejo da unidade de conservação. " * 20
+    )
 
-        async def _text(**kwargs):
-            return html
 
-        resp.text = _text
-        return resp
+class TestICMBioFetch:
+    async def test_dou_article_over_http_stores_html(self):
+        scraper = make_scraper(ICMBioScraper)
+        url = "https://www.in.gov.br/web/dou/-/portaria-n-1-039-de-29-de-novembro-de-2018-1"
+        scraper.http.request.side_effect = [make_mock_response(_ARTICLE)]
+        doc = await scraper.fetch(_ref(url))
+        assert doc.raw == _ARTICLE.encode()
+        assert doc.raw_ext == ".html"
+        assert "conselho consultivo" in doc.text_markdown
+        assert "PORTARIA Nº 1.039" not in doc.text_markdown
 
-    @pytest.mark.asyncio
-    async def test_already_scraped_returns_none(self):
-        scraper = self._make_scraper()
-        scraper._is_already_scraped = MagicMock(return_value=True)
-        result = await scraper._get_doc_data(self._valid_doc_info())
-        assert result is None
-        scraper.request_service.make_request.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_missing_document_url_saves_error_and_returns_none(self):
-        scraper = self._make_scraper()
-        doc = self._valid_doc_info()
-        doc["document_url"] = ""
-        result = await scraper._get_doc_data(doc)
-        assert result is None
-        scraper._save_doc_error.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_http_error_saves_error_and_returns_none(self):
-        scraper = self._make_scraper()
-        scraper._fetch_soup_and_mhtml = AsyncMock(
-            side_effect=Exception("HTTP 503 error")
-        )
-        result = await scraper._get_doc_data(self._valid_doc_info())
-        assert result is None
-        scraper._save_doc_error.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_div_texto_dou_not_found_saves_error(self):
-        scraper = self._make_scraper()
-        scraper._fetch_soup_and_mhtml = AsyncMock(
-            return_value=(
-                BeautifulSoup(
-                    "<html><body><p>No div here</p></body></html>", "html.parser"
-                ),
-                b"fake-mhtml",
+    async def test_legacy_asset_publisher_link_uses_article_slug(self):
+        """Azion blocks /materia/-/asset_publisher/ with 403; the same slug works under /web/dou/-/."""
+        scraper = make_scraper(ICMBioScraper)
+        scraper.http.request.side_effect = [make_mock_response(_ARTICLE)]
+        doc = await scraper.fetch(
+            _ref(
+                "https://www.in.gov.br/web/guest/materia/-/asset_publisher/Kujrw0TZC2Mb/content/id/47099695/do1-2018-10-25-portaria-conjunta-n-407-de-19-de-outubro-de-2018-47099425"
             )
         )
-        result = await scraper._get_doc_data(self._valid_doc_info())
-        assert result is None
-        scraper._save_doc_error.assert_awaited_once()
+        expected = "https://www.in.gov.br/web/dou/-/portaria-conjunta-n-407-de-19-de-outubro-de-2018-47099425"
+        assert scraper.http.request.call_args.args[0] == expected
+        assert doc.document_url == expected
 
-    @pytest.mark.asyncio
-    async def test_empty_markdown_saves_error(self):
-        scraper = self._make_scraper()
-        scraper._fetch_soup_and_mhtml = AsyncMock(
-            return_value=(
-                BeautifulSoup(
-                    '<html><body><div class="texto-dou"><p>content</p></div></body></html>',
-                    "html.parser",
-                ),
-                b"fake-mhtml",
-            )
+    async def test_old_page_viewer_follows_pdf_frame(self):
+        scraper = make_scraper(ICMBioScraper)
+        frameset = (
+            '<html><frameset><frame name="controlador" src="../visualiza/nav.jsp"/>'
+            '<frame name="visualizador" src="../../servlet/INPDFViewer?jornal=515&amp;'
+            'pagina=228&amp;data=30/11/2018&amp;captchafield=firstAccess"/></frameset></html>'
         )
-        scraper._get_markdown = AsyncMock(return_value="   ")
-        result = await scraper._get_doc_data(self._valid_doc_info())
-        assert result is None
-        scraper._save_doc_error.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_not_found_message_in_markdown_saves_error(self):
-        scraper = self._make_scraper()
-        scraper._fetch_soup_and_mhtml = AsyncMock(
-            return_value=(
-                BeautifulSoup(
-                    '<html><body><div class="texto-dou"><p>content</p></div></body></html>',
-                    "html.parser",
-                ),
-                b"fake-mhtml",
-            )
-        )
-        scraper._get_markdown = AsyncMock(
-            return_value="The requested URL was not found on this server."
-        )
-        result = await scraper._get_doc_data(self._valid_doc_info())
-        assert result is None
-        scraper._save_doc_error.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_happy_path_saves_and_returns_result(self):
-        scraper = self._make_scraper()
-        doc = self._valid_doc_info()
-        scraper._fetch_soup_and_mhtml = AsyncMock(
-            return_value=(
-                BeautifulSoup(
-                    '<html><body><div class="texto-dou"><p>Art. 1º Esta instrução normativa...</p></div></body></html>',
-                    "html.parser",
-                ),
-                b"fake-mhtml-content",
-            )
-        )
-        saved_result = {}
-
-        async def capture_save(result):
-            saved_result.update(result)
-
-        scraper._save_doc_result = capture_save
-
-        result = await scraper._get_doc_data(doc)
-        assert result is not None
-        assert "text_markdown" in result
-        assert result["text_markdown"] == "# Converted markdown content"
-        assert result["year"] == 2022
-        assert result["title"] == "IN Nº 1"
-        assert result["_raw_content"] == b"fake-mhtml-content"
-        assert result["_content_extension"] == ".mhtml"
-        assert (
-            scraper._get_markdown.await_args.kwargs["base_url"] == doc["document_url"]
-        )
-
-    @pytest.mark.asyncio
-    async def test_happy_path_clean_norm_soup_called(self):
-        scraper = self._make_scraper()
-        scraper._fetch_soup_and_mhtml = AsyncMock(
-            return_value=(
-                BeautifulSoup(
-                    '<html><body><div class="texto-dou"><p>Content here.</p></div></body></html>',
-                    "html.parser",
-                ),
-                b"fake-mhtml",
-            )
-        )
-        await scraper._get_doc_data(self._valid_doc_info())
-        scraper._clean_norm_soup.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_identifica_and_ementa_stripped_before_conversion(self):
-        """<p class="identifica"> and <p class="ementa"> must be removed before
-        markdown conversion so the title and summary are not duplicated in text_markdown."""
-        from bs4 import BeautifulSoup as BS
-
-        scraper = self._make_scraper()
-
-        markdown_calls = []
-
-        async def capture_markdown(*, html_content, base_url=None):
-            markdown_calls.append({"html_content": html_content, "base_url": base_url})
-            return "# Body content only"
-
-        scraper._get_markdown = capture_markdown
-        scraper._fetch_soup_and_mhtml = AsyncMock(
-            return_value=(
-                BeautifulSoup(
-                    '<html><body><div class="texto-dou">'
-                    '<p class="identifica">INSTRUÇÃO NORMATIVA ICMBio Nº 14</p>'
-                    '<p class="ementa">Altera a Instrução Normativa nº 16...</p>'
-                    '<p class="dou-paragraph">Art. 1º Esta instrução normativa...</p>'
-                    "</div></body></html>",
-                    "html.parser",
-                ),
-                b"fake-mhtml",
-            )
-        )
-
-        result = await scraper._get_doc_data(self._valid_doc_info())
-        assert result is not None
-        assert len(markdown_calls) == 1
-        converted_html = markdown_calls[0]["html_content"]
-        assert markdown_calls[0]["base_url"] == self._valid_doc_info()["document_url"]
-        soup = BS(converted_html, "html.parser")
-        # identifica and ementa must be absent
-        assert soup.find("p", class_="identifica") is None
-        assert soup.find("p", class_="ementa") is None
-        # body paragraph must be present
-        assert soup.find("p", class_="dou-paragraph") is not None
-
-
-# =========================================================================
-# _scrape_year
-# =========================================================================
-
-
-class TestICMBioScrapeYear:
-    def _make_scraper(self, docs_by_year=None):
-        scraper = object.__new__(ICMBioScraper)
-        scraper._docs_by_year = docs_by_year or {}
-        scraper.verbose = False
-        scraper._get_doc_data = AsyncMock(return_value=None)
-        scraper._gather_results = AsyncMock(return_value=[])
-        return scraper
-
-    @pytest.mark.asyncio
-    async def test_no_docs_returns_empty_list(self):
-        scraper = self._make_scraper({})
-        result = await scraper._scrape_year(2022)
-        assert result == []
-        scraper._gather_results.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_docs_present_calls_gather_results(self):
-        doc = {
-            "year": 2022,
-            "title": "IN 1",
-            "document_url": "https://www.in.gov.br/a",
-            "situation": "em vigência",
-            "type": "Instrução Normativa",
-        }
-        scraper = self._make_scraper({2022: [doc]})
-        fake_result = {**doc, "text_markdown": "# content"}
-        scraper._gather_results = AsyncMock(return_value=[fake_result])
-
-        result = await scraper._scrape_year(2022)
-
-        scraper._gather_results.assert_awaited_once()
-        assert len(result) == 1
-        assert result[0]["text_markdown"] == "# content"
-
-    @pytest.mark.asyncio
-    async def test_none_results_filtered_out(self):
-        docs = [
-            {
-                "year": 2022,
-                "title": "IN 1",
-                "document_url": "https://www.in.gov.br/a",
-                "situation": "em vigência",
-                "type": "Instrução Normativa",
-            },
-            {
-                "year": 2022,
-                "title": "IN 2",
-                "document_url": "https://www.in.gov.br/b",
-                "situation": "em vigência",
-                "type": "Instrução Normativa",
-            },
+        pdf = _pdf()
+        scraper.http.request.side_effect = [
+            make_mock_response(frameset),
+            make_mock_response(pdf, content_type="application/pdf"),
         ]
-        scraper = self._make_scraper({2022: docs})
-        # gather_results returns one valid and one None
-        scraper._gather_results = AsyncMock(
-            return_value=[
-                {**docs[0], "text_markdown": "content"},
+        doc = await scraper.fetch(
+            _ref(
+                "https://pesquisa.in.gov.br/imprensa/jsp/visualiza/index.jsp?data=30/11/2018&jornal=515&pagina=228"
+            )
+        )
+        pdf_url = "https://pesquisa.in.gov.br/imprensa/servlet/INPDFViewer?jornal=515&pagina=228&data=30/11/2018&captchafield=firstAccess"
+        assert scraper.http.request.call_args.args[0] == pdf_url
+        assert doc.document_url == pdf_url
+        assert (doc.raw, doc.raw_ext) == (pdf, ".pdf")
+        assert "plano de manejo" in doc.text_markdown
+
+    async def test_pdf_viewer_returning_html_raises(self):
+        scraper = make_scraper(ICMBioScraper)
+        scraper.http.request.side_effect = [
+            make_mock_response(
+                "<html><body>Digite o captcha para continuar o acesso ao documento solicitado.</body></html>"
+            )
+        ]
+        with pytest.raises(ValueError, match="PDF"):
+            await scraper.fetch(
+                _ref(
+                    "https://pesquisa.in.gov.br/imprensa/servlet/INPDFViewer?jornal=515&pagina=202&data=20/12/2018&captchafield=firstAccess"
+                )
+            )
+
+    async def test_page_without_dou_text_raises(self):
+        scraper = make_scraper(ICMBioScraper)
+        scraper.http.request.side_effect = [
+            make_mock_response("<html><body>Página</body></html>")
+        ]
+        with pytest.raises(ValueError, match="texto-dou"):
+            await scraper.fetch(_ref("https://www.in.gov.br/web/dou/-/x-1"))
+
+    def test_clean_dou_pdf_markdown_strips_headers_authenticity_and_icp_brasil(self):
+        raw_md = (
+            "### Seção 1\n\n"
+            "**PORTARIA Nº 1.039, DE 29 DE NOVEMBRO DE 2018**\n\n"
+            "Art. 7º Compete ao órgão:\n\n"
+            "VIII - implementar planos de comunicação;\n\n"
+            "Este documento pode ser verificado no endereço eletrônico\n\n"
+            "228 http://www.in.gov.br/autenticidade.html, pelo código 05152018113000228\n\n"
+            "ISSN 1677-7042\n\n"
+            "Nº 230, sexta-feira, 30 de novembro de 2018\n\n"
+            "IX - planejar e executar diagnósticos ambientais.\n\n"
+            "202 Documento assinado digitalmente conforme MP nº 2.200-2 de 24/08/2001, "
+            "que institui a Infraestrutura de Chaves Públicas Brasileira - ICP-Brasil.| 200.000 | 0 |\n"
+            "|---|---|\n"
+            "| 0 | 100 |"
+        )
+        cleaned = ICMBioScraper._clean_dou_pdf_markdown(raw_md)
+        assert "Seção 1" not in cleaned
+        assert "ISSN 1677-7042" not in cleaned
+        assert "autenticidade.html" not in cleaned
+        assert "ICP-Brasil" not in cleaned
+        assert "MP nº 2.200-2" not in cleaned
+        assert "PORTARIA Nº 1.039" in cleaned
+        assert "VIII - implementar" in cleaned
+        assert "IX - planejar" in cleaned
+        assert "\n| 200.000 | 0 |" in cleaned
+
+
+def _powerbi_body(rows: list[list[object]]) -> dict:
+    return {
+        "results": [
+            {
+                "result": {
+                    "data": {
+                        "dsr": {
+                            "DS": [
+                                {
+                                    "IC": True,
+                                    "PH": [{"DM0": [{"C": r} for r in rows]}],
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        ]
+    }
+
+
+def _epoch_ms(year: int, month: int = 12, day: int = 20) -> int:
+    from datetime import datetime, timezone
+
+    return int(datetime(year, month, day, tzinfo=timezone.utc).timestamp() * 1000)
+
+
+class TestICMBioNormKeyExtraction:
+    @pytest.mark.parametrize(
+        ("text", "default_year", "is_filename", "expected"),
+        [
+            (
+                "Portaria nº 1.148, de 19 de dezembro de 2018",
                 None,
+                False,
+                ("portaria", "1148", 2018),
+            ),
+            (
+                "Portaria ICMBio 1118 de 2018",
+                2018,
+                False,
+                ("portaria", "1118", 2018),
+            ),
+            (
+                "Portaria ICMBio nº1270, de 29 de dezembro de 2022 -",
+                2022,
+                False,
+                ("portaria", "1270", 2022),
+            ),
+            (
+                "portaria_1148_19_de_dezembro_2018",
+                2018,
+                True,
+                ("portaria", "1148", 2018),
+            ),
+            (
+                "portaria_nº_1163_27_dezembro_2018",
+                2018,
+                True,
+                ("portaria", "1163", 2018),
+            ),
+            (
+                "port_02",
+                2011,
+                True,
+                ("portaria", "2", 2011),
+            ),
+            (
+                "Resolução 489 de 26/10/2018",
+                2018,
+                False,
+                ("resolucao", "489", 2018),
+            ),
+            (
+                "Portaria Conjunta MMA/ICMBio/MTUR 407 de 2018",
+                2018,
+                False,
+                ("portaria_conjunta", "407", 2018),
+            ),
+            (
+                "Portaria MMA 256 de 2020",
+                2020,
+                False,
+                ("portaria_externa", "256", 2020),
+            ),
+            (
+                "IN ICMBio 7 de 26/12/2018",
+                2018,
+                False,
+                ("instrucao_normativa", "7", 2018),
+            ),
+        ],
+    )
+    def test_extract_norm_key_variants(self, text, default_year, is_filename, expected):
+        assert (
+            ICMBioScraper._extract_norm_key(
+                text, default_year=default_year, is_filename=is_filename
+            )
+            == expected
+        )
+
+    def test_resolucao_never_matches_portaria_key(self):
+        res_key = ICMBioScraper._extract_norm_key(
+            "Resolução 489 de 26/10/2018", default_year=2018
+        )
+        port_key = ICMBioScraper._extract_norm_key(
+            "Portaria nº 489, de 16 de maio de 2018", default_year=2018
+        )
+        assert res_key == ("resolucao", "489", 2018)
+        assert port_key == ("portaria", "489", 2018)
+        assert res_key != port_key
+
+    def test_date_day_is_never_mistaken_for_norm_number(self):
+        assert (
+            ICMBioScraper._extract_norm_key(
+                "Portaria de 07 de Janeiro", default_year=2011
+            )
+            is None
+        )
+        assert (
+            ICMBioScraper._extract_norm_key("Portaria 08 de Maio", default_year=2012)
+            is None
+        )
+
+    def test_extract_dou_slug_key(self):
+        assert ICMBioScraper._extract_dou_slug_key(
+            "https://www.in.gov.br/web/dou/-/portaria-n-1-148-de-19-de-dezembro-de-2018-56412868",
+            default_year=2018,
+        ) == ("portaria", "1148", 2018)
+        assert ICMBioScraper._extract_dou_slug_key(
+            "https://www.in.gov.br/materia/-/asset_publisher/Kujrw0TZC2Mb/content/id/47542644/"
+            "do1-2018-10-29-resolucao-n-489-de-26-de-outubro-de-2018-47542603",
+            default_year=2018,
+        ) == ("resolucao", "489", 2018)
+        assert (
+            ICMBioScraper._extract_dou_slug_key(
+                "https://pesquisa.in.gov.br/imprensa/servlet/INPDFViewer?jornal=515",
+                default_year=2018,
+            )
+            is None
+        )
+
+
+class TestICMBioGovBrArchive:
+    async def test_filters_dead_legacy_portal_links_and_merges_split_anchors(self):
+        scraper = make_scraper(ICMBioScraper, years=range(2018, 2019))
+        page_url = GOVBR_PORTARIAS_URL.format(year=2018)
+        html = """
+        <html><body>
+          <table>
+            <tr>
+              <td><a href="https://www.icmbio.gov.br/portal/images/stories/portaria_948_13_de_novembro_2018.pdf">948/2018</a></td>
+              <td>Portaria de 13 de novembro</td>
+              <td>Dead legacy link with www</td>
+            </tr>
+            <tr>
+              <td><a href="http://icmbio.gov.br/portal/images/stories/portaria_947_13_de_novembro_2018.pdf">947/2018</a></td>
+              <td>Portaria de 13 de novembro</td>
+              <td>Dead legacy link without www</td>
+            </tr>
+            <tr>
+              <td><a href="https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2018/portaria_1148_19_de_dezembro_2018.pdf">1148/2018</a></td>
+              <td>Portaria de 19 de dezembro</td>
+              <td>Aprova o Rol de Oportunidades de Visitação.</td>
+            </tr>
+            <tr>
+              <td><a href="https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2018/portaria_489_de_16_de_maio_de_2018.pdf">489/2018</a></td>
+              <td>Portaria de 16 de maio</td>
+              <td>Aprova o Plano de Manejo da RPPN Bico do Javaés.</td>
+            </tr>
+          </table>
+          <p>
+            <a href="https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2018/portaria1257.pdf">Portaria</a>
+            <a href="https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2018/portaria1257.pdf">Nº 1.257, de 27 de dezembro de 2018</a>
+            - Institui política interna.
+          </p>
+          <a href="https://www.gov.br/icmbio/pt-br/not-a-pdf">Ignore non-PDF</a>
+        </body></html>
+        """
+        scraper.http.request = AsyncMock(return_value=make_mock_response(html))
+
+        archive = await scraper._get_govbr_archive(2018)
+        # Cached on instance: second call does not trigger another HTTP request.
+        archive_cached = await scraper._get_govbr_archive(2018)
+        assert archive_cached is archive
+        scraper.http.request.assert_awaited_once_with(page_url, timeout=60)
+
+        assert ("portaria", "948", 2018) not in archive
+        assert ("portaria", "947", 2018) not in archive
+        assert set(archive.keys()) == {
+            ("portaria", "1148", 2018),
+            ("portaria", "489", 2018),
+            ("portaria", "1257", 2018),
+        }
+        assert archive[("portaria", "1148", 2018)].url.endswith(
+            "portaria_1148_19_de_dezembro_2018.pdf"
+        )
+        assert (
+            archive[("portaria", "1148", 2018)].summary
+            == "Aprova o Rol de Oportunidades de Visitação."
+        )
+        assert (
+            archive[("portaria", "1257", 2018)].summary == "Institui política interna."
+        )
+
+    async def test_404_cached_gracefully_and_out_of_range_years_skip_http(self):
+        scraper = make_scraper(ICMBioScraper, years=range(2024, 2027))
+        scraper.http.request = AsyncMock(
+            side_effect=HttpError(
+                GOVBR_PORTARIAS_URL.format(year=2024), 404, "Not Found"
+            )
+        )
+        assert await scraper._get_govbr_archive(2024) == {}
+        assert await scraper._get_govbr_archive(2024) == {}
+        assert scraper.http.request.await_count == 1
+        # Years outside 2011..2024 never hit gov.br
+        assert await scraper._get_govbr_archive(2025) == {}
+        assert await scraper._get_govbr_archive(2010) == {}
+        assert scraper.http.request.await_count == 1
+
+
+class TestICMBioGovBrIntegrationPipeline:
+    async def test_empty_link_recovery_fallback_attachment_and_zero_duplicate_supplement(
+        self,
+    ):
+        scraper = make_scraper(ICMBioScraper, years=range(2018, 2019))
+        govbr_2018_url = GOVBR_PORTARIAS_URL.format(year=2018)
+        pdf_1161 = "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2018/portaria_1161_26_de_dezembro_2018.pdf"
+        pdf_1148 = "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2018/portaria_1148_19_de_dezembro_2018.pdf"
+        pdf_489 = "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2018/portaria_489_de_16_de_maio_de_2018.pdf"
+        pdf_1177 = "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2018/portaria_1177_28dezembro2018.pdf"
+        dead_948 = "https://www.icmbio.gov.br/portal/images/stories/portaria_948_13_de_novembro_2018.pdf"
+
+        govbr_html = f"""
+        <html><body><table>
+          <tr><td><a href="{pdf_1177}">1177/2018</a></td><td>Portaria de 28 de dezembro</td><td>Altera Plano de Manejo.</td></tr>
+          <tr><td><a href="{pdf_1161}">1161/2018</a></td><td>Portaria de 26 de dezembro</td><td>Interpretação Ambiental.</td></tr>
+          <tr><td><a href="{pdf_1148}">1148/2018</a></td><td>Portaria de 19 de dezembro</td><td>Rol de Oportunidades.</td></tr>
+          <tr><td><a href="{dead_948}">948/2018</a></td><td>Portaria de 13 de novembro</td><td>Dead legacy link.</td></tr>
+          <tr><td><a href="{pdf_489}">489/2018</a></td><td>Portaria de 16 de maio</td><td>Plano de Manejo RPPN Bico do Javaés.</td></tr>
+        </table></body></html>
+        """
+        pbi_rows = [
+            # 1) Empty link_dou -> recovered from gov.br/icmbio
+            [
+                "em vigência",
+                _epoch_ms(2018, 12, 28),
+                "DOU 249",
+                "Ementa PowerBI 1161",
+                "",
+                "Portaria ICMBio 1161 de 2018",
+                "Uso Público",
+            ],
+            # 2) Valid link_dou with title typo 1118 -> DOU slug 1-148 matches pdf_1148!
+            [
+                "em vigência",
+                _epoch_ms(2018, 12, 21),
+                "DOU 245",
+                "Ementa Rol de Oportunidades",
+                "https://www.in.gov.br/web/dou/-/portaria-n-1-148-de-19-de-dezembro-de-2018-56412868",
+                "Portaria ICMBio 1118 de 2018",
+                "Visitação",
+            ],
+            # 3) Resolução 489/2018 with DOU link -> MUST NOT match Portaria 489/2018!
+            [
+                "em vigência",
+                _epoch_ms(2018, 10, 29),
+                "DOU 208",
+                "Resolução sobre fauna",
+                "https://www.in.gov.br/materia/-/asset_publisher/Kujrw0TZC2Mb/content/id/47542644/"
+                "do1-2018-10-29-resolucao-n-489-de-26-de-outubro-de-2018-47542603",
+                "Resolução 489 de 26/10/2018",
+                "Fauna",
+            ],
+            # 4) Resolução 489/2018 with EMPTY link_dou -> MUST NOT recover from Portaria 489/2018!
+            [
+                "em vigência",
+                _epoch_ms(2018, 10, 29),
+                "DOU 208",
+                "Resolução sem link",
+                "",
+                "Resolução 489 de 26/10/2018",
+                "Fauna",
+            ],
+            # 5) Portaria 948/2018 with EMPTY link_dou -> dead legacy portal link ignored, stays dropped
+            [
+                "em vigência",
+                _epoch_ms(2018, 11, 13),
+                "DOU 218",
+                "Ementa 948",
+                "",
+                "Portaria ICMBio 948 de 2018",
+                "Gestão",
+            ],
+        ]
+
+        async def fake_request(url, method="GET", **kwargs):
+            if url == QUERY_URL:
+                return make_mock_json_response(_powerbi_body(pbi_rows))
+            if url == govbr_2018_url:
+                return make_mock_response(govbr_html)
+            raise HttpError(url, 404, "Not Found")
+
+        scraper.http.request = AsyncMock(side_effect=fake_request)
+        refs = [ref async for ref in scraper.list_documents(None)]
+
+        # Expected 5 unique refs:
+        # - Recovered PowerBI 1161 (gov.br PDF, preserving PowerBI metadata)
+        # - PowerBI 1118/1148 (DOU URL + _govbr_pdf_url=pdf_1148)
+        # - PowerBI Resolução 489/2018 (DOU URL, NO _govbr_pdf_url!)
+        # - Supplemented gov.br-only Portaria 1177/2018
+        # - Supplemented gov.br-only Portaria 489/2018 (NOT suppressed by Resolução 489!)
+        assert len(refs) == 5
+
+        by_url = {r["document_url"]: r for r in refs}
+        assert len(by_url) == 5  # zero duplicate URLs
+
+        # 1) Empty-link recovery kept PowerBI metadata
+        rec_1161 = by_url[pdf_1161]
+        assert rec_1161["title"] == "Portaria ICMBio 1161 de 2018"
+        assert rec_1161["summary"] == "Ementa PowerBI 1161"
+        assert rec_1161["subject"] == "Uso Público"
+        assert rec_1161["situation"] == "em vigência"
+
+        # 2) Slug-number fallback attached to DOU ref (1118 -> slug 1148)
+        dou_1148 = by_url[
+            "https://www.in.gov.br/web/dou/-/portaria-n-1-148-de-19-de-dezembro-de-2018-56412868"
+        ]
+        assert dou_1148["_govbr_pdf_url"] == pdf_1148
+        # Zero duplicate: pdf_1148 is NOT also yielded as a separate supplement entry
+        assert pdf_1148 not in by_url
+
+        # 3) Resolução 489/2018 did NOT match Portaria 489/2018
+        res_489 = by_url[
+            "https://www.in.gov.br/materia/-/asset_publisher/Kujrw0TZC2Mb/content/id/47542644/"
+            "do1-2018-10-29-resolucao-n-489-de-26-de-outubro-de-2018-47542603"
+        ]
+        assert "_govbr_pdf_url" not in res_489
+
+        # 4) gov.br-only supplements include 1177/2018 AND Portaria 489/2018, never dead 948
+        assert pdf_1177 in by_url
+        assert by_url[pdf_1177]["type"] == "Portaria"
+        assert by_url[pdf_1177]["summary"] == "Altera Plano de Manejo."
+        assert pdf_489 in by_url
+        assert by_url[pdf_489]["type"] == "Portaria"
+        assert dead_948 not in by_url
+
+    async def test_powerbi_works_identically_when_govbr_returns_404(self):
+        scraper = make_scraper(ICMBioScraper, years=range(2018, 2019))
+        pbi_rows = [
+            [
+                "em vigência",
+                _epoch_ms(2018, 12, 27),
+                "DOU 248",
+                "Ementa 1162",
+                "https://www.in.gov.br/web/dou/-/portaria-n-1-162-de-27-de-dezembro-de-2018-57217777",
+                "Portaria 1162 de 27/12/2018",
+                "Gestão",
+            ]
+        ]
+
+        async def fake_request(url, method="GET", **kwargs):
+            if url == QUERY_URL:
+                return make_mock_json_response(_powerbi_body(pbi_rows))
+            raise HttpError(url, 404, "Not Found")
+
+        scraper.http.request = AsyncMock(side_effect=fake_request)
+        refs = [ref async for ref in scraper.list_documents(None)]
+        assert len(refs) == 1
+        assert refs[0]["title"] == "Portaria 1162 de 27/12/2018"
+        assert "_govbr_pdf_url" not in refs[0]
+
+    async def test_pre_powerbi_year_supplements_all_govbr_portarias(self):
+        scraper = make_scraper(ICMBioScraper, years=range(2011, 2012))
+        govbr_2011_url = GOVBR_PORTARIAS_URL.format(year=2011)
+        pdf_01 = "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2011/26011000.pdf"
+        pdf_02 = "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2011/port_02.pdf"
+        html_2011 = f"""
+        <html><body><table>
+          <tr><td><a href="{pdf_01}">Portaria de 07 de Janeiro</a></td><td>01/2011</td></tr>
+          <tr><td><a href="{pdf_02}">Portaria de 12 de Janeiro</a></td><td>02/2011</td></tr>
+        </table></body></html>
+        """
+
+        async def fake_request(url, method="GET", **kwargs):
+            if url == QUERY_URL:
+                return make_mock_json_response(_powerbi_body([]))
+            if url == govbr_2011_url:
+                return make_mock_response(html_2011)
+            raise HttpError(url, 404, "Not Found")
+
+        scraper.http.request = AsyncMock(side_effect=fake_request)
+        refs = [ref async for ref in scraper.list_documents(None)]
+        assert len(refs) == 2
+        assert {r["document_url"] for r in refs} == {pdf_01, pdf_02}
+        assert all(r["year"] == 2011 and r["type"] == "Portaria" for r in refs)
+        # Titles include distinct numbers so two portarias on the same day never collide
+        assert refs[0]["title"] != refs[1]["title"]
+
+    async def test_fetch_falls_back_to_govbr_pdf_on_dou_404_and_az_botm(self):
+        pdf = _pdf()
+        dou_url = "https://www.in.gov.br/web/dou/-/portaria-n-1-148-de-19-de-dezembro-de-2018-56412868"
+        fallback_url = "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2018/portaria_1148_19_de_dezembro_2018.pdf"
+        ref = {
+            **_ref(dou_url),
+            "title": "Portaria ICMBio 1118 de 2018",
+            "_govbr_pdf_url": fallback_url,
+        }
+
+        # 1) DOU returns HTTP 404 -> falls back to _govbr_pdf_url via fetch_pdf
+        scraper_404 = make_scraper(ICMBioScraper)
+        scraper_404.http.request = AsyncMock(
+            side_effect=[
+                HttpError(dou_url, 404, "Not Found"),
+                make_mock_response(pdf, content_type="application/pdf"),
             ]
         )
-        result = await scraper._scrape_year(2022)
-        assert len(result) == 1
+        doc_404 = await scraper_404.fetch(ref)
+        assert doc_404.document_url == fallback_url
+        assert (doc_404.raw, doc_404.raw_ext) == (pdf, ".pdf")
+        assert "plano de manejo" in doc_404.text_markdown
+        assert not any(k.startswith("_") for k in doc_404.model_dump())
 
-    @pytest.mark.asyncio
-    async def test_year_not_in_docs_by_year_returns_empty(self):
-        scraper = self._make_scraper(
-            {
-                2021: [
-                    {
-                        "year": 2021,
-                        "title": "X",
-                        "document_url": "https://in.gov.br/x",
-                        "situation": "em vigência",
-                        "type": "Portaria",
-                    }
-                ]
-            }
+        # 2) DOU returns Azion az_botm block HTML (missing div.texto-dou) -> falls back to _govbr_pdf_url
+        scraper_bot = make_scraper(ICMBioScraper)
+        scraper_bot.http.request = AsyncMock(
+            side_effect=[
+                make_mock_response(
+                    "<html><body><div id='az_botm'>404</div></body></html>"
+                ),
+                make_mock_response(pdf, content_type="application/pdf"),
+            ]
         )
-        result = await scraper._scrape_year(2099)
-        assert result == []
+        doc_bot = await scraper_bot.fetch(ref)
+        assert doc_bot.document_url == fallback_url
+        assert (doc_bot.raw, doc_bot.raw_ext) == (pdf, ".pdf")
+        assert "plano de manejo" in doc_bot.text_markdown
 
+        # 3) DOU succeeds -> fallback PDF is never fetched and _govbr_pdf_url is stripped
+        scraper_ok = make_scraper(ICMBioScraper)
+        scraper_ok.http.request = AsyncMock(side_effect=[make_mock_response(_ARTICLE)])
+        doc_ok = await scraper_ok.fetch(ref)
+        assert doc_ok.document_url == dou_url
+        assert doc_ok.raw_ext == ".html"
+        assert scraper_ok.http.request.await_count == 1
+        assert not any(k.startswith("_") for k in doc_ok.model_dump())
 
-# =========================================================================
-# Integration — live PowerBI API + DOU HTML pages
-# =========================================================================
+    async def test_fetch_direct_govbr_pdf_ref(self):
+        scraper = make_scraper(ICMBioScraper)
+        pdf = _pdf()
+        pdf_url = "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2018/portaria_1161_26_de_dezembro_2018.pdf"
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_response(pdf, content_type="application/pdf")
+        )
+        doc = await scraper.fetch(_ref(pdf_url))
+        assert doc.document_url == pdf_url
+        assert (doc.raw, doc.raw_ext) == (pdf, ".pdf")
+        assert "plano de manejo" in doc.text_markdown
 
-# Mirrors the pattern used in test_camara_dep_scraper.py:
-#   - Inline tempfile.TemporaryDirectory() — no shared fixtures
-#   - Hits live endpoints; mark with @pytest.mark.integration to allow
-#     easy selective skipping: uv run pytest -m "not integration"
+    async def test_anexo_does_not_hijack_portaria_and_ghost_anchor_is_ignored(self):
+        scraper = make_scraper(ICMBioScraper, years=range(2020, 2021))
+        anexo_url = "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2020/anexo_1_portaria_895_23set2020.pdf"
+        main_url = "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2020/portaria_895_23set2020.pdf"
+        ghost_url = "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2020/ghost.pdf"
+        real_row_url = "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2020/arie-port.pdf"
+        html = f"""
+        <html><body><table>
+          <tr><td><a href="{anexo_url}">Anexo I</a></td><td>Portaria de 23 de setembro</td></tr>
+          <tr><td><a href="{main_url}">895/2020</a></td><td>Portaria de 23 de setembro</td><td>Acordo de Gestão.</td></tr>
+          <tr><td><a href="{real_row_url}">Portaria de 05 de Janeiro</a><a href="{ghost_url}"></a></td><td>03/2020</td></tr>
+        </table></body></html>
+        """
+        scraper.http.request = AsyncMock(return_value=make_mock_response(html))
+        archive = await scraper._get_govbr_archive(2020)
+        assert archive[("portaria", "895", 2020)].url == main_url
+        assert archive[("portaria", "3", 2020)].url == real_row_url
+
+    async def test_portaria_conjunta_and_mma_do_not_match_icmbio_portaria(self):
+        scraper = make_scraper(ICMBioScraper, years=range(2020, 2021))
+        govbr_2020_url = GOVBR_PORTARIAS_URL.format(year=2020)
+        pdf_256 = "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2020/portaria_256_1abr2020.pdf"
+        pdf_407 = "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2020/portaria_407_10abr2020.pdf"
+        html_2020 = f"""
+        <html><body><table>
+          <tr><td><a href="{pdf_256}">256/2020</a></td><td>Portaria de 1 de abril</td></tr>
+          <tr><td><a href="{pdf_407}">407/2020</a></td><td>Portaria de 10 de abril</td></tr>
+        </table></body></html>
+        """
+        pbi_rows = [
+            # Portaria MMA whose DOU slug omits "MMA" -> MUST NOT attach ICMBio Portaria 256!
+            [
+                "em vigência",
+                _epoch_ms(2020, 6, 10),
+                "DOU 110",
+                "Ementa MMA",
+                "https://www.in.gov.br/en/web/dou/-/portaria-n-256-de-10-de-junho-de-2020-261279220",
+                "Portaria MMA 256 de 2020",
+                "Gestão",
+            ],
+            # Portaria Conjunta -> MUST NOT attach plain ICMBio Portaria 407!
+            [
+                "em vigência",
+                _epoch_ms(2020, 10, 25),
+                "DOU 205",
+                "Ementa Conjunta",
+                "https://www.in.gov.br/web/dou/-/portaria-conjunta-n-407-de-19-de-outubro-de-2020-47099425",
+                "Portaria Conjunta MMA/ICMBio 407 de 2020",
+                "Gestão",
+            ],
+        ]
+
+        async def fake_request(url, method="GET", **kwargs):
+            if url == QUERY_URL:
+                return make_mock_json_response(_powerbi_body(pbi_rows))
+            if url == govbr_2020_url:
+                return make_mock_response(html_2020)
+            raise HttpError(url, 404, "Not Found")
+
+        scraper.http.request = AsyncMock(side_effect=fake_request)
+        refs = [ref async for ref in scraper.list_documents(None)]
+        by_url = {r["document_url"]: r for r in refs}
+        assert (
+            "_govbr_pdf_url"
+            not in by_url[
+                "https://www.in.gov.br/en/web/dou/-/portaria-n-256-de-10-de-junho-de-2020-261279220"
+            ]
+        )
+        assert (
+            "_govbr_pdf_url"
+            not in by_url[
+                "https://www.in.gov.br/web/dou/-/portaria-conjunta-n-407-de-19-de-outubro-de-2020-47099425"
+            ]
+        )
+        # Both ICMBio Portarias 256 and 407 are still supplemented cleanly!
+        assert pdf_256 in by_url
+        assert pdf_407 in by_url
+
+    async def test_cloned_year_pages_deduplicate_and_post_2024_skips_govbr(self):
+        # Cloned portarias-2024 listing 2023 PDFs yields zero duplicates across 2023..2024
+        scraper = make_scraper(ICMBioScraper, years=range(2023, 2025))
+        pdf_231 = "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2023/arquivos/Portaria_ICMBio_n__231__de_23_de_janeiro_de_2023.pdf"
+        cloned_html = f'<html><body><p><a href="{pdf_231}">Portaria nº 231, de 23 de janeiro de 2023</a></p></body></html>'
+
+        async def fake_request(url, method="GET", **kwargs):
+            if url == QUERY_URL:
+                return make_mock_json_response(_powerbi_body([]))
+            return make_mock_response(cloned_html)
+
+        scraper.http.request = AsyncMock(side_effect=fake_request)
+        refs = [ref async for ref in scraper.list_documents(None)]
+        assert len(refs) == 1
+        assert refs[0]["year"] == 2023
+        assert refs[0]["document_url"] == pdf_231
+
+        # Requesting only 2025 makes zero gov.br HTTP requests
+        scraper_2025 = make_scraper(ICMBioScraper, years=range(2025, 2026))
+        pbi_2025 = [
+            [
+                "em vigência",
+                _epoch_ms(2025, 5, 1),
+                "DOU 80",
+                "Ementa 2025",
+                "https://www.in.gov.br/web/dou/-/portaria-n-10-de-1-de-maio-de-2025-12345",
+                "Portaria ICMBio 10 de 2025",
+                "Gestão",
+            ]
+        ]
+        scraper_2025.http.request = AsyncMock(
+            return_value=make_mock_json_response(_powerbi_body(pbi_2025))
+        )
+        refs_2025 = [ref async for ref in scraper_2025.list_documents(None)]
+        assert len(refs_2025) == 1
+        scraper_2025.http.request.assert_awaited_once()
+
+    async def test_govbr_503_degrades_gracefully_caches_and_isolates_search_errors(
+        self,
+    ):
+        from legisbr.core.query import Query
+        from legisbr.core.store import Store
+
+        govbr_2015_url = GOVBR_PORTARIAS_URL.format(year=2015)
+        govbr_2016_url = GOVBR_PORTARIAS_URL.format(year=2016)
+        pdf_2016 = "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2016/portaria_55_10_maio_2016.pdf"
+        html_2016 = f'<html><body><table><tr><td><a href="{pdf_2016}">55/2016</a></td><td>Portaria de 10 de maio</td><td>Suplemento 2016.</td></tr></table></body></html>'
+        dou_2015_a = (
+            "https://www.in.gov.br/web/dou/-/portaria-n-10-de-10-de-marco-de-2015-1"
+        )
+        dou_2015_b = (
+            "https://www.in.gov.br/web/dou/-/portaria-n-11-de-11-de-marco-de-2015-2"
+        )
+        dou_2016 = (
+            "https://www.in.gov.br/web/dou/-/portaria-n-20-de-20-de-abril-de-2016-3"
+        )
+        pbi_rows = [
+            [
+                "em vigência",
+                _epoch_ms(2015, 3, 10),
+                "DOU 46",
+                "Ementa 2015 A",
+                dou_2015_a,
+                "Portaria ICMBio 10 de 2015",
+                "Gestão",
+            ],
+            [
+                "em vigência",
+                _epoch_ms(2015, 3, 11),
+                "DOU 47",
+                "Ementa 2015 B",
+                dou_2015_b,
+                "Portaria ICMBio 11 de 2015",
+                "Gestão",
+            ],
+            [
+                "em vigência",
+                _epoch_ms(2016, 4, 20),
+                "DOU 75",
+                "Ementa 2016",
+                dou_2016,
+                "Portaria ICMBio 20 de 2016",
+                "Gestão",
+            ],
+        ]
+
+        # 1) Normal listing: 503 on portarias-2015 is reported once per pass without
+        #    permanently poisoning _govbr_archives, and all 2015/2016 PowerBI/DOU norms
+        #    + 2016 gov.br supplement still yield.
+        govbr_2015_hits = 0
+        fail_2015 = True
+        pdf_2015 = "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2015/portaria_99_15_marco_2015.pdf"
+        html_2015 = f'<html><body><table><tr><td><a href="{pdf_2015}">99/2015</a></td><td>Portaria de 15 de março</td><td>Suplemento 2015.</td></tr></table></body></html>'
+
+        async def fake_request(url, method="GET", **kwargs):
+            nonlocal govbr_2015_hits
+            if url == QUERY_URL:
+                return make_mock_json_response(_powerbi_body(pbi_rows))
+            if url == govbr_2015_url:
+                govbr_2015_hits += 1
+                if fail_2015:
+                    raise HttpError(url, 503, "Service Unavailable")
+                return make_mock_response(html_2015)
+            if url == govbr_2016_url:
+                return make_mock_response(html_2016)
+            raise HttpError(url, 404, "Not Found")
+
+        store = Store(":memory:", save_raw=False)
+        scraper = make_scraper(ICMBioScraper, store=store, years=range(2015, 2017))
+        scraper.http.request = AsyncMock(side_effect=fake_request)
+        async with store:
+            refs = [ref async for ref in scraper.list_documents(None)]
+            assert govbr_2015_hits == 1
+            assert 2015 not in scraper._govbr_archives
+            assert scraper._result.errors == 1
+            assert {r["document_url"] for r in refs} == {
+                dou_2015_a,
+                dou_2015_b,
+                dou_2016,
+                pdf_2016,
+            }
+            cur = store.connection.execute("SELECT year, url FROM errors")
+            assert [tuple(row) for row in cur.fetchall()] == [(2015, govbr_2015_url)]
+
+            # Subsequent call recovers once the transient 503 clears.
+            fail_2015 = False
+            refs_retry = [ref async for ref in scraper.list_documents(None)]
+            assert govbr_2015_hits == 2
+            assert 2015 in scraper._govbr_archives
+            assert pdf_2015 in {r["document_url"] for r in refs_retry}
+
+            # HTTP 404 IS permanently cached as {} so absent years are not re-fetched.
+            assert await scraper._get_govbr_archive(2014) == {}
+            assert scraper._govbr_archives[2014] == {}
+
+        # 2) search_refs(): 503 routes to on_error without polluting self.store!
+        fail_2015 = True
+        govbr_2015_hits = 0
+        search_store = Store(":memory:", save_raw=False)
+        search_scraper = make_scraper(
+            ICMBioScraper, store=search_store, years=range(2015, 2017)
+        )
+        search_scraper.http.request = AsyncMock(side_effect=fake_request)
+        search_errors: list[tuple[dict, Exception]] = []
+        async with search_store:
+            found = [
+                ref
+                async for ref in search_scraper.search_refs(
+                    Query(years=range(2015, 2017)),
+                    on_error=lambda r, exc: search_errors.append((r, exc)),
+                )
+            ]
+            assert govbr_2015_hits == 1
+            assert len(search_errors) == 1
+            assert search_errors[0][0] == {"year": 2015, "document_url": govbr_2015_url}
+            assert isinstance(search_errors[0][1], HttpError)
+            assert {r["document_url"] for r in found} == {
+                dou_2015_a,
+                dou_2015_b,
+                dou_2016,
+                pdf_2016,
+            }
+            assert search_scraper._result.errors == 0
+            assert (
+                search_store.connection.execute(
+                    "SELECT COUNT(*) FROM errors"
+                ).fetchone()[0]
+                == 0
+            )
+
+    async def test_search_refs_only_fetches_requested_govbr_archive_years(self):
+        from legisbr.core.query import Query
+
+        requested_urls: list[str] = []
+        govbr_2020_url = GOVBR_PORTARIAS_URL.format(year=2020)
+        pdf_2020 = "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2020/portaria_77_10_maio_2020.pdf"
+        html_2020 = f'<html><body><table><tr><td><a href="{pdf_2020}">77/2020</a></td><td>Portaria de 10 de maio</td><td>Suplemento 2020.</td></tr></table></body></html>'
+        dou_2024 = (
+            "https://www.in.gov.br/web/dou/-/portaria-n-10-de-10-de-marco-de-2024-1"
+        )
+        dou_2020 = (
+            "https://www.in.gov.br/web/dou/-/portaria-n-20-de-20-de-abril-de-2020-2"
+        )
+        pbi_rows = [
+            [
+                "em vigência",
+                _epoch_ms(2024, 3, 10),
+                "DOU 46",
+                "Ementa 2024",
+                dou_2024,
+                "Portaria ICMBio 10 de 2024",
+                "Gestão",
+            ],
+            [
+                "em vigência",
+                _epoch_ms(2020, 4, 20),
+                "DOU 75",
+                "Ementa 2020",
+                dou_2020,
+                "Portaria ICMBio 20 de 2020",
+                "Gestão",
+            ],
+        ]
+
+        async def fake_request(url, method="GET", **kwargs):
+            requested_urls.append(url)
+            if url == QUERY_URL:
+                return make_mock_json_response(_powerbi_body(pbi_rows))
+            if url == govbr_2020_url:
+                return make_mock_response(html_2020)
+            raise AssertionError(f"Unexpected gov.br fetch for unrelated year: {url}")
+
+        scraper = make_scraper(ICMBioScraper, years=range(2011, 2026))
+        scraper.http.request = AsyncMock(side_effect=fake_request)
+        refs = [ref async for ref in scraper.search_refs(Query(years=2020))]
+        assert {r["document_url"] for r in refs} == {dou_2020, pdf_2020}
+        assert requested_urls == [QUERY_URL, govbr_2020_url]
+
 
 INTEGRATION_YEAR = 2026
-# Known lower-bound for 2026 docs (confirmed via live API run on 2026-03-06).
-# Using a conservative floor so the test is not brittle against new docs.
 EXPECTED_MIN_DOCS_2026 = 30
-
-
-@pytest.mark.integration
-class TestICMBioIntegration:
-    """Live integration tests — hit the real PowerBI API and DOU pages.
-
-    These tests require a live network connection and may take several minutes
-    because the PowerBI API returns ~1 000 rows across 3 paginated requests.
-
-    Run with:
-        uv run pytest tests/test_icmbio_scraper.py::TestICMBioIntegration -v -s
-    Skip with:
-        uv run pytest -m "not integration"
-    """
-
-    @pytest.mark.asyncio
-    async def test_fetch_all_rows_returns_minimum_count(
-        self, integration_scraper_factory
-    ):
-        """_fetch_all_rows must return at least EXPECTED_MIN_DOCS_2026 rows total
-        (across all years) from the live PowerBI API."""
-        async with integration_scraper_factory(
-            ICMBioScraper,
-            year_start=INTEGRATION_YEAR,
-            year_end=INTEGRATION_YEAR,
-            verbose=True,
-            rps=5,
-        ) as scraper:
-            all_rows = await scraper._fetch_all_rows()
-            print(f"\nTotal rows from PowerBI API: {len(all_rows)}")
-            assert len(all_rows) > 0, "PowerBI API returned no rows"
-            # The full dataset always has hundreds of records
-            assert len(all_rows) >= 100, (
-                f"Expected ≥100 rows from API, got {len(all_rows)}"
-            )
-
-    @pytest.mark.asyncio
-    async def test_before_scrape_buckets_2026(self, integration_scraper_factory):
-        """_before_scrape must populate _docs_by_year[2026] with at least
-        EXPECTED_MIN_DOCS_2026 valid documents."""
-        async with integration_scraper_factory(
-            ICMBioScraper,
-            year_start=INTEGRATION_YEAR,
-            year_end=INTEGRATION_YEAR,
-            verbose=True,
-            rps=5,
-        ) as scraper:
-            await scraper._before_scrape()
-            docs_2026 = scraper._docs_by_year.get(INTEGRATION_YEAR, [])
-            print(f"\nDocs bucketed for {INTEGRATION_YEAR}: {len(docs_2026)}")
-            assert len(docs_2026) >= EXPECTED_MIN_DOCS_2026, (
-                f"Expected ≥{EXPECTED_MIN_DOCS_2026} docs for {INTEGRATION_YEAR}, "
-                f"got {len(docs_2026)}"
-            )
-
-    @pytest.mark.asyncio
-    async def test_before_scrape_all_docs_have_in_gov_br_url(
-        self, integration_scraper_factory
-    ):
-        """Every document produced by _before_scrape must have an in.gov.br URL."""
-        async with integration_scraper_factory(
-            ICMBioScraper,
-            year_start=INTEGRATION_YEAR,
-            year_end=INTEGRATION_YEAR,
-            verbose=True,
-            rps=5,
-        ) as scraper:
-            await scraper._before_scrape()
-            all_docs = [doc for docs in scraper._docs_by_year.values() for doc in docs]
-            bad = [d for d in all_docs if "in.gov.br" not in d.get("document_url", "")]
-            assert bad == [], (
-                f"{len(bad)} docs have non-in.gov.br URLs: "
-                f"{[d['document_url'] for d in bad[:3]]}"
-            )
-
-    @pytest.mark.asyncio
-    async def test_scrape_year_2026_returns_results_with_markdown(
-        self, integration_scraper_factory
-    ):
-        """Scraping year 2026 end-to-end must yield documents with non-empty
-        text_markdown that does not contain the raw identifica/ementa classes."""
-        import json
-
-        async with integration_scraper_factory(
-            ICMBioScraper,
-            year_start=INTEGRATION_YEAR,
-            year_end=INTEGRATION_YEAR,
-            verbose=True,
-            rps=5,
-        ) as scraper:
-            # Pre-fetch API data (normally called by the run() orchestrator)
-            await scraper._before_scrape()
-            results = await scraper._scrape_year(INTEGRATION_YEAR)
-
-            print(f"\n_scrape_year({INTEGRATION_YEAR}) returned {len(results)} results")
-            assert len(results) >= 1, (
-                f"Expected at least 1 result for {INTEGRATION_YEAR}"
-            )
-
-            # Verify text_markdown is populated and non-trivial
-            for doc in results:
-                assert doc.get("text_markdown"), (
-                    f"Empty text_markdown for {doc.get('title', '?')}"
-                )
-
-            # Spot-check: identifica/ementa classes must NOT appear in
-            # any text_markdown (they would indicate the duplication bug)
-            duplicated = [
-                doc
-                for doc in results
-                if 'class="identifica"' in doc.get("text_markdown", "")
-                or 'class="ementa"' in doc.get("text_markdown", "")
-            ]
-            assert duplicated == [], (
-                f"{len(duplicated)} docs still contain identifica/ementa markup "
-                f"in text_markdown: {[d.get('title') for d in duplicated[:3]]}"
-            )
-
-            # Verify the saved shard files exist and contain the documents
-            save_dir = scraper.docs_save_dir
-            shard_files = list(save_dir.rglob("chunk_*.json"))
-            print(f"Shard files written: {len(shard_files)}")
-            assert shard_files, "No chunk_*.json shard files written to save dir"
-
-            saved_docs = []
-            for sf in shard_files:
-                content = json.loads(sf.read_text(encoding="utf-8"))
-                docs = (
-                    content
-                    if isinstance(content, list)
-                    else content.get("documents", [])
-                )
-                saved_docs.extend(docs)
-
-            print(f"Total saved docs on disk: {len(saved_docs)}")
-            assert len(saved_docs) >= 1, "No documents persisted to disk"
-
-            # Every saved doc must have year == INTEGRATION_YEAR
-            wrong_year = [d for d in saved_docs if d.get("year") != INTEGRATION_YEAR]
-            assert wrong_year == [], (
-                f"{len(wrong_year)} saved docs have wrong year: "
-                f"{[d.get('year') for d in wrong_year[:3]]}"
-            )

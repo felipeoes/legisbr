@@ -1,61 +1,32 @@
-"""Tests for MTAlmtScraper (Mato Grosso).
+"Parser and metadata regression tests for mato_grosso_scraper."
 
-Covers:
-- TYPES constant: 7 types, all integer IDs
-- HISTORIC_TYPES: 8 historic types with string url_suffix IDs
-- SITUATIONS constant: empty dict (situations come from API)
-- Class docstring accessible (__doc__ is not None)
-- BeautifulSoup `string=` (not deprecated `text=`) used for strong tag lookups
-- _build_search_url: regular vs historic, correct params, no shared state mutation
-- _get_total_norms: empty soup returns 0, regex extracts count correctly
-- _extract_docs_from_soup: extracts type from title, skips items with < 2 links
-- _get_docs_links: thin wrapper — happy-path returns docs, failed soup returns []
-- _get_doc_data: resume skip, ficha error, compilado error, no turbo-frame, invalid markdown
-  → error + None; valid → correct shape with .html extension
+from __future__ import annotations
 
-Run with:
-    .venv/bin/pytest tests/test_mato_grosso_scraper.py -v
-"""
-
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import pytest
-from base_tests import ScraperClassTests, SituationsConstantTests, TypesConstantTests
 from bs4 import BeautifulSoup
-from conftest import assert_resume_skips, make_base_scraper
-
-from src.scraper.state_legislation.mato_grosso import (
-    HISTORIC_TYPES,
-    SITUATIONS,
-    TYPES,
-    MTAlmtScraper,
+from conftest import make_mock_response, make_scraper
+from parser_assertions import (
+    ScraperClassTests,
+    SituationsConstantTests,
+    TypesConstantTests,
 )
 
-# ---------------------------------------------------------------------------
-# Factory helper
-# ---------------------------------------------------------------------------
+from legisbr.scrapers.states.mt import HISTORIC_TYPES, SITUATIONS, TYPES, MTAlmtScraper
 
 
 def _make_scraper(**kwargs) -> MTAlmtScraper:
-    """Instantiate MTAlmtScraper bypassing __init__ (no network, no I/O)."""
+    """Instantiate MTAlmtScraper with injected dependencies."""
     import re
 
-    return make_base_scraper(
+    return make_scraper(
         MTAlmtScraper,
-        "https://www.al.mt.gov.br",
-        "MATO_GROSSO",
-        dict(TYPES),
-        situations=dict(SITUATIONS),
-        historic_types=dict(HISTORIC_TYPES),
         max_year_historic=1978,
         token="test_token",
-        regex_total_items=re.compile(r"Total de registros:\s+([\d.]+)"),
+        regex_total_items=re.compile("Total de registros:\\s+([\\d.]+)"),
         **kwargs,
     )
-
-
-def _make_valid_md() -> str:
-    return "# Lei Estadual de Mato Grosso\n\nO governador do estado decreta. " * 30
 
 
 def _make_docs_html(count: int = 3, is_historic: bool = False) -> str:
@@ -63,20 +34,11 @@ def _make_docs_html(count: int = 3, is_historic: bool = False) -> str:
     prefix = (
         ""
         if is_historic
-        else """
-        <div class="col-12"><h5>Form</h5><div class="text-muted">dummy</div></div>
-        <div class="col-12"><h5>Filter</h5><div class="text-muted">dummy</div></div>"""
+        else '\n        <div class="col-12"><h5>Form</h5><div class="text-muted">dummy</div></div>\n        <div class="col-12"><h5>Filter</h5><div class="text-muted">dummy</div></div>'
     )
     items = prefix
     for i in range(1, count + 1):
-        items += f"""
-        <div class="col-12">
-            <h5>Lei Ordinária - {i:04d}/2020</h5>
-            <div class="text-muted">Ementa da lei {i}</div>
-            <a href="/norma-juridica/{i}/download">PDF</a>
-            <a href="/norma-juridica/{i}">Ver norm</a>
-        </div>"""
-    # Append a pagination div to be stripped
+        items += f'\n        <div class="col-12">\n            <h5>Lei Ordinária - {i:04d}/2020</h5>\n            <div class="text-muted">Ementa da lei {i}</div>\n            <a href="/norma-juridica/{i}/download">PDF</a>\n            <a href="/norma-juridica/{i}">Ver norm</a>\n        </div>'
     items += '<div class="col-12"><nav>pagination</nav></div>'
     return f"<html><body><p>Total de registros: {count}</p>{items}</body></html>"
 
@@ -85,21 +47,11 @@ def _make_total_html(total: int = 5) -> str:
     return f"<html><body><p>Total de registros: {total}</p></body></html>"
 
 
-# ---------------------------------------------------------------------------
-# TYPES constant
-# ---------------------------------------------------------------------------
-
-
 class TestTypesConstant(TypesConstantTests):
     TYPES = TYPES
     EXPECTED_COUNT = 7
     REQUIRED_KEYS = {"Constituição Estadual", "Lei Ordinária"}
     REQUIRE_INT_VALUES = True
-
-
-# ---------------------------------------------------------------------------
-# HISTORIC_TYPES constant
-# ---------------------------------------------------------------------------
 
 
 class TestHistoricTypesConstant:
@@ -115,20 +67,10 @@ class TestHistoricTypesConstant:
         assert HISTORIC_TYPES["Lei Ordinária"] == "lei-ordinaria"
 
 
-# ---------------------------------------------------------------------------
-# SITUATIONS constant
-# ---------------------------------------------------------------------------
-
-
 class TestSituationsConstant(SituationsConstantTests):
     SITUATIONS = SITUATIONS
     EXPECTED_TYPE = dict
     EXPECTED_EMPTY = True
-
-
-# ---------------------------------------------------------------------------
-# Class-level attributes
-# ---------------------------------------------------------------------------
 
 
 class TestClassAttributes(ScraperClassTests):
@@ -155,14 +97,8 @@ class TestClassAttributes(ScraperClassTests):
                             and node.func.attr == "find"
                         ):
                             pytest.fail(
-                                f"Deprecated `text=` keyword found in soup.find() at line {node.lineno}. "
-                                "Use `string=` instead."
+                                f"Deprecated `text=` keyword found in soup.find() at line {node.lineno}. Use `string=` instead."
                             )
-
-
-# ---------------------------------------------------------------------------
-# _build_search_url
-# ---------------------------------------------------------------------------
 
 
 class TestBuildSearchUrl:
@@ -173,7 +109,7 @@ class TestBuildSearchUrl:
             "ano%5D=2020" in url
             or "ano]=2020" in url
             or "ano%5D%5D=2020" in url
-            or "2020" in url
+            or ("2020" in url)
         )
 
     def test_historic_contains_tipo_param(self):
@@ -206,45 +142,94 @@ class TestBuildSearchUrl:
         assert "2019" in url2
 
 
-# ---------------------------------------------------------------------------
-# _get_total_norms
-# ---------------------------------------------------------------------------
-
-
 class TestGetTotalNorms:
-    def test_empty_soup_returns_zero(self):
+    def test_empty_soup_raises_value_error(self):
         scraper = _make_scraper()
-        assert scraper._get_total_norms(None) == 0
+        with pytest.raises(ValueError, match="empty HTML"):
+            scraper._get_total_norms(None)
 
     def test_extracts_total_from_html(self):
         scraper = _make_scraper()
         html = _make_total_html(42)
-        soup = BeautifulSoup(html, "html.parser")
+        soup = BeautifulSoup(html, "lxml")
         assert scraper._get_total_norms(soup) == 42
 
     def test_handles_dotted_thousands(self):
         scraper = _make_scraper()
         html = "<html><body><p>Total de registros: 1.234</p></body></html>"
-        soup = BeautifulSoup(html, "html.parser")
+        soup = BeautifulSoup(html, "lxml")
         assert scraper._get_total_norms(soup) == 1234
 
-    def test_returns_zero_when_not_found(self):
+    @pytest.mark.parametrize(
+        "html",
+        [
+            "<html><body><p>Total de registros: 0</p></body></html>",
+            "<html><body><p>Total de registros: <strong>0</strong></p></body></html>",
+            '<html><body><div class="alert alert-info">Nenhum registro encontrado.</div></body></html>',
+            "<html><body><p>Nenhuma norma jurídica encontrada.</p></body></html>",
+            "<html><body><p>Nenhum resultado encontrado para o filtro.</p></body></html>",
+            "<html><body><p>Não foram encontrados registros.</p></body></html>",
+        ],
+    )
+    def test_legitimate_empty_listing_returns_zero(self, html: str):
         scraper = _make_scraper()
-        html = "<html><body><p>No matching norms</p></body></html>"
-        soup = BeautifulSoup(html, "html.parser")
+        soup = BeautifulSoup(html, "lxml")
         assert scraper._get_total_norms(soup) == 0
 
+    @pytest.mark.parametrize(
+        ("html", "url"),
+        [
+            (
+                '<html><head><script src="https://challenges.cloudflare.com/turnstile/v0/api.js"></script></head>'
+                '<body><form action="/challenge"><div class="cf-turnstile" data-sitekey="abc"></div></form></body></html>',
+                "https://www.al.mt.gov.br/challenge?destination=%2Fnorma-juridica",
+            ),
+            (
+                '<html><body><div class="cf-turnstile" data-sitekey="xyz"></div></body></html>',
+                "",
+            ),
+            (
+                '<html><body><script src="/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1"></script></body></html>',
+                "",
+            ),
+            (
+                '<html><body><form method="post" action="/challenge?destination=%2Fnorma-juridica"></form></body></html>',
+                "",
+            ),
+            (
+                "<html><body><p>Verificando seu navegador...</p></body></html>",
+                "https://www.al.mt.gov.br/challenge?destination=%2Fnorma-juridica",
+            ),
+        ],
+    )
+    def test_cloudflare_turnstile_or_challenge_raises_value_error(
+        self, html: str, url: str
+    ):
+        scraper = _make_scraper()
+        soup = BeautifulSoup(html, "lxml")
+        with pytest.raises(ValueError, match="anti-bot challenge"):
+            scraper._get_total_norms(soup, url=url)
 
-# ---------------------------------------------------------------------------
-# _extract_docs_from_soup
-# ---------------------------------------------------------------------------
+    @pytest.mark.parametrize(
+        "html",
+        [
+            "<html><body><p>No matching norms</p></body></html>",
+            "<html><body><h1>502 Bad Gateway</h1></body></html>",
+            "<html><body></body></html>",
+        ],
+    )
+    def test_malformed_non_listing_html_raises_value_error(self, html: str):
+        scraper = _make_scraper()
+        soup = BeautifulSoup(html, "lxml")
+        with pytest.raises(ValueError, match="Malformed ALMT listing response"):
+            scraper._get_total_norms(soup)
 
 
 class TestExtractDocsFromSoup:
     def test_extracts_type_from_title(self):
         scraper = _make_scraper()
         html = _make_docs_html(2, is_historic=False)
-        soup = BeautifulSoup(html, "html.parser")
+        soup = BeautifulSoup(html, "lxml")
         docs = scraper._extract_docs_from_soup(soup, is_historic=False)
         assert len(docs) == 2
         for doc in docs:
@@ -252,81 +237,38 @@ class TestExtractDocsFromSoup:
 
     def test_type_empty_when_no_dash_in_title(self):
         scraper = _make_scraper()
-        html = """<html><body>
-            <div class="col-12"><h5>dummy form</h5><div class="text-muted">x</div></div>
-            <div class="col-12"><h5>dummy filter</h5><div class="text-muted">x</div></div>
-            <div class="col-12">
-                <h5>SemTipoAqui</h5>
-                <div class="text-muted">Ementa</div>
-                <a href="/download/1">PDF</a>
-                <a href="/norma/1">Ver</a>
-            </div>
-            <div class="col-12"><nav>pag</nav></div>
-        </body></html>"""
-        soup = BeautifulSoup(html, "html.parser")
+        html = '<html><body>\n            <div class="col-12"><h5>dummy form</h5><div class="text-muted">x</div></div>\n            <div class="col-12"><h5>dummy filter</h5><div class="text-muted">x</div></div>\n            <div class="col-12">\n                <h5>SemTipoAqui</h5>\n                <div class="text-muted">Ementa</div>\n                <a href="/download/1">PDF</a>\n                <a href="/norma/1">Ver</a>\n            </div>\n            <div class="col-12"><nav>pag</nav></div>\n        </body></html>'
+        soup = BeautifulSoup(html, "lxml")
         docs = scraper._extract_docs_from_soup(soup, is_historic=False)
         assert len(docs) == 1
         assert docs[0]["type"] == ""
 
     def test_known_prefix_without_dash_is_inferred(self):
         scraper = _make_scraper()
-        html = """<html><body>
-            <div class="col-12"><h5>dummy form</h5><div class="text-muted">x</div></div>
-            <div class="col-12"><h5>dummy filter</h5><div class="text-muted">x</div></div>
-            <div class="col-12">
-                <h5>Lei Ordinária 123/2020</h5>
-                <div class="text-muted">Ementa</div>
-                <a href="/download/1">PDF</a>
-                <a href="/norma/1">Ver</a>
-            </div>
-            <div class="col-12"><nav>pag</nav></div>
-        </body></html>"""
-        soup = BeautifulSoup(html, "html.parser")
+        html = '<html><body>\n            <div class="col-12"><h5>dummy form</h5><div class="text-muted">x</div></div>\n            <div class="col-12"><h5>dummy filter</h5><div class="text-muted">x</div></div>\n            <div class="col-12">\n                <h5>Lei Ordinária 123/2020</h5>\n                <div class="text-muted">Ementa</div>\n                <a href="/download/1">PDF</a>\n                <a href="/norma/1">Ver</a>\n            </div>\n            <div class="col-12"><nav>pag</nav></div>\n        </body></html>'
+        soup = BeautifulSoup(html, "lxml")
         docs = scraper._extract_docs_from_soup(soup, is_historic=False)
         assert len(docs) == 1
         assert docs[0]["type"] == "Lei Ordinária"
 
     def test_skips_items_with_fewer_than_2_links(self):
         scraper = _make_scraper()
-        html = """<html><body>
-            <div class="col-12"><h5>Form</h5><div class="text-muted">x</div></div>
-            <div class="col-12"><h5>Filter</h5><div class="text-muted">x</div></div>
-            <div class="col-12">
-                <h5>Lei Ordinária - 0001/2020</h5>
-                <div class="text-muted">Ementa</div>
-                <a href="/only-link">Link</a>
-            </div>
-            <div class="col-12"><nav>pag</nav></div>
-        </body></html>"""
-        soup = BeautifulSoup(html, "html.parser")
+        html = '<html><body>\n            <div class="col-12"><h5>Form</h5><div class="text-muted">x</div></div>\n            <div class="col-12"><h5>Filter</h5><div class="text-muted">x</div></div>\n            <div class="col-12">\n                <h5>Lei Ordinária - 0001/2020</h5>\n                <div class="text-muted">Ementa</div>\n                <a href="/only-link">Link</a>\n            </div>\n            <div class="col-12"><nav>pag</nav></div>\n        </body></html>'
+        soup = BeautifulSoup(html, "lxml")
         docs = scraper._extract_docs_from_soup(soup, is_historic=False)
         assert docs == []
 
     def test_historic_does_not_skip_first_two(self):
         scraper = _make_scraper()
-        html = """<html><body>
-            <div class="col-12">
-                <h5>Lei Ordinária - 0001/1970</h5>
-                <div class="text-muted">Ementa 1</div>
-                <a href="/download/1">PDF</a>
-                <a href="/norma/1">Ver</a>
-            </div>
-            <div class="col-12">
-                <h5>Lei Ordinária - 0002/1970</h5>
-                <div class="text-muted">Ementa 2</div>
-                <a href="/download/2">PDF</a>
-                <a href="/norma/2">Ver</a>
-            </div>
-            <div class="col-12"><nav>pag</nav></div>
-        </body></html>"""
-        soup = BeautifulSoup(html, "html.parser")
+        html = '<html><body>\n            <div class="col-12">\n                <h5>Lei Ordinária - 0001/1970</h5>\n                <div class="text-muted">Ementa 1</div>\n                <a href="/download/1">PDF</a>\n                <a href="/norma/1">Ver</a>\n            </div>\n            <div class="col-12">\n                <h5>Lei Ordinária - 0002/1970</h5>\n                <div class="text-muted">Ementa 2</div>\n                <a href="/download/2">PDF</a>\n                <a href="/norma/2">Ver</a>\n            </div>\n            <div class="col-12"><nav>pag</nav></div>\n        </body></html>'
+        soup = BeautifulSoup(html, "lxml")
         docs = scraper._extract_docs_from_soup(soup, is_historic=True)
         assert len(docs) == 2
 
     def test_result_contains_required_keys(self):
         scraper = _make_scraper()
         html = _make_docs_html(1, is_historic=False)
-        soup = BeautifulSoup(html, "html.parser")
+        soup = BeautifulSoup(html, "lxml")
         docs = scraper._extract_docs_from_soup(soup, is_historic=False)
         assert len(docs) == 1
         for key in ("title", "type", "summary", "norm_link", "document_url"):
@@ -335,7 +277,7 @@ class TestExtractDocsFromSoup:
     def test_document_url_is_absolute(self):
         scraper = _make_scraper()
         html = _make_docs_html(1, is_historic=False)
-        soup = BeautifulSoup(html, "html.parser")
+        soup = BeautifulSoup(html, "lxml")
         docs = scraper._extract_docs_from_soup(soup, is_historic=False)
         assert docs[0]["document_url"].startswith("https://www.al.mt.gov.br")
 
@@ -343,62 +285,13 @@ class TestExtractDocsFromSoup:
         """document_url must point to the canonical norm page (links[-1]), not the PDF link."""
         scraper = _make_scraper()
         html = _make_docs_html(1, is_historic=False)
-        soup = BeautifulSoup(html, "html.parser")
+        soup = BeautifulSoup(html, "lxml")
         docs = scraper._extract_docs_from_soup(soup, is_historic=False)
         assert len(docs) == 1
-        # links[-1] is "/norma-juridica/1", links[0] is "/norma-juridica/1/download"
         assert "/download" not in docs[0]["document_url"]
         assert docs[0]["document_url"] == "https://www.al.mt.gov.br/norma-juridica/1"
 
 
-# ---------------------------------------------------------------------------
-# _get_docs_links
-# ---------------------------------------------------------------------------
-
-
-class TestGetDocsLinks:
-    @pytest.mark.asyncio
-    async def test_happy_path_returns_docs(self):
-        scraper = _make_scraper()
-        html = _make_docs_html(2, is_historic=False)
-        soup = BeautifulSoup(html, "html.parser")
-        scraper.request_service.get_soup = AsyncMock(return_value=soup)
-        result = await scraper._get_docs_links("https://example.com", is_historic=False)
-        assert len(result) == 2
-        for doc in result:
-            assert "title" in doc
-            assert "type" in doc
-            assert "summary" in doc
-            assert "norm_link" in doc
-            assert "document_url" in doc
-
-    @pytest.mark.asyncio
-    async def test_failed_soup_returns_empty(self):
-        scraper = _make_scraper()
-        failed = MagicMock()
-        failed.__bool__ = MagicMock(return_value=False)
-        scraper.request_service.get_soup = AsyncMock(return_value=failed)
-        result = await scraper._get_docs_links("https://example.com")
-        assert result == []
-
-    @pytest.mark.asyncio
-    async def test_delegates_to_extract_docs_from_soup(self):
-        scraper = _make_scraper()
-        html = _make_docs_html(1, is_historic=True)
-        soup = BeautifulSoup(html, "html.parser")
-        scraper.request_service.get_soup = AsyncMock(return_value=soup)
-        scraper._extract_docs_from_soup = MagicMock(return_value=[{"title": "x"}])
-        result = await scraper._get_docs_links("https://example.com", is_historic=True)
-        scraper._extract_docs_from_soup.assert_called_once_with(soup, True)
-        assert result == [{"title": "x"}]
-
-
-# ---------------------------------------------------------------------------
-# _get_doc_data
-# ---------------------------------------------------------------------------
-
-
-# Shared doc_info factory for _get_doc_data tests
 def _make_doc_info():
     return {
         "title": "Lei 001/2020",
@@ -413,12 +306,8 @@ def _make_doc_info():
 
 def _make_ficha_soup() -> BeautifulSoup:
     return BeautifulSoup(
-        "<html><body><ul>"
-        "<li><strong>Situação:</strong> Vigente</li>"
-        "<li><strong>Publicação:</strong> 01/01/2020</li>"
-        "<li><strong>Data da promulgação:</strong> 30/12/2020</li>"
-        "</ul></body></html>",
-        "html.parser",
+        "<html><body><ul><li><strong>Situação:</strong> Vigente</li><li><strong>Publicação:</strong> 01/01/2020</li><li><strong>Data da promulgação:</strong> 30/12/2020</li></ul></body></html>",
+        "lxml",
     )
 
 
@@ -428,232 +317,368 @@ def _make_compilado_soup(with_frame: bool = True) -> BeautifulSoup:
         if with_frame
         else "<div>No frame here</div>"
     )
-    return BeautifulSoup(f"<html><body>{frame}</body></html>", "html.parser")
-
-
-class TestGetDocData:
-    @pytest.mark.asyncio
-    async def test_resume_skip_returns_none(self):
-        await assert_resume_skips(_make_scraper(), _make_doc_info())
-
-    @pytest.mark.asyncio
-    async def test_ficha_failed_saves_error_and_returns_none(self):
-        scraper = _make_scraper()
-        scraper._is_already_scraped = MagicMock(return_value=False)
-        scraper._save_doc_error = AsyncMock()
-        failed = MagicMock()
-        failed.__bool__ = MagicMock(return_value=False)
-        # Both calls return falsy; ficha check fires first
-        scraper.request_service.get_soup = AsyncMock(return_value=failed)
-        result = await scraper._get_doc_data(_make_doc_info())
-        assert result is None
-        scraper._save_doc_error.assert_called_once()
-        call_kwargs = scraper._save_doc_error.call_args.kwargs
-        assert call_kwargs.get("error_message") == "Failed to get document page"
-        assert call_kwargs.get("norm_type") == "Lei Ordinária"
-
-    @pytest.mark.asyncio
-    async def test_compilado_failed_saves_error_and_returns_none(self):
-        scraper = _make_scraper()
-        scraper._is_already_scraped = MagicMock(return_value=False)
-        scraper._save_doc_error = AsyncMock()
-        failed = MagicMock()
-        failed.__bool__ = MagicMock(return_value=False)
-        # First call (ficha) succeeds; second call (compilado) fails
-        scraper.request_service.get_soup = AsyncMock(
-            side_effect=[_make_ficha_soup(), failed]
-        )
-        result = await scraper._get_doc_data(_make_doc_info())
-        assert result is None
-        scraper._save_doc_error.assert_called_once()
-        call_kwargs = scraper._save_doc_error.call_args.kwargs
-        assert call_kwargs.get("error_message") == "Failed to get compilado page"
-        assert call_kwargs.get("norm_type") == "Lei Ordinária"
-
-    @pytest.mark.asyncio
-    async def test_compilado_no_turbo_frame_saves_error_and_returns_none(self):
-        scraper = _make_scraper()
-        scraper._is_already_scraped = MagicMock(return_value=False)
-        scraper._save_doc_error = AsyncMock()
-        scraper.request_service.get_soup = AsyncMock(
-            side_effect=[_make_ficha_soup(), _make_compilado_soup(with_frame=False)]
-        )
-        result = await scraper._get_doc_data(_make_doc_info())
-        assert result is None
-        scraper._save_doc_error.assert_called_once()
-        call_kwargs = scraper._save_doc_error.call_args.kwargs
-        assert "turbo-frame" in call_kwargs.get("error_message", "")
-        assert call_kwargs.get("norm_type") == "Lei Ordinária"
-
-    @pytest.mark.asyncio
-    async def test_invalid_markdown_saves_error(self):
-        scraper = _make_scraper()
-        scraper._is_already_scraped = MagicMock(return_value=False)
-        scraper._save_doc_error = AsyncMock()
-        scraper._strip_html_chrome = MagicMock()
-        scraper._get_markdown = AsyncMock(return_value="short")
-        scraper._capture_mhtml = AsyncMock(return_value=b"fake-mhtml")
-        scraper.request_service.get_soup = AsyncMock(
-            side_effect=[_make_ficha_soup(), _make_compilado_soup()]
-        )
-        result = await scraper._get_doc_data(_make_doc_info())
-        assert result is None
-        scraper._save_doc_error.assert_called_once()
-        call_kwargs = scraper._save_doc_error.call_args.kwargs
-        assert call_kwargs.get("norm_type") == "Lei Ordinária"
-
-    @pytest.mark.asyncio
-    async def test_valid_doc_returns_correct_shape(self):
-        scraper = _make_scraper()
-        scraper._is_already_scraped = MagicMock(return_value=False)
-        scraper._save_doc_error = AsyncMock()
-        scraper._strip_html_chrome = MagicMock()
-        scraper._get_markdown = AsyncMock(return_value=_make_valid_md())
-        scraper._capture_mhtml = AsyncMock(return_value=b"fake-mhtml")
-        scraper.request_service.get_soup = AsyncMock(
-            side_effect=[_make_ficha_soup(), _make_compilado_soup()]
-        )
-        result = await scraper._get_doc_data(_make_doc_info())
-        assert result is not None
-        assert "# Lei Estadual" in result["text_markdown"]
-        assert result["_content_extension"] == ".mhtml"
-        assert result["_raw_content"] == b"fake-mhtml"
-        assert "norm_link" not in result  # popped
-        assert result.get("situation") == "Vigente"
-
-    @pytest.mark.asyncio
-    async def test_get_soup_called_twice_concurrently(self):
-        """Both ficha and compilado are fetched (concurrent gather)."""
-        scraper = _make_scraper()
-        scraper._is_already_scraped = MagicMock(return_value=False)
-        scraper._save_doc_error = AsyncMock()
-        scraper._get_markdown = AsyncMock(return_value=_make_valid_md())
-        scraper._capture_mhtml = AsyncMock(return_value=b"fake-mhtml")
-        scraper.request_service.get_soup = AsyncMock(
-            side_effect=[_make_ficha_soup(), _make_compilado_soup()]
-        )
-        await scraper._get_doc_data(_make_doc_info())
-        assert scraper.request_service.get_soup.call_count == 2
-
-    @pytest.mark.asyncio
-    async def test_situation_falls_back_to_doc_info_when_absent(self):
-        """When ficha page has no Situação field, situation is taken from doc_info."""
-        scraper = _make_scraper()
-        scraper._is_already_scraped = MagicMock(return_value=False)
-        scraper._save_doc_error = AsyncMock()
-        scraper._get_markdown = AsyncMock(return_value=_make_valid_md())
-        scraper._capture_mhtml = AsyncMock(return_value=b"fake-mhtml")
-        ficha_no_situacao = BeautifulSoup(
-            "<html><body><ul>"
-            "<li><strong>Publicação:</strong> 01/01/2020</li>"
-            "</ul></body></html>",
-            "html.parser",
-        )
-        scraper.request_service.get_soup = AsyncMock(
-            side_effect=[ficha_no_situacao, _make_compilado_soup()]
-        )
-        doc_info = {**_make_doc_info(), "situation": "Não consta"}
-        result = await scraper._get_doc_data(doc_info)
-        assert result is not None
-        assert result.get("situation") == "Não consta"
-
-
-# ---------------------------------------------------------------------------
-# _extract_docs_from_soup — None guard
-# ---------------------------------------------------------------------------
+    return BeautifulSoup(f"<html><body>{frame}</body></html>", "lxml")
 
 
 class TestExtractDocsFromSoupNoneGuards:
     def test_skips_item_missing_h5(self):
         scraper = _make_scraper()
-        html = """<html><body>
-            <div class="col-12"><h5>Form</h5><div class="text-muted">x</div></div>
-            <div class="col-12"><h5>Filter</h5><div class="text-muted">x</div></div>
-            <div class="col-12">
-                <div class="text-muted">No h5 here</div>
-                <a href="/a">A</a><a href="/b">B</a>
-            </div>
-            <div class="col-12"><nav>pag</nav></div>
-        </body></html>"""
-        soup = BeautifulSoup(html, "html.parser")
+        html = '<html><body>\n            <div class="col-12"><h5>Form</h5><div class="text-muted">x</div></div>\n            <div class="col-12"><h5>Filter</h5><div class="text-muted">x</div></div>\n            <div class="col-12">\n                <div class="text-muted">No h5 here</div>\n                <a href="/a">A</a><a href="/b">B</a>\n            </div>\n            <div class="col-12"><nav>pag</nav></div>\n        </body></html>'
+        soup = BeautifulSoup(html, "lxml")
         docs = scraper._extract_docs_from_soup(soup, is_historic=False)
         assert docs == []
 
     def test_skips_item_missing_text_muted(self):
         scraper = _make_scraper()
-        html = """<html><body>
-            <div class="col-12"><h5>Form</h5><div class="text-muted">x</div></div>
-            <div class="col-12"><h5>Filter</h5><div class="text-muted">x</div></div>
-            <div class="col-12">
-                <h5>Lei Ordinária - 001/2020</h5>
-                <a href="/a">A</a><a href="/b">B</a>
-            </div>
-            <div class="col-12"><nav>pag</nav></div>
-        </body></html>"""
-        soup = BeautifulSoup(html, "html.parser")
+        html = '<html><body>\n            <div class="col-12"><h5>Form</h5><div class="text-muted">x</div></div>\n            <div class="col-12"><h5>Filter</h5><div class="text-muted">x</div></div>\n            <div class="col-12">\n                <h5>Lei Ordinária - 001/2020</h5>\n                <a href="/a">A</a><a href="/b">B</a>\n            </div>\n            <div class="col-12"><nav>pag</nav></div>\n        </body></html>'
+        soup = BeautifulSoup(html, "lxml")
         docs = scraper._extract_docs_from_soup(soup, is_historic=False)
         assert docs == []
 
     def test_valid_item_still_extracted_alongside_malformed(self):
         """A valid item is still returned when a preceding item is malformed."""
         scraper = _make_scraper()
-        html = """<html><body>
-            <div class="col-12"><h5>Form</h5><div class="text-muted">x</div></div>
-            <div class="col-12"><h5>Filter</h5><div class="text-muted">x</div></div>
-            <div class="col-12">
-                <div class="text-muted">No h5 — will be skipped</div>
-                <a href="/bad-a">A</a><a href="/bad-b">B</a>
-            </div>
-            <div class="col-12">
-                <h5>Lei Ordinária - 001/2020</h5>
-                <div class="text-muted">Good ementa</div>
-                <a href="/download/1">PDF</a>
-                <a href="/norma/1">Ver</a>
-            </div>
-            <div class="col-12"><nav>pag</nav></div>
-        </body></html>"""
-        soup = BeautifulSoup(html, "html.parser")
+        html = '<html><body>\n            <div class="col-12"><h5>Form</h5><div class="text-muted">x</div></div>\n            <div class="col-12"><h5>Filter</h5><div class="text-muted">x</div></div>\n            <div class="col-12">\n                <div class="text-muted">No h5 — will be skipped</div>\n                <a href="/bad-a">A</a><a href="/bad-b">B</a>\n            </div>\n            <div class="col-12">\n                <h5>Lei Ordinária - 001/2020</h5>\n                <div class="text-muted">Good ementa</div>\n                <a href="/download/1">PDF</a>\n                <a href="/norma/1">Ver</a>\n            </div>\n            <div class="col-12"><nav>pag</nav></div>\n        </body></html>'
+        soup = BeautifulSoup(html, "lxml")
         docs = scraper._extract_docs_from_soup(soup, is_historic=False)
         assert len(docs) == 1
         assert docs[0]["type"] == "Lei Ordinária"
 
 
-# ---------------------------------------------------------------------------
-# _scrape_year — soup_p1 failure guard
-# ---------------------------------------------------------------------------
+# Trimmed from a live compilado page: site header row, then <hr>, then the norm.
+_COMPILADO_HTML = """<html><body><turbo-frame id="norma-juridica-compilado-2018-05-30">
+<div class="row">
+<div class="col-12 col-md-6"><i class="bi bi-clock-fill"></i>
+<span class="ms-1">Horário de compilação: 03/07/2026 12:48</span></div>
+<div class="col-12 col-md-6"><nav><ul class="nav"><li><a class="btn" href="/gerar-pdf">PDF</a></li></ul></nav></div>
+</div>
+<hr class="mt-1"/>
+<div class="back-container-dispositivo" id="dispositivo-1"><div class="back-container-versao"><p>
+<span class="texto">RESOLUÇÃO Nº 5.473, DE 2018 - DOEAL/MT DE 19.06.18.</span></p></div></div>
+<div class="back-container-dispositivo" id="dispositivo-2"><p><b>Art.</b> 1º Fica concedido o Título de Cidadã Mato-grossense à Senhora Gessi Carmen Rostirolla.</p></div>
+</turbo-frame></body></html>"""
 
 
-class TestScrapeYearSoupFailure:
-    @pytest.mark.asyncio
-    async def test_failed_page1_logs_warning_and_returns_empty(self):
-        from unittest.mock import patch
+class TestFetch:
+    async def test_builds_document_from_compilado_and_strips_site_header(self):
+        scraper = _make_scraper()
+        compilado = _COMPILADO_HTML.encode()
+        ficha = "<html><body><ul><li><strong>Situação:</strong> Vigente</li></ul></body></html>"
+
+        async def request(url, **_):
+            body = compilado if "/compilado?" in url else ficha
+            return make_mock_response(body)
+
+        scraper.http.request = AsyncMock(side_effect=request)
+        norm = (
+            "/norma-juridica/urn:lex:br;mato.grosso:estadual:resolucao:2018-05-30;5473"
+        )
+        doc = await scraper.fetch(
+            {
+                "year": 2018,
+                "type": "Resolução",
+                "title": "Resolução - 5473/2018",
+                "summary": "",
+                "situation": "Não consta revogação expressa",
+                "norm_link": norm,
+                "document_url": f"https://www.al.mt.gov.br{norm}",
+            }
+        )
+        assert doc.text_markdown.lstrip().startswith("RESOLUÇÃO Nº 5.473")
+        assert "Horário de compilação" not in doc.text_markdown
+        assert "---" not in doc.text_markdown
+        assert doc.situation == "Vigente"
+        assert doc.raw == compilado and doc.raw_ext == ".html"
+        assert scraper.http.request.await_count == 2
+
+    async def test_strips_misspelled_spam_rodape_duplicate_ementa_and_normalizes_extra(
+        self,
+    ):
+        scraper = _make_scraper()
+        compilado = (
+            '<html><body><turbo-frame id="norma">'
+            '<div class="back-container-dispositivo"><p>RESOLUÇÃO Nº 5.458, DE 2018.</p></div>'
+            '<div class="back-container-dispositivo"><p>Concede o Título de Cidadão Mato-grossense.</p></div>'
+            '<div class="back-container-dispositivo"><p>Art. 1º Fica concedido o Título de Cidadão Mato-grossense ao cidadão homenageado.</p></div>'
+            "<p>Este texto não substitui o publicado no Diário Oficial.</p>"
+            '<spam id="rodape-norma-juridica">Este texto não substitui o publicado no Diário Oficial.</spam>'
+            "</turbo-frame></body></html>"
+        ).encode()
+        ficha = (
+            "<html><body><ul>"
+            "<li><strong>Autor:</strong>\n    Deputado\n    Fulano  </li>"
+            "<li><strong>Publicação:</strong>\n   Promulgação de lei:\n   DOEAL/MT\n   de 04/06/2018</li>"
+            "<li><strong>Assunto:</strong>\n   Homenagem\n   Cívica</li>"
+            "<li><strong>Tags:</strong>\n   Título,\n   Cidadão</li>"
+            "<li><strong>Situação:</strong> Vigente</li>"
+            "</ul></body></html>"
+        )
+
+        async def request(url, **_):
+            body = compilado if "/compilado?" in url else ficha
+            return make_mock_response(body)
+
+        scraper.http.request = AsyncMock(side_effect=request)
+        norm = (
+            "/norma-juridica/urn:lex:br;mato.grosso:estadual:resolucao:2018-05-30;5458"
+        )
+        doc = await scraper.fetch(
+            {
+                "year": 2018,
+                "type": "Resolução",
+                "title": "Resolução - 5458/2018",
+                "summary": "Concede o Título de Cidadão Mato-grossense.",
+                "situation": "Não consta revogação expressa",
+                "norm_link": norm,
+                "document_url": f"https://www.al.mt.gov.br{norm}",
+            }
+        )
+        assert "não substitui" not in doc.text_markdown
+        assert "Concede o Título de Cidadão Mato-grossense." not in doc.text_markdown
+        assert "Art. 1º Fica concedido" in doc.text_markdown
+        assert doc.author == "Deputado Fulano"
+        assert doc.publication == "Promulgação de lei: DOEAL/MT de 04/06/2018"
+        assert doc.subject == "Homenagem Cívica"
+        assert doc.tags == "Título, Cidadão"
+
+    async def test_fetch_guards_missing_li_uses_compilado_base_url_and_document_url_fallback(
+        self,
+    ):
+        from legisbr.core.http import HttpError
 
         scraper = _make_scraper()
-        failed = MagicMock()
-        failed.__bool__ = MagicMock(return_value=False)
-        scraper.request_service.get_soup = AsyncMock(return_value=failed)
-        scraper._set_token = AsyncMock()
-        scraper.token = "tok"
+        compilado = (
+            '<html><body><turbo-frame id="norma">'
+            "<p>RESOLUÇÃO Nº 5.458, DE 2018.</p>"
+            "<p>Art. 1º Fica concedido o Título de Cidadão Mato-grossense com imagem anexa.</p>"
+            '<p><img src="img/brasao.png"/></p>'
+            "</turbo-frame></body></html>"
+        ).encode()
+        # Labels outside <li> must not crash with AttributeError.
+        ficha = (
+            "<html><body><div>"
+            "<strong>Autor:</strong> Orfanato"
+            "<strong>Publicação:</strong> DOE"
+            "<strong>Data da promulgação:</strong> 01/01/2018"
+            "<strong>Assunto:</strong> Geral"
+            "<strong>Tags:</strong> Tag1"
+            "<strong>Situação:</strong> Vigente"
+            "</div></body></html>"
+        )
+        requested_urls: list[str] = []
 
-        with patch("src.scraper.state_legislation.mato_grosso.logger") as mock_log:
-            result = await scraper._scrape_year(2020)
+        async def request(url: str, **_):
+            requested_urls.append(url)
+            if "/compilado?" in url:
+                return make_mock_response(compilado)
+            if "/ficha-tecnica?" in url:
+                return make_mock_response(ficha)
+            raise HttpError(url, 404, "Not Found")
 
-        assert result == []
-        mock_log.warning.assert_called_once()
-        assert "Failed to fetch page 1" in mock_log.warning.call_args[0][0]
+        scraper.http.request = AsyncMock(side_effect=request)
+        norm = (
+            "/norma-juridica/urn:lex:br;mato.grosso:estadual:resolucao:2018-05-30;5458"
+        )
+        # No norm_link key -> fallback to document_url.
+        doc = await scraper.fetch(
+            {
+                "year": 2018,
+                "type": "Resolução",
+                "title": "Resolução - 5458/2018",
+                "summary": "",
+                "situation": "Não consta revogação expressa",
+                "document_url": f"https://www.al.mt.gov.br{norm}",
+            }
+        )
+        assert doc.author == ""
+        assert doc.situation == "Não consta revogação expressa"
+        assert f"https://www.al.mt.gov.br{norm}/img/brasao.png" in requested_urls
 
-    @pytest.mark.asyncio
-    async def test_zero_results_returns_empty_without_warning(self):
-        from unittest.mock import patch
+    async def test_token_fetched_once_per_form_and_explicit_capabilities(self):
+        from legisbr.core.query import SearchCapabilities
+
+        assert "capabilities" in MTAlmtScraper.__dict__
+        assert MTAlmtScraper.capabilities == SearchCapabilities(native_year=True)
 
         scraper = _make_scraper()
-        html = "<html><body><p>Total de registros: 0</p></body></html>"
-        soup = BeautifulSoup(html, "html.parser")
-        scraper.request_service.get_soup = AsyncMock(return_value=soup)
-        scraper.token = "tok"
+        scraper.token = None
+        empty_results = "<html><body><p>Total de registros: 0</p></body></html>"
+        token_requests: list[str] = []
+        all_requests: list[str] = []
 
-        with patch("src.scraper.state_legislation.mato_grosso.logger") as mock_log:
-            result = await scraper._scrape_year(2020)
+        async def request(url: str, **_):
+            all_requests.append(url)
+            if "?" not in url:
+                token_requests.append(url)
+                return make_mock_response("<html><body><form></form></body></html>")
+            return make_mock_response(empty_results)
 
-        assert result == []
-        mock_log.warning.assert_not_called()
+        scraper.http.request = AsyncMock(side_effect=request)
+        assert [r async for r in scraper.list_documents(2020)] == []
+        assert len(all_requests) == 1
+        assert [r async for r in scraper.list_documents(2021)] == []
+        assert len(all_requests) == 2
+        assert [r async for r in scraper.list_documents(1975)] == []
+        assert [r async for r in scraper.list_documents(1976)] == []
+        assert token_requests == [
+            "https://www.al.mt.gov.br/norma-juridica/pesquisa-historica",
+        ]
+        assert len(all_requests) == 5
+
+    async def test_fetch_cancels_sibling_and_unwraps_exception_on_endpoint_error(self):
+        import asyncio
+
+        from legisbr.core.http import HttpError
+
+        # 1. ficha failure immediately cancels in-flight compilado request and raises unwrapped HttpError.
+        scraper = _make_scraper()
+        compilado_started = asyncio.Event()
+        compilado_cancelled = False
+
+        async def request_ficha_fails(url: str, **_):
+            nonlocal compilado_cancelled
+            if "/compilado?" in url:
+                compilado_started.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    compilado_cancelled = True
+                    raise
+            await asyncio.wait_for(compilado_started.wait(), timeout=2.0)
+            raise HttpError(url, 500, "ficha unavailable")
+
+        scraper.http.request = AsyncMock(side_effect=request_ficha_fails)
+        with pytest.raises(HttpError) as exc_info:
+            await scraper.fetch(_make_doc_info())
+        assert type(exc_info.value) is HttpError
+        assert exc_info.value.status == 500
+        assert compilado_cancelled is True
+
+        # 2. compilado failure immediately cancels in-flight ficha request and preserves __cause__.
+        scraper2 = _make_scraper()
+        ficha_started = asyncio.Event()
+        ficha_cancelled = False
+        root_cause = TimeoutError("read timed out")
+
+        async def request_compilado_fails(url: str, **_):
+            nonlocal ficha_cancelled
+            if "/ficha-tecnica?" in url:
+                ficha_started.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    ficha_cancelled = True
+                    raise
+            await asyncio.wait_for(ficha_started.wait(), timeout=2.0)
+            raise HttpError(url, 504, "gateway timeout") from root_cause
+
+        scraper2.http.request = AsyncMock(side_effect=request_compilado_fails)
+        with pytest.raises(HttpError) as exc_info2:
+            await scraper2.fetch(_make_doc_info())
+        assert type(exc_info2.value) is HttpError
+        assert exc_info2.value.status == 504
+        assert exc_info2.value.__cause__ is root_cause
+        assert ficha_cancelled is True
+
+
+class TestChallengeAndMalformedListingValidation:
+    async def test_list_documents_and_run_report_error_on_turnstile_redirect(self):
+        from legisbr.core.http import Response
+
+        turnstile_html = (
+            '<html><head><script src="https://challenges.cloudflare.com/turnstile/v0/api.js"></script></head>'
+            '<body><form action="/challenge?destination=%2Fnorma-juridica">'
+            '<div class="cf-turnstile" data-sitekey="0x4AAAA"></div>'
+            "</form></body></html>"
+        )
+        challenge_resp = Response(
+            "https://www.al.mt.gov.br/challenge?destination=%2Fnorma-juridica",
+            200,
+            {"Content-Type": "text/html"},
+            turnstile_html.encode(),
+        )
+        scraper = _make_scraper(years=range(2018, 2019))
+        scraper.http.request = AsyncMock(return_value=challenge_resp)
+
+        async with scraper:
+            with pytest.raises(ValueError, match="Cloudflare Turnstile"):
+                _ = [r async for r in scraper.list_documents(2018)]
+
+            result = await scraper.run()
+            assert result.docs == 0
+            assert result.errors == 1
+
+    async def test_page2_challenge_and_historic_token_challenge_report_errors(self):
+        from legisbr.core.http import Response
+
+        page1_html = _make_docs_html(10, is_historic=False).replace(
+            "Total de registros: 10", "Total de registros: 12"
+        )
+        challenge_resp = Response(
+            "https://www.al.mt.gov.br/challenge?destination=%2Fnorma-juridica",
+            200,
+            {"Content-Type": "text/html"},
+            b'<html><body><div class="cf-turnstile"></div></body></html>',
+        )
+
+        # Direct _get_docs_links on a challenged page raises visibly.
+        scraper_direct = _make_scraper()
+        scraper_direct.http.request = AsyncMock(return_value=challenge_resp)
+        with pytest.raises(ValueError, match="anti-bot challenge"):
+            await scraper_direct._get_docs_links(
+                "https://www.al.mt.gov.br/norma-juridica?page=2"
+            )
+
+        # Through list_documents pagination, page 2 challenge is recorded as an error.
+        async def request_page2_challenge(url: str, **_):
+            if "page=2" in url:
+                return challenge_resp
+            return make_mock_response(page1_html)
+
+        scraper = _make_scraper()
+        scraper.http.request = AsyncMock(side_effect=request_page2_challenge)
+        async with scraper:
+            refs = [r async for r in scraper.list_documents(2020)]
+            assert len(refs) == 10
+            assert scraper._result.errors == 1
+
+        # Historic token prefetch hitting /challenge raises visibly.
+        scraper_hist = _make_scraper()
+        scraper_hist.historic_token = None
+        scraper_hist.http.request = AsyncMock(return_value=challenge_resp)
+        with pytest.raises(ValueError, match="anti-bot challenge"):
+            _ = [r async for r in scraper_hist.list_documents(1970)]
+
+    @pytest.mark.parametrize(
+        "empty_html",
+        [
+            "<html><body><p>Total de registros: 0</p></body></html>",
+            '<html><body><div class="alert">Nenhum registro encontrado.</div></body></html>',
+        ],
+    )
+    async def test_list_documents_and_run_preserve_legitimate_empty_year(
+        self, empty_html: str
+    ):
+        scraper = _make_scraper(years=range(2024, 2025))
+        scraper.http.request = AsyncMock(return_value=make_mock_response(empty_html))
+
+        async with scraper:
+            refs = [r async for r in scraper.list_documents(2024)]
+            assert refs == []
+            result = await scraper.run()
+            assert result.docs == 0
+            assert result.errors == 0
+
+    async def test_fetch_raises_on_challenge_response(self):
+        from legisbr.core.http import Response
+
+        challenge_resp = Response(
+            "https://www.al.mt.gov.br/challenge?destination=%2Fnorma-juridica",
+            200,
+            {"Content-Type": "text/html"},
+            b'<html><body><div class="cf-turnstile"></div></body></html>',
+        )
+        scraper = _make_scraper()
+        scraper.http.request = AsyncMock(return_value=challenge_resp)
+        with pytest.raises(ValueError, match="Cloudflare Turnstile"):
+            await scraper.fetch(_make_doc_info())

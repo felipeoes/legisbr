@@ -1,0 +1,488 @@
+"""Exercise the new injected listing/fetch contract with buffered responses."""
+
+from __future__ import annotations
+
+from unittest.mock import AsyncMock
+
+import pytest
+from bs4 import BeautifulSoup
+from conftest import make_mock_json_response, make_mock_response, make_scraper
+from test_store import document
+
+from legisbr.core.document import Document
+from legisbr.core.http import HttpError
+from legisbr.core.scraper import DEFAULT_VALID_SITUATION, BaseScraper
+from legisbr.registry import SCRAPERS
+from legisbr.scrapers.environment.conama import ConamaScraper
+from legisbr.scrapers.environment.icmbio import ICMBioScraper
+from legisbr.scrapers.states.ac import AcreLegisScraper
+from legisbr.scrapers.states.am import LegislaAMScraper
+from legisbr.scrapers.states.ap import AmapaAlapScraper
+from legisbr.scrapers.states.ba import BahiaLegislaScraper
+from legisbr.scrapers.states.ce import CearaAleceScraper
+from legisbr.scrapers.states.df import DFSinjScraper
+from legisbr.scrapers.states.es import ESAlesScraper
+from legisbr.scrapers.states.ms import MSAlemsScraper
+from legisbr.scrapers.states.pr import ParanaCVScraper
+from legisbr.scrapers.states.rs import RSAlrsScraper
+from legisbr.scrapers.states.sp import SaoPauloAlespScraper
+
+TEXT = (
+    "Art. 1º Esta lei estabelece regras de organização da administração pública. " * 5
+)
+
+
+@pytest.mark.parametrize("spec", SCRAPERS, ids=lambda s: s.name)
+async def test_all_scrapers_record_listing_transport_failures(spec):
+    scraper = make_scraper(spec.cls, years=range(2024, 2025), workers=1)
+    scraper.http.request = AsyncMock(
+        side_effect=HttpError("listing", 503, "unavailable")
+    )
+    scraper.fetch = AsyncMock(return_value=document())
+    async with scraper.store:
+        result = await scraper.run()
+        assert result.errors > 0
+        assert (
+            scraper.store.connection.execute("SELECT count(*) FROM errors").fetchone()[
+                0
+            ]
+            > 0
+        )
+
+
+_LIST_TYPE_SPECS = [
+    spec
+    for spec in SCRAPERS
+    if spec.load_cls().list_documents is BaseScraper.list_documents
+]
+
+
+def test_registry_capabilities_match_all_scraper_classes():
+    assert len(SCRAPERS) == 30
+    for spec in SCRAPERS:
+        assert spec.capabilities == spec.load_cls().capabilities, (
+            f"Capabilities mismatch for {spec.name}: "
+            f"spec={spec.capabilities!r} vs cls={spec.load_cls().capabilities!r}"
+        )
+
+
+@pytest.mark.parametrize("spec", _LIST_TYPE_SPECS, ids=lambda s: s.name)
+async def test_failing_type_does_not_stop_other_types(spec):
+    scraper = make_scraper(spec.cls, years=range(2024, 2025), workers=1)
+    scraper.http.request = AsyncMock(
+        side_effect=HttpError("listing", 503, "unavailable")
+    )
+    scraper.fetch = AsyncMock(return_value=document())
+    async with scraper.store:
+        await scraper.run()
+        rows = scraper.store.connection.execute("SELECT type FROM errors")
+        assert len({row[0] for row in rows}) >= 2
+
+
+async def test_integration_scraper_factory_respects_insecure_tls(
+    integration_scraper_factory,
+):
+    async with integration_scraper_factory(AcreLegisScraper, year=2024) as ac:
+        assert ac.http.verify_ssl is False
+    async with integration_scraper_factory(BahiaLegislaScraper, year=2024) as ba:
+        assert ba.http.verify_ssl is True
+        assert ba.http.legacy_tls_ciphers is True
+    async with integration_scraper_factory(AmapaAlapScraper, year=2024) as ap:
+        assert ap.http.verify_ssl is True
+        assert ap.http.legacy_tls_ciphers is False
+
+
+@pytest.mark.parametrize(
+    ("cls", "html", "extra"),
+    [
+        (
+            AcreLegisScraper,
+            f'<div id="body-law"><p>{TEXT}</p></div>',
+            {"_html_link": "https://example.org/law"},
+        ),
+        (
+            LegislaAMScraper,
+            f'<div class="materia rounded"><p>{TEXT}</p></div>',
+            {"_html_link": "/law"},
+        ),
+        (
+            AmapaAlapScraper,
+            f"<table><tr><td><p>{TEXT}</p></td></tr></table>",
+            {"_html_link": "/law"},
+        ),
+        (
+            BahiaLegislaScraper,
+            f'<div class="field--name-body"><p>{TEXT}</p></div>',
+            {"_html_link": "/law"},
+        ),
+        (CearaAleceScraper, f"<main><p>{TEXT}</p></main>", {"type": "Resolução"}),
+        (ESAlesScraper, f"<p>{TEXT}</p>", {"doc_link": "/law", "norm_type": "Lei"}),
+        (MSAlemsScraper, f"<p>{TEXT}</p>", {"_html_link": "https://example.org/law"}),
+        (
+            ParanaCVScraper,
+            f'<form name="pesquisarAtoForm"><p>{TEXT}</p></form>',
+            {"id": "1"},
+        ),
+        (
+            SaoPauloAlespScraper,
+            f"<p>{TEXT}</p>",
+            {"text_url": "https://example.org/law"},
+        ),
+        (ICMBioScraper, f'<div class="texto-dou"><p>{TEXT}</p></div>', {}),
+    ],
+)
+async def test_html_fetch_returns_validated_document(cls, html, extra):
+    scraper = make_scraper(cls)
+    body = f"<html><body>{html}</body></html>"
+    scraper.http.request = AsyncMock(return_value=make_mock_response(body))
+    ref = {**document().model_dump(), **extra}
+    ref.pop("text_markdown")
+    result = await scraper.fetch(ref)
+    assert isinstance(result, Document)
+    assert "Art." in result.text_markdown
+    assert result.year == 2024 and result.type and result.situation
+    assert result.raw and result.raw_ext == ".html"
+    assert not any(k.startswith("_") for k in result.model_dump())
+
+
+async def test_rs_single_page_without_pagination_yields_records():
+    scraper = make_scraper(RSAlrsScraper)
+    html = """<table class="TableResultado"><tr><td>Lei</td><td><a onclick='open("123")'>123</a></td><td>01/01/2024</td><td>Summary</td></tr></table>"""
+    scraper.http.request = AsyncMock(return_value=make_mock_response(html))
+    refs = [r async for r in scraper.list_documents(2024)]
+    laws = [r for r in refs if not r.get("constitution")]
+    assert len(laws) == 1 and laws[0]["year"] == 2024
+    assert "123" in laws[0]["document_url"]
+    scraper.http.request.assert_awaited_once()
+    scraper.http.request.return_value = make_mock_response("<html>Error</html>")
+    with pytest.raises(ValueError, match="results table"):
+        [r async for r in scraper.list_documents(2024)]
+
+
+async def test_df_offsets_follow_page_size_even_if_first_page_is_short():
+    scraper = make_scraper(DFSinjScraper, _display_length=3)
+    scraper.http.request = AsyncMock(
+        side_effect=[
+            make_mock_json_response(
+                {
+                    "aaData": [
+                        {
+                            "_source": {
+                                "ch_norma": "1",
+                                "nm_tipo_norma": "Lei",
+                                "nr_norma": "1",
+                                "nm_situacao": "",
+                            }
+                        }
+                    ],
+                    "iTotalDisplayRecords": 7,
+                }
+            ),
+            make_mock_json_response({"aaData": [], "iTotalDisplayRecords": 7}),
+            make_mock_json_response({"aaData": [], "iTotalDisplayRecords": 7}),
+        ]
+    )
+    refs = [r async for r in scraper.list_documents(2024)]
+    assert len(refs) == 1
+    offsets = [
+        dict(c.kwargs["data"])["iDisplayStart"]
+        for c in scraper.http.request.await_args_list
+    ]
+    assert sorted(offsets) == [0, 3, 6]
+    assert refs[0]["situation"]
+
+
+async def test_conama_html_response_is_fetched_once():
+    scraper = make_scraper(ConamaScraper)
+    scraper.http.request = AsyncMock(
+        return_value=make_mock_response(f'<div class="texto-dou"><p>{TEXT}</p></div>')
+    )
+    doc = await scraper.fetch(
+        {"aid": 1, "numero": "1", "nomeato": "Resolução", "ano": 2024}
+    )
+    assert isinstance(doc, Document) and doc.raw_ext == ".html"
+    scraper.http.request.assert_awaited_once()
+
+
+async def test_conama_skips_rows_without_document_id_while_listing():
+    scraper = make_scraper(ConamaScraper)
+    rows = [
+        {"aid": None, "numero": "1", "nomeato": "Resolução"},
+        {"aid": 2, "numero": "2", "nomeato": "Resolução"},
+    ]
+    scraper.http.request = AsyncMock(
+        return_value=make_mock_json_response({"data": {"rows": rows, "total": 2}})
+    )
+    refs = [ref async for ref in scraper.list_documents(2024)]
+    assert [ref["aid"] for ref in refs] == [2]
+
+
+@pytest.mark.parametrize("status", ["", "<p>Situação: Vigente</p>"])
+def test_parana_article_revocation_does_not_revoke_document(status):
+    soup = BeautifulSoup(
+        f"{status}<p>Revogado pelo artigo 2: apenas o dispositivo anterior.</p>", "lxml"
+    )
+    assert ParanaCVScraper._infer_situation(soup) == DEFAULT_VALID_SITUATION
+
+
+async def test_amazonas_error_page_raises():
+    scraper = make_scraper(LegislaAMScraper)
+    scraper.http.request = AsyncMock(
+        return_value=make_mock_response('<div id="container"><h1>Error</h1></div>')
+    )
+    with pytest.raises(ValueError, match="error page"):
+        await scraper._get_docs_links("url")
+
+
+@pytest.mark.parametrize("alias", ["PB", "PI", "RR", "RN", "RO", "PA", "MA", "TO"])
+async def test_pdf_fetch_contracts(alias):
+    from test_pdf_pipeline import _make_digital_pdf
+
+    spec = next(spec for spec in SCRAPERS if alias.lower() in spec.names)
+    scraper = make_scraper(spec.cls)
+    pdf = _make_digital_pdf(TEXT)
+    scraper.http.request = AsyncMock(
+        return_value=make_mock_response(pdf, content_type="application/pdf")
+    )
+    ref = {**document().model_dump(), "_pdf_link": "https://example.org/law.pdf"}
+    ref.pop("text_markdown")
+    result = await scraper.fetch(ref)
+    assert isinstance(result, Document) and result.raw == pdf
+    assert result.raw_ext == ".pdf" and "Art." in result.text_markdown
+    assert not any(k.startswith("_") for k in result.model_dump())
+
+
+@pytest.mark.parametrize(
+    ("alias", "html", "extra"),
+    [
+        ("DF", f'<div id="div_texto"><p>{TEXT}</p></div>', {}),
+        (
+            "MG",
+            f'<a href="/texto">Texto atualizado</a><span class="textNorma"><p>{TEXT}</p></span>',
+            {"_html_link": "/details"},
+        ),
+        ("MT", f"<turbo-frame><p>{TEXT}</p></turbo-frame>", {"norm_link": "/lei/1"}),
+        (
+            "RJ",
+            f'<div id="divConteudo"><p>{TEXT}</p></div>',
+            {"_html_link": "https://example.org/doc"},
+        ),
+        ("PE", f'<div class="WordSection1"><p>{TEXT}</p></div>', {}),
+        ("SC", f"<p>{TEXT}</p>", {}),
+        (
+            "CamaraDep",
+            f'<div class="sessao"><a href="/texto">Texto - Publicação Original</a></div><div id="content"><p>{TEXT}</p></div>',
+            {"metadata_url": "https://example.org/details"},
+        ),
+    ],
+)
+async def test_other_html_fetch_contracts(alias, html, extra):
+    spec = next(spec for spec in SCRAPERS if alias.lower() in spec.names)
+    scraper = make_scraper(spec.cls)
+    body = f"<html><body>{html}</body></html>"
+    scraper.http.request = AsyncMock(return_value=make_mock_response(body))
+    ref = {**document().model_dump(), **extra}
+    ref.pop("text_markdown")
+    result = await scraper.fetch(ref)
+    assert isinstance(result, Document) and result.raw
+    assert result.type and result.situation and result.year == 2024
+    assert "Art." in result.text_markdown
+    assert not any(k.startswith("_") for k in result.model_dump())
+
+
+@pytest.mark.parametrize("alias", ["AL", "GO", "SE"])
+async def test_api_fetch_contracts(alias):
+    import base64
+
+    from test_pdf_pipeline import _make_digital_pdf
+
+    scraper = make_scraper(
+        next(spec.cls for spec in SCRAPERS if alias.lower() in spec.names)
+    )
+    ref = document().model_dump()
+    ref.pop("text_markdown")
+    if alias == "AL":
+        ref.update(
+            link={"key": "k", "acess": "a"},
+            numeroDocumento="1",
+            tipoDocumento={"descricao": "Lei Ordinária"},
+            _year=2024,
+        )
+        data = {
+            "arquivo": {
+                "nomeArquivo": "lei.pdf",
+                "base64": base64.b64encode(_make_digital_pdf(TEXT)).decode(),
+            }
+        }
+    elif alias == "GO":
+        ref.update(
+            id=1,
+            numero="1",
+            ano=2024,
+            tipo_legislacao={"id": 2, "nome": "Lei Ordinária"},
+        )
+        data = {
+            **ref,
+            "conteudo": f"<p>{TEXT}</p>",
+            "estado_legislacao": {"nome": "Vigente"},
+        }
+    else:
+        data = {
+            "data": {
+                "arquivoAtualizadoPdf": None,
+                "arquivo": {"caminho": "https://example.org/act.pdf"},
+                "idSituacao": None,
+                "ementa": "Ementa",
+            }
+        }
+    pdf = make_mock_response(_make_digital_pdf(TEXT), content_type="application/pdf")
+    scraper.http.request = AsyncMock(side_effect=[make_mock_json_response(data), pdf])
+    result = await scraper.fetch(ref)
+    assert isinstance(result, Document) and result.raw
+    assert result.year == 2024 and "Art." in result.text_markdown
+    assert not any(k.startswith("_") for k in result.model_dump())
+
+
+def test_document_strips_underscore_internal_keys():
+    data = {
+        **document().model_dump(),
+        "custom_field": "kept",
+        "_pdf_link": "https://example.org/secret.pdf",
+        "_html_link": "https://example.org/secret.html",
+        "_internal_id": 123,
+    }
+    doc = Document(**data)
+    dumped = doc.model_dump()
+    assert dumped["custom_field"] == "kept"
+    assert not any(k.startswith("_") for k in dumped)
+
+
+async def test_rs_fetch_defaults_status_and_resolves_relative_pdf():
+    from test_pdf_pipeline import _make_digital_pdf
+
+    scraper = make_scraper(RSAlrsScraper)
+    pdf = _make_digital_pdf(TEXT)
+    scraper.http.request = AsyncMock(
+        side_effect=[
+            make_mock_response(
+                '<table><tr><td>Links:</td><td><a href="text.asp">Texto</a></td></tr></table>'
+            ),
+            make_mock_response('<iframe src="../files/lei.pdf"></iframe>'),
+            make_mock_response(pdf, content_type="application/pdf"),
+        ]
+    )
+    ref = {
+        **document().model_dump(),
+        "_html_link": "https://www.al.rs.gov.br/legis/M010/details.asp",
+    }
+    ref.pop("text_markdown")
+    result = await scraper.fetch(ref)
+    assert result.situation == DEFAULT_VALID_SITUATION
+    assert result.document_url == "https://www.al.rs.gov.br/legis/files/lei.pdf"
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [("", DEFAULT_VALID_SITUATION), ('<p class="situacao">Revogada</p>', "Revogada")],
+)
+async def test_rj_status_scoped_before_cleaning(status, expected):
+    from legisbr.scrapers.states.rj import RJAlerjScraper
+
+    scraper = make_scraper(RJAlerjScraper)
+    html = f'<div id="divConteudo">{status}<p>{TEXT}</p><p>Revogado apenas o artigo anterior.</p></div>'
+    scraper.http.request.side_effect = [make_mock_response(html)]
+    ref = {**document().model_dump(), "_html_link": "https://example.org/doc"}
+    ref.pop("text_markdown")
+    assert (await scraper.fetch(ref)).situation == expected
+
+
+def test_all_scraper_paginate_calls_are_wrapped_in_aclosing():
+    import ast
+    from pathlib import Path
+
+    scrapers_dir = Path(__file__).resolve().parents[2] / "src" / "legisbr" / "scrapers"
+    unwrapped: list[str] = []
+
+    for path in sorted(scrapers_dir.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        parents: dict[ast.AST, ast.AST] = {}
+        for node in ast.walk(tree):
+            for child in ast.iter_child_nodes(node):
+                parents[child] = node
+
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "paginate"
+            ):
+                parent = parents.get(node)
+                grandparent = parents.get(parent) if parent is not None else None
+                great_grandparent = (
+                    parents.get(grandparent) if grandparent is not None else None
+                )
+                is_aclosing_call = (
+                    isinstance(parent, ast.Call)
+                    and (
+                        (
+                            isinstance(parent.func, ast.Name)
+                            and parent.func.id == "aclosing"
+                        )
+                        or (
+                            isinstance(parent.func, ast.Attribute)
+                            and parent.func.attr == "aclosing"
+                        )
+                    )
+                    and len(parent.args) == 1
+                    and parent.args[0] is node
+                )
+                is_async_with = isinstance(grandparent, ast.withitem) and isinstance(
+                    great_grandparent, ast.AsyncWith
+                )
+                if not (is_aclosing_call and is_async_with):
+                    rel = path.relative_to(scrapers_dir.parents[2])
+                    unwrapped.append(f"{rel}:{node.lineno}")
+
+    assert unwrapped == [], f"Unwrapped paginate() calls: {unwrapped}"
+
+
+async def test_paginate_early_break_cancels_tasks_immediately():
+    import asyncio
+
+    from legisbr.core.query import Query
+    from legisbr.scrapers.states.pa import ParaAlepaScraper
+
+    scraper = make_scraper(ParaAlepaScraper, workers=8)
+    page1_html = """
+    <html><body>
+      <span id="result-count">200</span>
+      <table id="leis"><tbody id="tbody-leis">
+        <tr>
+          <td class="td-num">nº 1 <small>2024</small></td>
+          <td class="td-ementa">Dispõe sobre teste.</td>
+          <td><a class="btn-pdf-t" href="/pdfs/lei1.pdf">PDF</a></td>
+        </tr>
+      </tbody></table>
+      <div id="paginacao"><a href="?ano=2024&amp;tipo=3&amp;p=20">20</a></div>
+    </body></html>
+    """
+    never_finished = asyncio.Event()
+    baseline_tasks = asyncio.all_tasks()
+
+    async def fake_request(url: str, **_kwargs):
+        if "p=1" in url:
+            return make_mock_response(page1_html)
+        await never_finished.wait()
+        return make_mock_response(page1_html)
+
+    scraper.http.request = AsyncMock(side_effect=fake_request)
+    refs = [
+        ref
+        async for ref in scraper.search_refs(
+            Query(years=2024, type="Lei Ordinária", limit=1),
+            strict_native=True,
+        )
+    ]
+    assert len(refs) == 1
+    leaked = asyncio.all_tasks() - baseline_tasks
+    assert leaked == set(), f"Leaked paginate tasks after early break: {leaked}"

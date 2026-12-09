@@ -1,0 +1,390 @@
+"""Santa Catarina state legislation scraper.
+
+Scrapes the ALESC legislation system at ``leis.alesc.sc.gov.br``.
+The site is a NextJS app with server-rendered HTML.
+
+Search: GET ``/legislativo?ano={year}&page={page}&pageSize=50`` (legislative acts)
+        GET ``/executivo?ano={year}&page={page}&pageSize=50`` (executive decrees)
+Document: GET ``/ato-normativo/{path}/{id}`` returns full HTML content.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import aclosing
+from contextvars import Token
+from dataclasses import replace
+from urllib.parse import urljoin
+
+from bs4 import BeautifulSoup
+
+from legisbr.core.convert import calc_pages, strip_html_chrome
+from legisbr.core.document import DocRef, Document, clean_title
+from legisbr.core.query import (
+    Query,
+    SearchCapabilities,
+    UnsupportedQueryError,
+    match_type_entry,
+    matches_query,
+    normalize_search_text,
+)
+from legisbr.core.scraper import (
+    DEFAULT_INVALID_SITUATION,
+    DEFAULT_VALID_SITUATION,
+    BaseScraper,
+    _search_error_handler,
+)
+
+_RE_TYPE_FROM_TITLE = re.compile(
+    "^(ATO DA MESA|LEI COMPLEMENTAR|LEI|DECRETO LEGISLATIVO|DECRETO-LEI|DECRETO|EMENDA CONSTITUCIONAL|RESOLUÇÃO|PORTARIA|INSTRUÇÃO NORMATIVA)",
+    re.IGNORECASE,
+)
+_LOWERCASE_TYPE_WORDS = frozenset({"da", "de", "do", "das", "dos", "e"})
+_RE_HEADER_REVOKED = re.compile(r"\brevogad[ao]\s+pel[ao]\b", re.IGNORECASE)
+_RE_BODY_START = re.compile(r"^(?:art\.?\s*1|artigo\s+1)\b", re.IGNORECASE)
+# Executive titles are "<CODE>-<number> <date>" (INT-000001); names confirmed from the
+# pages' TipoNorma meta ("Instrução Normativa - INT"). Never store the code as the type.
+_RE_CODE_TITLE = re.compile("^([A-Z]{2,4})-\\d+")
+_EXEC_CODES = {
+    "DEC": "Decreto",
+    "DEL": "Decreto-Lei",
+    "INT": "Instrução Normativa",
+    "MPV": "Medida Provisória",
+    "ONI": "Orientação Normativa",
+    "PRT": "Portaria",
+    "PRV": "Provimento",
+    "RES": "Resolução",
+}
+TYPES = {
+    "Constituição Estadual": "/ato-normativo/legislativo/52785",
+    "Legislativo": "legislativo",
+    "Executivo": "executivo",
+}
+_NORM_TYPE_BRANCHES: dict[str, tuple[str, ...]] = {
+    "decreto": ("Executivo",),
+    "decreto-lei": ("Executivo",),
+    "instrucao normativa": ("Executivo",),
+    "medida provisoria": ("Executivo",),
+    "orientacao normativa": ("Executivo",),
+    "provimento": ("Executivo",),
+    "portaria": ("Executivo", "Legislativo"),
+    "resolucao": ("Executivo", "Legislativo"),
+    "lei": ("Legislativo",),
+    "lei complementar": ("Legislativo",),
+    "emenda constitucional": ("Legislativo",),
+    "ato da mesa": ("Legislativo",),
+    "decreto legislativo": ("Legislativo",),
+}
+SITUATIONS: list[str] = []
+_CONSTITUTION_YEAR = 1989
+_PAGE_SIZE = 50
+_RE_TOTAL_RESULTS = re.compile(
+    r"Exibindo\s+\d+\s*-\s*\d+\s+de\s+(\d[\d.]*)", re.IGNORECASE
+)
+
+
+class SantaCatarinaScraper(BaseScraper):
+    """Scraper for Santa Catarina legislation (leis.alesc.sc.gov.br).
+
+    Year start (earliest on source): 1946
+    """
+
+    types = TYPES
+    situations = SITUATIONS
+    name = "SANTA_CATARINA"
+    base_url = "https://leis.alesc.sc.gov.br"
+    capabilities = SearchCapabilities(native_year=True, native_type=True)
+
+    @staticmethod
+    def _title_case_type(raw: str) -> str:
+        words = raw.split()
+        return " ".join(
+            word.lower()
+            if idx > 0 and word.lower() in _LOWERCASE_TYPE_WORDS
+            else word.title()
+            for idx, word in enumerate(words)
+        )
+
+    @classmethod
+    def _infer_type(cls, title: str) -> str:
+        if code := _RE_CODE_TITLE.match(title):
+            if code[1] not in _EXEC_CODES:
+                raise ValueError(f"Unknown SC act code {code[1]!r} in {title!r}")
+            return _EXEC_CODES[code[1]]
+        m = _RE_TYPE_FROM_TITLE.match(title)
+        if m:
+            return cls._title_case_type(m.group(1))
+        prefix_match = re.match(
+            "(.+?)(?:\\s+(?:n[º°o]|n\\.|número)\\s*\\d|\\s+\\d)", title, re.IGNORECASE
+        )
+        raw_type = prefix_match.group(1).strip() if prefix_match else title
+        return cls._title_case_type(raw_type) if raw_type.isupper() else raw_type
+
+    @staticmethod
+    def _find_meta_content(soup: BeautifulSoup, name: str) -> str:
+        target = name.casefold()
+        for meta in soup.find_all("meta"):
+            meta_name = str(meta.get("name") or "").strip().casefold()
+            if meta_name == target:
+                return " ".join(str(meta.get("content") or "").split())
+        return ""
+
+    @classmethod
+    def _extract_summary(cls, soup: BeautifulSoup) -> str:
+        meta_ementa = cls._find_meta_content(soup, "Ementa")
+        if meta_ementa:
+            return meta_ementa
+        ementa_p = soup.find("p", class_=re.compile(r"\bementa\b", re.IGNORECASE))
+        if ementa_p:
+            return " ".join(ementa_p.get_text(" ", strip=True).split())
+        return ""
+
+    @classmethod
+    def _extract_situation(cls, soup: BeautifulSoup) -> str:
+        vigente = cls._find_meta_content(soup, "Vigente").casefold()
+        if vigente == "sim":
+            return "Vigente"
+        if vigente in {"nao", "não"}:
+            return "Não vigente"
+        for el in soup.find_all(["p", "div", "span", "td"], limit=40):
+            if el.find(["p", "div"]):
+                continue
+            text = " ".join(el.get_text(" ", strip=True).split())
+            if not text:
+                continue
+            if _RE_BODY_START.match(text):
+                break
+            if len(text) < 250 and _RE_HEADER_REVOKED.search(text):
+                if not re.search(r"\bfica(?:m)?\s+revogad", text, re.IGNORECASE):
+                    return DEFAULT_INVALID_SITUATION
+        return "Não consta"
+
+    async def fetch(self, doc_info: dict) -> Document:
+        """Fetch the server-rendered document HTML and convert to markdown."""
+        doc_info = dict(doc_info)
+        if not doc_info.get("constitution"):
+            doc_info["type"] = self._infer_type(" ".join(doc_info["title"].split()))
+        document_url = doc_info["document_url"]
+        response = await self.http.request(document_url)
+        soup = response.soup()
+        summary = self._extract_summary(soup)
+        if summary and not doc_info.get("summary"):
+            doc_info["summary"] = summary
+        strip_html_chrome(soup)
+        doc_info["situation"] = self._extract_situation(soup)
+        return await self.fetch_html(
+            doc_info, str(soup), document_url, response.content, ".html"
+        )
+
+    def _listing_url(self, path: str, year: int, page: int) -> str:
+        return f"{self.base_url}/{path}?ano={year}&page={page}&pageSize={_PAGE_SIZE}&sort=data_desc"
+
+    @staticmethod
+    def _parse_listing_page(
+        soup: BeautifulSoup, page: int
+    ) -> tuple[list[tuple[str, str]], int | None]:
+        links = soup.select('.card-title a[href*="/ato-normativo/"]')
+        page_text = soup.get_text(" ", strip=True)
+        if not links and not any(
+            marker in page_text
+            for marker in (
+                "Resultados da Pesquisa",
+                "Exibindo ",
+                "Nenhum resultado encontrado",
+            )
+        ):
+            raise ValueError(f"Malformed SC listing page {page}")
+        items: list[tuple[str, str]] = []
+        for link in links:
+            href = link.get("href")
+            title = link.get_text(strip=True)
+            if not isinstance(href, str) or not href or not title:
+                continue
+            items.append((href, title))
+        total_match = _RE_TOTAL_RESULTS.search(page_text)
+        total = (
+            int(total_match.group(1).replace(".", ""))
+            if total_match is not None
+            else None
+        )
+        return (items, total)
+
+    async def list_type(
+        self, year: int, norm_type: str, path: str
+    ) -> AsyncIterator[dict]:
+        if norm_type == "Constituição Estadual":
+            # The constitution is only linked from every page's footer; list it once.
+            if year == _CONSTITUTION_YEAR or (
+                bool(self.years)
+                and _CONSTITUTION_YEAR not in self.years
+                and year == self.years.start
+            ):
+                yield {
+                    "year": _CONSTITUTION_YEAR,
+                    "type": norm_type,
+                    "title": "Constituição do Estado de Santa Catarina",
+                    "document_url": f"{self.base_url}{path}",
+                    "situation": DEFAULT_VALID_SITUATION,
+                    "constitution": True,
+                }
+            return
+
+        first_soup = (await self.http.request(self._listing_url(path, year, 1))).soup()
+        first_items, total = self._parse_listing_page(first_soup, 1)
+        seen: set[str] = set()
+        emitted = 0
+        for href, title in first_items:
+            if href in seen:
+                continue
+            seen.add(href)
+            emitted += 1
+            yield {
+                "year": year,
+                "type": norm_type,
+                "title": title,
+                "document_url": urljoin(self.base_url, href),
+                "situation": DEFAULT_VALID_SITUATION,
+            }
+        if emitted == 0:
+            return
+
+        if total is not None:
+            total_pages = calc_pages(total, _PAGE_SIZE)
+            if total_pages <= 1:
+                return
+
+            async def fetch_page(page: int) -> list[DocRef]:
+                soup = (
+                    await self.http.request(self._listing_url(path, year, page))
+                ).soup()
+                items, _ = self._parse_listing_page(soup, page)
+                return [
+                    {
+                        "year": year,
+                        "type": norm_type,
+                        "title": title,
+                        "document_url": urljoin(self.base_url, href),
+                        "situation": DEFAULT_VALID_SITUATION,
+                        "_href": href,
+                    }
+                    for href, title in items
+                ]
+
+            async with aclosing(
+                self.paginate(fetch_page, total_pages, start=2)
+            ) as refs:
+                async for ref in refs:
+                    href = ref.pop("_href")
+                    if href in seen:
+                        continue
+                    seen.add(href)
+                    yield ref
+            return
+
+        page = 2
+        while True:
+            soup = (await self.http.request(self._listing_url(path, year, page))).soup()
+            items, _ = self._parse_listing_page(soup, page)
+            new_links: list[tuple[str, str]] = []
+            for href, title in items:
+                if href in seen:
+                    continue
+                seen.add(href)
+                new_links.append((href, title))
+            if not new_links:
+                break
+            for href, title in new_links:
+                yield {
+                    "year": year,
+                    "type": norm_type,
+                    "title": title,
+                    "document_url": urljoin(self.base_url, href),
+                    "situation": DEFAULT_VALID_SITUATION,
+                }
+            page += 1
+
+    async def search_refs(
+        self,
+        query: Query,
+        *,
+        strict_native: bool = False,
+        on_error: Callable[[DocRef, Exception], Awaitable[None] | None] | None = None,
+    ) -> AsyncIterator[DocRef]:
+        """Support both portal branches (Legislativo/Executivo) and real norm types."""
+        if strict_native and not self.capabilities.supports_query(query):
+            raise UnsupportedQueryError(
+                f"{self.name} does not natively support {query!r} "
+                f"(capabilities={self.capabilities!r})"
+            )
+        if query.limit == 0:
+            return
+
+        is_branch_filter = False
+        selected_branches: list[tuple[str, str]]
+        if query.type is not None:
+            branch_match = match_type_entry(TYPES, query.type)
+            if branch_match is not None:
+                selected_branches = [branch_match]
+                is_branch_filter = branch_match[0] in {"Legislativo", "Executivo"}
+            else:
+                branch_names = _NORM_TYPE_BRANCHES.get(
+                    normalize_search_text(query.type)
+                )
+                if branch_names is None:
+                    return
+                selected_branches = [(name, TYPES[name]) for name in branch_names]
+        else:
+            selected_branches = list(TYPES.items())
+
+        async def _on_search_error(err_ref: DocRef, exc: Exception) -> None:
+            await self._report_search_error(err_ref, exc, on_error)
+
+        check_query = replace(query, type=None) if is_branch_filter else query
+        yielded = 0
+        token: Token[Callable[[DocRef, Exception], Awaitable[None]] | None] | None = (
+            None
+        )
+        try:
+            for year in query.year_range(self.years):
+                for branch_name, branch_path in selected_branches:
+                    try:
+                        token = _search_error_handler.set(_on_search_error)
+                        async with aclosing(
+                            self.list_type(year, branch_name, branch_path)
+                        ) as refs:
+                            async for raw_ref in refs:
+                                _search_error_handler.reset(token)
+                                token = None
+                                ref = dict(raw_ref)
+                                ref.setdefault("year", year)
+                                if isinstance(ref.get("title"), str):
+                                    ref["title"] = clean_title(ref["title"])
+                                    if not ref.get("constitution"):
+                                        try:
+                                            ref["type"] = self._infer_type(ref["title"])
+                                        except ValueError:
+                                            pass
+                                if matches_query(ref, check_query):
+                                    yield ref
+                                    yielded += 1
+                                    if (
+                                        query.limit is not None
+                                        and yielded >= query.limit
+                                    ):
+                                        return
+                                token = _search_error_handler.set(_on_search_error)
+                    except Exception as exc:
+                        if token is not None:
+                            _search_error_handler.reset(token)
+                            token = None
+                        await self._report_search_error(
+                            {"year": year, "type": branch_name}, exc, on_error
+                        )
+                    finally:
+                        if token is not None:
+                            _search_error_handler.reset(token)
+                            token = None
+        finally:
+            if token is not None:
+                _search_error_handler.reset(token)

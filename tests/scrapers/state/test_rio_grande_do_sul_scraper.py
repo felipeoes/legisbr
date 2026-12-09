@@ -1,60 +1,25 @@
-"""Tests for RSAlrsScraper (Rio Grande do Sul).
+"Parser and metadata regression tests for rio_grande_do_sul_scraper."
 
-Covers:
-- TYPES constant: empty dict (type is inferred during scraping)
-- SITUATIONS constant: 'Não consta' present
-- Class docstring accessible (__doc__ is not None)
-- _iterate_situations NOT set
-- _build_search_url: year and page are embedded in URL
-- _get_html_string: returns empty if no table, returns html_string if enough rows
-- _get_doc_data:
-  - failed first soup → None
-  - "página não pode ser exibida" in first soup → None
-  - second soup is falsy → None
-  - second soup indicates no text → None
-  - no PDF link found (no iframe, no window.open) → None
-  - invalid markdown (_valid_markdown) → None
-  - valid markdown (html path) → correct dict shape
-  - valid markdown (pdf path) → correct dict shape
-- _before_scrape: delegates to _fetch_and_save_constitution
+from __future__ import annotations
 
-Run with:
-    .venv/bin/pytest tests/test_rio_grande_do_sul_scraper.py -v
-"""
-
-from unittest.mock import AsyncMock, MagicMock
+import subprocess
+import sys
 
 import pytest
-from base_tests import ScraperClassTests, SituationsConstantTests, TypesConstantTests
 from bs4 import BeautifulSoup
-from conftest import make_base_scraper, make_failed_request
-
-from src.scraper.state_legislation.rio_grande_do_sul import (
-    SITUATIONS,
-    TYPES,
-    RSAlrsScraper,
+from conftest import make_mock_response, make_scraper
+from parser_assertions import (
+    ScraperClassTests,
+    SituationsConstantTests,
+    TypesConstantTests,
 )
 
-# ---------------------------------------------------------------------------
-# Factory helper
-# ---------------------------------------------------------------------------
+from legisbr.scrapers.states.rs import SITUATIONS, TYPES, RSAlrsScraper
 
 
 def _make_scraper(**kwargs) -> RSAlrsScraper:
-    """Instantiate RSAlrsScraper bypassing __init__ (no network, no I/O)."""
-    return make_base_scraper(
-        RSAlrsScraper,
-        "https://www.al.rs.gov.br",
-        "RIO_GRANDE_DO_SUL",
-        TYPES,
-        situations=SITUATIONS,
-        **kwargs,
-    )
-
-
-# ---------------------------------------------------------------------------
-# TYPES constant
-# ---------------------------------------------------------------------------
+    """Instantiate RSAlrsScraper with injected dependencies."""
+    return make_scraper(RSAlrsScraper, **kwargs)
 
 
 class TestTypesConstant(TypesConstantTests):
@@ -62,11 +27,6 @@ class TestTypesConstant(TypesConstantTests):
     EXPECTED_COUNT = 0
     REQUIRED_KEYS = set()
     REQUIRE_INT_VALUES = False
-
-
-# ---------------------------------------------------------------------------
-# SITUATIONS constant
-# ---------------------------------------------------------------------------
 
 
 class TestSituationsConstant(SituationsConstantTests):
@@ -78,19 +38,9 @@ class TestSituationsConstant(SituationsConstantTests):
         assert "Não consta" in SITUATIONS
 
 
-# ---------------------------------------------------------------------------
-# Class-level attributes
-# ---------------------------------------------------------------------------
-
-
 class TestClassAttributes(ScraperClassTests):
     SCRAPER_CLS = RSAlrsScraper
     STATE_NAME = "Rio Grande do Sul"
-
-
-# ---------------------------------------------------------------------------
-# _build_search_url
-# ---------------------------------------------------------------------------
 
 
 class TestBuildSearchUrl:
@@ -111,7 +61,6 @@ class TestBuildSearchUrl:
         url = scraper._build_search_url(2022, 2)
         assert "M0100017.asp" in url
         assert "txtPage=2" in url
-        # Year should NOT appear — server uses session state for filters
         assert "TxtAno" not in url
 
     def test_page_n_uses_txtpage_param(self):
@@ -124,10 +73,10 @@ class TestBuildSearchUrl:
         url = scraper._build_search_url(2022, 1)
         assert url.startswith("https://www.al.rs.gov.br")
 
-
-# ---------------------------------------------------------------------------
-# _clean_rs_markdown
-# ---------------------------------------------------------------------------
+    def test_requests_5000_docs_per_page(self):
+        scraper = _make_scraper()
+        assert "cmbNumero_Docs=5000" in scraper._build_search_url(2024, 1)
+        assert "txtNumDocs=5000" in scraper._build_search_url(2024, 2)
 
 
 class TestCleanRsMarkdown:
@@ -176,275 +125,543 @@ class TestCleanRsMarkdown:
         result = scraper._clean_rs_markdown(text)
         assert result == text
 
+    def test_keeps_inline_image_lines(self):
+        scraper = _make_scraper()
+        image = "![](data:image/png;base64,AAAA)"
+        text = f"Art. 1º\n{image}\nhttp://www.al.rs.gov.br/legis  2\nArt. 2º"
+        assert scraper._clean_rs_markdown(text) == f"Art. 1º\n{image}\nArt. 2º"
 
-# ---------------------------------------------------------------------------
-# _get_html_string
-# ---------------------------------------------------------------------------
+    def test_multi_megabyte_image_line_is_linear(self):
+        """Embedded base64 images are one huge line; a backtracking regex froze the event loop.
+
+        A subprocess is the only reliable timeout: the regex holds the GIL.
+        """
+        code = (
+            "from legisbr.scrapers.states.rs import RSAlrsScraper as S; "
+            "S._clean_rs_markdown('![](data:,' + 'A' * 1_000_000 + ')')"
+        )
+        subprocess.run([sys.executable, "-c", code], timeout=10, check=True)
 
 
 class TestGetHtmlString:
     def test_no_table_returns_empty(self):
         scraper = _make_scraper()
-        soup = BeautifulSoup("<html><body><p>texto</p></body></html>", "html.parser")
+        soup = BeautifulSoup("<html><body><p>texto</p></body></html>", "lxml")
         result = scraper._get_html_string(soup)
         assert result == ""
 
     def test_few_rows_returns_empty(self):
         scraper = _make_scraper()
-        rows = "".join(f"<tr><td>row {i}</td></tr>" for i in range(3))
+        rows = "".join((f"<tr><td>row {i}</td></tr>" for i in range(3)))
         html = f"<html><body><table><tbody>{rows}</tbody></table></body></html>"
-        soup = BeautifulSoup(html, "html.parser")
+        soup = BeautifulSoup(html, "lxml")
         result = scraper._get_html_string(soup)
         assert result == ""
 
     def test_enough_rows_returns_html_string(self):
         scraper = _make_scraper()
-        rows = "".join(f"<tr><td>row {i}</td></tr>" for i in range(7))
+        rows = "".join((f"<tr><td>row {i}</td></tr>" for i in range(7)))
         html = f"<html><body><table><tbody>{rows}</tbody></table></body></html>"
-        soup = BeautifulSoup(html, "html.parser")
+        soup = BeautifulSoup(html, "lxml")
         result = scraper._get_html_string(soup)
-        assert result  # should be non-empty
-
-
-# ---------------------------------------------------------------------------
-# _get_doc_data — string= not text= (no DeprecationWarning)
-# ---------------------------------------------------------------------------
+        assert result
 
 
 class TestGetDocDataStringKwarg:
     @pytest.mark.asyncio
     async def test_no_deprecation_warning_for_find(self):
         """Ensure text= was replaced by string= — no BeautifulSoup DeprecationWarning."""
-        html = (
-            "<html><body>"
-            "<table><tr>"
-            "<td>Situação:</td><td>Vigente</td>"
-            "</tr><tr>"
-            "<td>Assunto:</td><td>Administração</td>"
-            "</tr><tr>"
-            "<td>Links:</td><td><a href='/link.html'>texto</a></td>"
-            "</tr></table>"
-            "</body></html>"
-        )
-        soup = BeautifulSoup(html, "html.parser")
+        html = "<html><body><table><tr><td>Situação:</td><td>Vigente</td></tr><tr><td>Assunto:</td><td>Administração</td></tr><tr><td>Links:</td><td><a href='/link.html'>texto</a></td></tr></table></body></html>"
+        soup = BeautifulSoup(html, "lxml")
         import warnings
 
         with warnings.catch_warnings():
             warnings.simplefilter("error")
-            # These three calls must NOT raise DeprecationWarning
             soup.find("td", string="Situação:")
             soup.find("td", string="Assunto:")
             import re
 
-            soup.find("td", string=re.compile(r"Links:"))
+            soup.find("td", string=re.compile("Links:"))
 
 
-# ---------------------------------------------------------------------------
-# _get_doc_data
-# ---------------------------------------------------------------------------
-
-
-class TestGetDocData:
-    def _make_doc(self, **kwargs):
-        base = {
-            "html_link": "https://www.al.rs.gov.br/legis/M010/M0100018.asp?Hid_IdNorma=72606",
-            "type": "Decreto",
-            "title": "Decreto 42 DE 01/01/2020",
-            "date": "01/01/2020",
-            "summary": "Trata de algo",
-            "year": 2020,
-        }
-        base.update(kwargs)
-        return base
-
-    def _make_first_soup(
-        self, situacao="Vigente", assunto="Geral", link="/link.html"
-    ) -> BeautifulSoup:
-        html = (
-            "<html><body>"
-            "<table><tr>"
-            f"<td>Situação:</td><td>{situacao}</td>"
-            "</tr><tr>"
-            f"<td>Assunto:</td><td>{assunto}</td>"
-            "</tr><tr>"
-            f"<td>Links:</td><td><a href='{link}'>texto</a></td>"
-            "</tr></table>"
-            "</body></html>"
+class TestFetchHtmlNorm:
+    async def test_stores_raw_http_html_body(self):
+        scraper = _make_scraper()
+        meta = (
+            "<html><body><table>"
+            "<tr><td>Situação:</td><td>Vigente</td></tr>"
+            "<tr><td>Assunto:</td><td>Administração</td></tr>"
+            "<tr><td>Links:</td><td><a href='M0100099.asp?Hid_IdNorma=1'>Texto</a></td></tr>"
+            "</table></body></html>"
         )
-        return BeautifulSoup(html, "html.parser")
-
-    @pytest.mark.asyncio
-    async def test_failed_first_soup_returns_none(self):
-        scraper = _make_scraper()
-        failed = make_failed_request()
-        scraper.request_service.get_soup = AsyncMock(return_value=failed)
-        scraper._save_doc_error = AsyncMock()
-        result = await scraper._get_doc_data(self._make_doc())
-        assert result is None
-
-    @pytest.mark.asyncio
-    async def test_first_soup_page_not_displayed_returns_none(self):
-        scraper = _make_scraper()
-        html = "<html><body><p>a página não pode ser exibida</p></body></html>"
-        soup = BeautifulSoup(html, "html.parser")
-        scraper.request_service.get_soup = AsyncMock(return_value=soup)
-        scraper._save_doc_error = AsyncMock()
-        result = await scraper._get_doc_data(self._make_doc())
-        assert result is None
-        scraper._save_doc_error.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_second_soup_falsy_returns_none(self):
-        scraper = _make_scraper()
-        first_soup = self._make_first_soup(link="/link.html")
-        failed = make_failed_request()
-        scraper.request_service.get_soup = AsyncMock(side_effect=[first_soup, failed])
-        scraper._save_doc_error = AsyncMock()
-        result = await scraper._get_doc_data(self._make_doc())
-        assert result is None
-        scraper._save_doc_error.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_second_soup_no_text_returns_none(self):
-        scraper = _make_scraper()
-        first_soup = self._make_first_soup(link="/link.html")
-        second_html = "<html><body><p>norma sem texto disponível</p></body></html>"
-        second_soup = BeautifulSoup(second_html, "html.parser")
-        scraper.request_service.get_soup = AsyncMock(
-            side_effect=[first_soup, second_soup]
+        rows = "".join(f"<tr><td>cabeçalho {i}</td></tr>" for i in range(6))
+        text = (
+            f"<html><body><table><tbody>{rows}<tr><td>Art. 1º Fica instituído o "
+            "programa estadual de teste. Art. 2º Esta lei entra em vigor."
+            "</td></tr></tbody></table></body></html>"
         )
-        scraper._save_doc_error = AsyncMock()
-        result = await scraper._get_doc_data(self._make_doc())
-        assert result is None
+        scraper.http.request.side_effect = [
+            make_mock_response(meta),
+            make_mock_response(text),
+        ]
+        doc = await scraper.fetch(
+            {
+                "year": 2012,
+                "type": "Lei ordinária",
+                "title": "Lei ordinária 1 DE 01/01/2012",
+                "situation": "Não consta revogação expressa",
+                "_html_link": "https://www.al.rs.gov.br/legis/M010/M0100018.asp?Hid_IdNorma=1",
+                "document_url": "https://www.al.rs.gov.br/legis/M010/M0100018.asp?Hid_IdNorma=1",
+            }
+        )
+        assert doc.raw == text.encode()
+        assert doc.raw_ext == ".html"
+        assert (
+            doc.document_url
+            == "https://www.al.rs.gov.br/legis/M010/M0100099.asp?Hid_IdNorma=1"
+        )
+        assert "programa estadual de teste" in doc.text_markdown
+        assert doc.situation == "Vigente"
 
-    @pytest.mark.asyncio
-    async def test_no_pdf_link_returns_none(self):
-        """No iframe and no window.open → None with error saved."""
+    def test_get_html_string_preserves_markup_images_and_rejects_iframe_or_empty(self):
         scraper = _make_scraper()
-        first_soup = self._make_first_soup(link="/link.html")
-        # second soup: table has ≤5 rows (no HTML text) and no iframe/window.open
-        rows = "".join(f"<tr><td>row {i}</td></tr>" for i in range(3))
-        second_html = f"<html><body><table><tbody>{rows}</tbody></table></body></html>"
-        second_soup = BeautifulSoup(second_html, "html.parser")
-        scraper.request_service.get_soup = AsyncMock(
-            side_effect=[first_soup, second_soup]
-        )
-        scraper._is_already_scraped = MagicMock(return_value=False)
-        scraper._save_doc_error = AsyncMock()
-        result = await scraper._get_doc_data(self._make_doc())
-        assert result is None
-        scraper._save_doc_error.assert_called_once()
+        prefix = "".join(f"<tr><td>row {i}</td></tr>" for i in range(6))
 
-    @pytest.mark.asyncio
-    async def test_invalid_markdown_html_path_returns_none(self):
+        soup_img = BeautifulSoup(
+            f'<html><body><table><tbody>{prefix}<tr><td><p>Art. 1º</p><img src="img/brasao.png"/></td></tr></tbody></table></body></html>',
+            "lxml",
+        )
+        html_str = scraper._get_html_string(soup_img)
+        assert "<p>Art. 1º</p>" in html_str
+        assert '<img src="img/brasao.png"' in html_str
+
+        soup_iframe = BeautifulSoup(
+            f'<html><body><table><tbody>{prefix}<tr><td><iframe src="norma.pdf"></iframe></td></tr></tbody></table></body></html>',
+            "lxml",
+        )
+        assert scraper._get_html_string(soup_iframe) == ""
+
+        soup_empty = BeautifulSoup(
+            f"<html><body><table><tbody>{prefix}<tr><td>   </td></tr></tbody></table></body></html>",
+            "lxml",
+        )
+        assert scraper._get_html_string(soup_empty) == ""
+
+    async def test_fetch_resolves_root_relative_link_uses_base_url_and_preserves_window_open_case(
+        self,
+    ):
+        from unittest.mock import AsyncMock
+
+        from legisbr.core.http import HttpError
+
         scraper = _make_scraper()
-        # Build a second soup with enough rows so html_string is non-empty
-        rows = "".join(f"<tr><td>row {i}</td></tr>" for i in range(7))
-        second_html = f"<html><body><table><tbody>{rows}</tbody></table></body></html>"
-        first_soup = self._make_first_soup(link="/link.html")
-        second_soup = BeautifulSoup(second_html, "html.parser")
-        scraper.request_service.get_soup = AsyncMock(
-            side_effect=[first_soup, second_soup]
+        meta = (
+            "<html><body><table>"
+            "<tr><td>Situação:</td><td>Vigente</td></tr>"
+            "<tr><td>Links:</td><td><a href='/legis/M010/M0100099.asp?Hid_IdNorma=1'>Texto</a></td></tr>"
+            "</table></body></html>"
         )
-        scraper._fetch_soup_and_mhtml = AsyncMock(return_value=(second_soup, b"MHTML"))
-        scraper._is_already_scraped = MagicMock(return_value=False)
-        scraper._get_markdown = AsyncMock(return_value="short")
-        scraper._save_doc_error = AsyncMock()
-        result = await scraper._get_doc_data(self._make_doc())
-        assert result is None
-        scraper._save_doc_error.assert_called_once()
+        rows = "".join(f"<tr><td>cabeçalho {i}</td></tr>" for i in range(6))
+        text = (
+            f"<html><body><table><tbody>{rows}<tr><td>"
+            "<p>Art. 1º Fica instituído o programa estadual gaúcho com imagem.</p>"
+            '<img src="figuras/mapa.png"/>'
+            "</td></tr></tbody></table></body></html>"
+        )
+        requested_urls: list[str] = []
 
-    @pytest.mark.asyncio
-    async def test_valid_markdown_html_path_returns_dict(self):
+        async def request(url: str, **_):
+            requested_urls.append(url)
+            if "M0100018.asp" in url:
+                return make_mock_response(meta)
+            if "M0100099.asp" in url:
+                return make_mock_response(text)
+            raise HttpError(url, 404, "Not Found")
+
+        scraper.http.request = AsyncMock(side_effect=request)
+        # Also exercise fallback to document_url when _html_link is absent.
+        doc = await scraper.fetch(
+            {
+                "year": 2012,
+                "type": "Lei ordinária",
+                "title": "Lei ordinária 1 DE 01/01/2012",
+                "situation": "Não consta revogação expressa",
+                "document_url": "https://www.al.rs.gov.br/legis/M010/M0100018.asp?Hid_IdNorma=1",
+            }
+        )
+        assert (
+            doc.document_url
+            == "https://www.al.rs.gov.br/legis/M010/M0100099.asp?Hid_IdNorma=1"
+        )
+        assert "https://www.al.rs.gov.br/legis/M010/figuras/mapa.png" in requested_urls
+
+        # Case-preserving window.open with double quotes.
+        scraper2 = _make_scraper()
+        pdf_page = '<html><body><script>window.open("Docs/Norma_MixedCase.PDF");</script></body></html>'
+        scraper2.http.request = AsyncMock(
+            side_effect=[make_mock_response(meta), make_mock_response(pdf_page)]
+        )
+        scraper2.download = AsyncMock(
+            return_value=(
+                "Art. 1º Texto da norma em PDF com comprimento suficiente para validação.",
+                b"%PDF-1.4",
+                ".pdf",
+            )
+        )
+        doc2 = await scraper2.fetch(
+            {
+                "year": 2012,
+                "type": "Lei ordinária",
+                "title": "Lei ordinária 2 DE 01/01/2012",
+                "situation": "Não consta revogação expressa",
+                "document_url": "https://www.al.rs.gov.br/legis/M010/M0100018.asp?Hid_IdNorma=2",
+            }
+        )
+        scraper2.download.assert_awaited_once_with(
+            "https://www.al.rs.gov.br/legis/M010/Docs/Norma_MixedCase.PDF"
+        )
+        assert doc2.document_url.endswith("/Docs/Norma_MixedCase.PDF")
+
+    async def test_constitution_gating_1989_capabilities_and_asp_lock(self):
+        import asyncio
+        from unittest.mock import AsyncMock
+
+        from legisbr.core.query import Query, SearchCapabilities
+
+        assert "capabilities" in RSAlrsScraper.__dict__
+        assert RSAlrsScraper.capabilities == SearchCapabilities(native_year=True)
+
+        scraper = _make_scraper(years=range(1830, 2026))
+        empty_table = '<html><body><table class="TableResultado"></table></body></html>'
+        scraper.http.request = AsyncMock(return_value=make_mock_response(empty_table))
+        refs = [
+            ref
+            async for ref in scraper.search_refs(
+                Query(years=1989, type="Constituição Estadual")
+            )
+        ]
+        assert len(refs) == 1
+        assert refs[0]["type"] == "Constituição Estadual"
+
+        # Concurrent list_documents calls on the same scraper serialize ASP sessions.
+        events: list[str] = []
+
+        async def slow_request(url: str, **_):
+            if "TxtAno=2020" in url:
+                events.append("2020:p1")
+                await asyncio.sleep(0.02)
+                return make_mock_response(
+                    '<html><body><a href="M0100017.asp?txtPage=2"><img alt="Última Página"/></a>'
+                    '<table class="TableResultado"></table></body></html>'
+                )
+            if "TxtAno=2021" in url:
+                events.append("2021:p1")
+                await asyncio.sleep(0.02)
+                return make_mock_response(
+                    '<html><body><a href="M0100017.asp?txtPage=2"><img alt="Última Página"/></a>'
+                    '<table class="TableResultado"></table></body></html>'
+                )
+            events.append("p2")
+            return make_mock_response(empty_table)
+
+        scraper_lock = _make_scraper(years=range(2020, 2022))
+        scraper_lock.http.request = AsyncMock(side_effect=slow_request)
+
+        async def collect(yr: int) -> list[dict]:
+            return [r async for r in scraper_lock.list_documents(yr)]
+
+        await asyncio.gather(collect(2020), collect(2021))
+        assert events == ["2020:p1", "p2", "2021:p1", "p2"] or events == [
+            "2021:p1",
+            "p2",
+            "2020:p1",
+            "p2",
+        ]
+
+    async def test_list_documents_forwards_302_set_cookie_while_fetch_sends_no_cookie(
+        self,
+    ):
+        from unittest.mock import AsyncMock
+
+        from multidict import CIMultiDict
+
+        from legisbr.core.http import Response
+
+        scraper = _make_scraper(years=range(2024, 2025))
+        calls: list[tuple[str, dict]] = []
+
+        page1_html = (
+            '<html><body><a href="M0100017.asp?txtPage=2">'
+            '<img alt="Última Página"/></a>'
+            '<table class="TableResultado">'
+            "<tr><td>Lei Ordinária</td>"
+            "<td><a onclick=\"abre('101')\">101</a></td>"
+            "<td>01/01/2024</td><td>Ementa 101</td></tr>"
+            "</table></body></html>"
+        )
+        page2_html = (
+            '<html><body><table class="TableResultado">'
+            "<tr><td>Lei Ordinária</td>"
+            "<td><a onclick=\"abre('102')\">102</a></td>"
+            "<td>02/01/2024</td><td>Ementa 102</td></tr>"
+            "</table></body></html>"
+        )
+        detail_html = (
+            "<html><body><table>"
+            "<tr><td>Situação:</td><td>Vigente</td></tr>"
+            "<tr><td>Assunto:</td><td>Administração</td></tr>"
+            "<tr><td>Links:</td><td><a href='M0100099.asp?Hid_IdNorma=101'>Texto</a></td></tr>"
+            "</table></body></html>"
+        )
+        rows = "".join(f"<tr><td>cabeçalho {i}</td></tr>" for i in range(6))
+        body_html = (
+            f"<html><body><table><tbody>{rows}<tr><td>"
+            "Art. 1º Fica instituído o programa estadual gaúcho de teste. "
+            "Art. 2º Esta lei entra em vigor na data de sua publicação."
+            "</td></tr></tbody></table></body></html>"
+        )
+
+        async def fake_request(url: str, **kwargs):
+            calls.append((url, kwargs))
+            if "M0100008.asp" in url:
+                assert kwargs.get("allow_redirects") is False
+                assert 302 in (kwargs.get("ok_statuses") or ())
+                return Response(
+                    url,
+                    302,
+                    CIMultiDict(
+                        [
+                            ("Location", "M0100017.asp"),
+                            ("Set-Cookie", "ASPSESSIONIDABC=XYZ; path=/"),
+                        ]
+                    ),
+                    b"",
+                )
+            if "M0100017.asp?txtPage=2" in url:
+                return make_mock_response(page2_html)
+            if "M0100017.asp" in url:
+                return make_mock_response(page1_html)
+            if "M0100018.asp" in url:
+                return make_mock_response(detail_html)
+            if "M0100099.asp" in url:
+                return make_mock_response(body_html)
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        scraper.http.request = AsyncMock(side_effect=fake_request)
+        refs = [r async for r in scraper.list_documents(2024)]
+        norm_refs = [r for r in refs if not r.get("constitution")]
+        assert len(norm_refs) == 2
+
+        list_calls = [(u, kw) for u, kw in calls if "M0100017.asp" in u]
+        assert len(list_calls) == 2
+        assert list_calls[0][0] == "https://www.al.rs.gov.br/legis/M010/M0100017.asp"
+        assert list_calls[0][1]["headers"] == {"Cookie": "ASPSESSIONIDABC=XYZ"}
+        assert "txtPage=2" in list_calls[1][0]
+        assert list_calls[1][1]["headers"] == {"Cookie": "ASPSESSIONIDABC=XYZ"}
+
+        doc = await scraper.fetch(norm_refs[0])
+        assert doc is not None
+        assert "programa estadual gaúcho" in doc.text_markdown
+
+        fetch_calls = [
+            (u, kw) for u, kw in calls if "M0100018.asp" in u or "M0100099.asp" in u
+        ]
+        assert len(fetch_calls) == 2
+        for _, kw in fetch_calls:
+            assert "Cookie" not in (kw.get("headers") or {})
+
+    async def test_fetch_rejects_entity_encoded_error_page_and_empty_norm_text(self):
+        from unittest.mock import AsyncMock
+
         scraper = _make_scraper()
-        rows = "".join(f"<tr><td>row {i}</td></tr>" for i in range(7))
-        second_html = f"<html><body><table><tbody>{rows}</tbody></table></body></html>"
-        first_soup = self._make_first_soup(link="/link.html")
-        second_soup = BeautifulSoup(second_html, "html.parser")
-        mhtml = b"MHTML content"
-        scraper.request_service.get_soup = AsyncMock(
-            side_effect=[first_soup, second_soup]
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_response(
+                "<html><body>A p&aacute;gina n&atilde;o pode ser exibida</body></html>"
+            )
         )
-        scraper._fetch_soup_and_mhtml = AsyncMock(return_value=(second_soup, mhtml))
-        scraper._is_already_scraped = MagicMock(return_value=False)
-        valid_md = "# Decreto\n\n" + "Texto do decreto. " * 30
-        scraper._get_markdown = AsyncMock(return_value=valid_md)
+        with pytest.raises(ValueError, match="Page could not be displayed"):
+            await scraper.fetch(
+                {
+                    "year": 2024,
+                    "type": "Lei",
+                    "title": "Lei 1",
+                    "document_url": "https://www.al.rs.gov.br/legis/M010/M0100018.asp?Hid_IdNorma=1",
+                }
+            )
 
-        result = await scraper._get_doc_data(self._make_doc())
-        assert result is not None
-        assert result["text_markdown"] == valid_md.strip()
-        assert result["_content_extension"] == ".mhtml"
-        assert result["_raw_content"] == mhtml
-
-    @pytest.mark.asyncio
-    async def test_invalid_markdown_pdf_path_returns_none(self):
-        scraper = _make_scraper()
-        # second soup with iframe (pdf path)
-        second_html = (
-            "<html><body>"
-            "<table><tbody><tr><td>header</td></tr></tbody></table>"
-            "<iframe src='https://example.com/doc.pdf'></iframe>"
-            "</body></html>"
+        meta = (
+            "<html><body><table>"
+            "<tr><td>Situação:</td><td>Vigente</td></tr>"
+            "<tr><td>Links:</td><td><a href='M0100099.asp?Hid_IdNorma=1'>Texto</a></td></tr>"
+            "</table></body></html>"
         )
-        first_soup = self._make_first_soup(link="/link.html")
-        second_soup = BeautifulSoup(second_html, "html.parser")
-        scraper.request_service.get_soup = AsyncMock(
-            side_effect=[first_soup, second_soup]
+        scraper.http.request = AsyncMock(
+            side_effect=[
+                make_mock_response(meta),
+                make_mock_response(
+                    "<html><body>Norma sem texto disponível</body></html>"
+                ),
+            ]
         )
-        scraper._is_already_scraped = MagicMock(return_value=False)
-        scraper._download_and_convert = AsyncMock(return_value=("short", b"", ".pdf"))
-        scraper._save_doc_error = AsyncMock()
+        with pytest.raises(ValueError, match="Norm has no text content"):
+            await scraper.fetch(
+                {
+                    "year": 2024,
+                    "type": "Lei",
+                    "title": "Lei 1",
+                    "document_url": "https://www.al.rs.gov.br/legis/M010/M0100018.asp?Hid_IdNorma=1",
+                }
+            )
 
-        result = await scraper._get_doc_data(self._make_doc())
-        assert result is None
+    async def test_list_documents_single_page_5000_skips_page_2_and_multipage_paginates(
+        self,
+    ):
+        from unittest.mock import AsyncMock
 
-    @pytest.mark.asyncio
-    async def test_valid_markdown_pdf_path_returns_dict(self):
-        scraper = _make_scraper()
-        second_html = (
-            "<html><body>"
-            "<table><tbody><tr><td>header</td></tr></tbody></table>"
-            "<iframe src='https://example.com/doc.pdf'></iframe>"
-            "</body></html>"
+        # Single-page response (no Última Página link): only 1 request, with cmbNumero_Docs=5000.
+        scraper = _make_scraper(years=range(2024, 2025))
+        single_page_html = (
+            '<html><body><table class="TableResultado">'
+            "<tr><td>Lei Ordinária</td>"
+            "<td><a onclick=\"abre('201')\">201</a></td>"
+            "<td>01/02/2024</td><td>Ementa 201</td></tr>"
+            "</table></body></html>"
         )
-        first_soup = self._make_first_soup(link="/link.html")
-        second_soup = BeautifulSoup(second_html, "html.parser")
-        scraper.request_service.get_soup = AsyncMock(
-            side_effect=[first_soup, second_soup]
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_response(single_page_html)
         )
-        scraper._is_already_scraped = MagicMock(return_value=False)
-        valid_md = "# Decreto\n\n" + "Texto do decreto. " * 30
-        pdf_bytes = b"%PDF content"
-        scraper._download_and_convert = AsyncMock(
-            return_value=(valid_md, pdf_bytes, ".pdf")
+        refs = [r async for r in scraper.list_documents(2024)]
+        norm_refs = [r for r in refs if not r.get("constitution")]
+        assert len(norm_refs) == 1
+        scraper.http.request.assert_awaited_once()
+        requested_url = scraper.http.request.await_args.args[0]
+        assert "cmbNumero_Docs=5000" in requested_url
+
+        # Multi-page response still paginates page 2 via M0100017.asp?txtPage=2&txtNumDocs=5000.
+        scraper2 = _make_scraper(years=range(2024, 2025))
+        page1_html = (
+            '<html><body><a href="M0100017.asp?txtPage=2&amp;txtNumDocs=5000">'
+            '<img alt="Última Página"/></a>'
+            '<table class="TableResultado">'
+            "<tr><td>Lei Ordinária</td>"
+            "<td><a onclick=\"abre('301')\">301</a></td>"
+            "<td>01/03/2024</td><td>Ementa 301</td></tr>"
+            "</table></body></html>"
+        )
+        page2_html = (
+            '<html><body><table class="TableResultado">'
+            "<tr><td>Lei Ordinária</td>"
+            "<td><a onclick=\"abre('302')\">302</a></td>"
+            "<td>02/03/2024</td><td>Ementa 302</td></tr>"
+            "</table></body></html>"
+        )
+        scraper2.http.request = AsyncMock(
+            side_effect=[
+                make_mock_response(page1_html),
+                make_mock_response(page2_html),
+            ]
+        )
+        refs2 = [r async for r in scraper2.list_documents(2024)]
+        norm_refs2 = [r for r in refs2 if not r.get("constitution")]
+        assert len(norm_refs2) == 2
+        assert scraper2.http.request.await_count == 2
+        assert (
+            "txtPage=2&txtNumDocs=5000"
+            in scraper2.http.request.await_args_list[1].args[0]
         )
 
-        result = await scraper._get_doc_data(self._make_doc())
-        assert result is not None
-        assert result["_content_extension"] == ".pdf"
-        assert result["_raw_content"] == pdf_bytes
+    async def test_list_documents_forwards_direct_200_set_cookie_and_merges_redirect_cookies(
+        self,
+    ):
+        from unittest.mock import AsyncMock
 
+        from multidict import CIMultiDict
 
-# ---------------------------------------------------------------------------
-# _before_scrape
-# ---------------------------------------------------------------------------
+        from legisbr.core.http import Response
 
+        page1_html = (
+            '<html><body><a href="M0100017.asp?txtPage=2&amp;txtNumDocs=5000">'
+            '<img alt="Última Página"/></a>'
+            '<table class="TableResultado">'
+            "<tr><td>Lei Ordinária</td>"
+            "<td><a onclick=\"abre('401')\">401</a></td>"
+            "<td>01/04/2024</td><td>Ementa 401</td></tr>"
+            "</table></body></html>"
+        ).encode()
+        page2_html = (
+            '<html><body><table class="TableResultado">'
+            "<tr><td>Lei Ordinária</td>"
+            "<td><a onclick=\"abre('402')\">402</a></td>"
+            "<td>02/04/2024</td><td>Ementa 402</td></tr>"
+            "</table></body></html>"
+        )
 
-class TestBeforeScrape:
-    @pytest.mark.asyncio
-    async def test_before_scrape_calls_fetch_and_save_constitution(self):
-        scraper = _make_scraper()
-        scraper._fetch_and_save_constitution = AsyncMock(return_value=None)
-        await scraper._before_scrape()
-        scraper._fetch_and_save_constitution.assert_called_once()
-        call_kwargs = scraper._fetch_and_save_constitution.call_args
-        assert call_kwargs.kwargs["year"] == 1989
-        assert "Rio Grande do Sul" in call_kwargs.kwargs["title"]
+        # (a) Direct 200 on page 1 with Set-Cookie forwards Cookie header to page 2.
+        scraper = _make_scraper(years=range(2024, 2025))
+        calls: list[tuple[str, dict]] = []
 
-    @pytest.mark.asyncio
-    async def test_before_scrape_passes_constitution_url(self):
-        scraper = _make_scraper()
-        scraper._fetch_and_save_constitution = AsyncMock(return_value=None)
-        await scraper._before_scrape()
-        url = scraper._fetch_and_save_constitution.call_args.kwargs["url"]
-        assert "al.rs.gov.br" in url or "ww2.al.rs.gov.br" in url
+        async def fake_direct_200(url: str, **kwargs):
+            calls.append((url, kwargs))
+            if "M0100008.asp" in url:
+                return Response(
+                    url,
+                    200,
+                    CIMultiDict(
+                        [
+                            ("Content-Type", "text/html"),
+                            ("Set-Cookie", "ASPSESSIONID200=DIRECT; path=/"),
+                        ]
+                    ),
+                    page1_html,
+                )
+            if "M0100017.asp?txtPage=2" in url:
+                return make_mock_response(page2_html)
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        scraper.http.request = AsyncMock(side_effect=fake_direct_200)
+        refs = [r async for r in scraper.list_documents(2024)]
+        norm_refs = [r for r in refs if not r.get("constitution")]
+        assert len(norm_refs) == 2
+        assert len(calls) == 2
+        assert "txtPage=2" in calls[1][0]
+        assert calls[1][1]["headers"] == {"Cookie": "ASPSESSIONID200=DIRECT"}
+
+        # (b) 302 cookie merged with additional Set-Cookie on redirected 200 page 1.
+        scraper2 = _make_scraper(years=range(2024, 2025))
+        calls2: list[tuple[str, dict]] = []
+
+        async def fake_redirect_merge(url: str, **kwargs):
+            calls2.append((url, kwargs))
+            if "M0100008.asp" in url:
+                return Response(
+                    url,
+                    302,
+                    CIMultiDict(
+                        [
+                            ("Location", "M0100017.asp"),
+                            ("Set-Cookie", "A=1; path=/"),
+                        ]
+                    ),
+                    b"",
+                )
+            if "txtPage=2" in url:
+                return make_mock_response(page2_html)
+            if "M0100017.asp" in url:
+                return Response(
+                    url,
+                    200,
+                    CIMultiDict(
+                        [
+                            ("Content-Type", "text/html"),
+                            ("Set-Cookie", "B=2; path=/"),
+                        ]
+                    ),
+                    page1_html,
+                )
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        scraper2.http.request = AsyncMock(side_effect=fake_redirect_merge)
+        refs2 = [r async for r in scraper2.list_documents(2024)]
+        assert len([r for r in refs2 if not r.get("constitution")]) == 2
+        assert calls2[1][1]["headers"] == {"Cookie": "A=1"}
+        assert calls2[2][1]["headers"] == {"Cookie": "A=1; B=2"}

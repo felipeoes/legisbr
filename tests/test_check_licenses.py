@@ -1,0 +1,185 @@
+"""Unit tests for scripts/check_licenses.py SPDX and copyleft enforcement."""
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+from email.message import Message
+from pathlib import Path
+
+import pytest
+
+_SCRIPT_PATH = Path(__file__).parents[1] / "scripts" / "check_licenses.py"
+_SPEC = importlib.util.spec_from_file_location("check_licenses", _SCRIPT_PATH)
+assert _SPEC is not None and _SPEC.loader is not None
+check_licenses = importlib.util.module_from_spec(_SPEC)
+sys.modules["check_licenses"] = check_licenses
+_SPEC.loader.exec_module(check_licenses)
+
+
+class _FakeDist:
+    def __init__(self, headers: list[tuple[str, str]]) -> None:
+        msg = Message()
+        for key, value in headers:
+            msg[key] = value
+        self.metadata = msg
+
+
+def test_classifiers_with_copyleft_fail_closed_while_permissive_dual_preserved():
+    """#33: A copyleft classifier alongside MIT must join with AND (rejected),
+    while non-copyleft dual classifiers like BSD + Apache-2.0 keep OR."""
+    mixed_gpl = check_licenses._extract_from_classifiers(
+        [
+            "License :: OSI Approved :: MIT License",
+            "License :: OSI Approved :: GNU General Public License v3 (GPLv3)",
+        ]
+    )
+    assert mixed_gpl == "MIT AND GPL-3.0"
+    assert check_licenses.is_allowed_core(mixed_gpl) is False
+    assert check_licenses.is_allowed_extras(mixed_gpl) is False
+
+    mixed_lgpl = check_licenses._extract_from_classifiers(
+        [
+            "License :: OSI Approved :: Apache Software License",
+            "License :: OSI Approved :: GNU Lesser General Public License v3 (LGPLv3)",
+        ]
+    )
+    assert mixed_lgpl == "Apache-2.0 AND LGPL-3.0"
+    assert check_licenses.is_allowed_core(mixed_lgpl) is False
+    assert check_licenses.is_allowed_extras(mixed_lgpl) is False
+
+    # Unmapped copyleft classifier alongside MIT must also join with AND and fail.
+    mixed_agpl = check_licenses._extract_from_classifiers(
+        [
+            "License :: OSI Approved :: MIT License",
+            "License :: OSI Approved :: GNU Affero General Public License v3",
+        ]
+    )
+    assert mixed_agpl == "MIT AND AGPL-3.0"
+    assert check_licenses.is_allowed_core(mixed_agpl) is False
+    assert check_licenses.is_allowed_extras(mixed_agpl) is False
+
+    # Permissive dual classifiers (e.g. python-dateutil: BSD + Apache-2.0) stay OR.
+    dual_permissive = check_licenses._extract_from_classifiers(
+        [
+            "License :: OSI Approved :: BSD License",
+            "License :: OSI Approved :: Apache Software License",
+        ]
+    )
+    assert dual_permissive == "BSD OR Apache-2.0"
+    assert check_licenses.is_allowed_core(dual_permissive) is True
+    assert check_licenses.is_allowed_extras(dual_permissive) is True
+
+    # MPL-2.0 is rejected in core but allowed in extras.
+    mpl_only = check_licenses._extract_from_classifiers(
+        ["License :: OSI Approved :: Mozilla Public License 2.0 (MPL 2.0)"]
+    )
+    assert mpl_only == "MPL-2.0"
+    assert check_licenses.is_allowed_core(mpl_only) is False
+    assert check_licenses.is_allowed_extras(mpl_only) is True
+
+
+def test_freeform_multiline_scans_full_text_for_copyleft_before_permissive_shortcuts():
+    """#33: Multi-line License text starting with MIT but appending GPL/AGPL/LGPL fails closed."""
+    mit_then_gpl = (
+        "MIT License\n\nPermission is hereby granted, free of charge, to any person...\n"
+        + ("padding line\n" * 40)
+        + "Bundled component licensed under GNU General Public License v3 (GPLv3).\n"
+    )
+    expr = check_licenses._extract_from_freeform(mit_then_gpl)
+    assert expr == "GPL"
+    assert check_licenses.is_allowed_core(expr) is False
+    assert check_licenses.is_allowed_extras(expr) is False
+
+    mit_then_agpl = (
+        "MIT License\n"
+        + ("x" * 500)
+        + "\nAlso contains GNU Affero General Public License"
+    )
+    expr_agpl = check_licenses._extract_from_freeform(mit_then_agpl)
+    assert expr_agpl == "AGPL"
+    assert check_licenses.is_allowed_core(expr_agpl) is False
+    assert check_licenses.is_allowed_extras(expr_agpl) is False
+
+    clean_mit = (
+        "MIT License\n\nPermission is hereby granted, free of charge, to any person."
+    )
+    assert check_licenses._extract_from_freeform(clean_mit) == "MIT"
+    assert check_licenses.is_allowed_core("MIT") is True
+
+    clean_apache = "Apache License, Version 2.0\n\nLicensed under the Apache License..."
+    assert check_licenses._extract_from_freeform(clean_apache) == "Apache-2.0"
+
+
+@pytest.mark.parametrize(
+    ("expr", "core_ok", "extras_ok"),
+    [
+        ("MIT", True, True),
+        ("Apache-2.0 AND MIT", True, True),
+        ("(Apache-2.0 OR BSD-3-Clause) AND MIT", True, True),
+        ("MIT OR GPL-3.0", True, True),
+        ("MIT AND GPL-3.0", False, False),
+        ("MPL-2.0", False, True),
+        ("CNRI-Python", False, True),
+        ("Apache-2.0 AND MPL-2.0", False, True),
+        ("UNKNOWN", False, False),
+        ("", False, False),
+        ("Proprietary", False, False),
+    ],
+)
+def test_spdx_expression_evaluation(expr: str, core_ok: bool, extras_ok: bool):
+    assert check_licenses.is_allowed_core(expr) is core_ok
+    assert check_licenses.is_allowed_extras(expr) is extras_ok
+
+
+def test_resolve_license_priority_and_override():
+    # Manual override wins over blank/generic metadata.
+    dist_override = _FakeDist([("Name", "pypdfium2"), ("Version", "5.0.0")])
+    entry = check_licenses.resolve_license(dist_override)
+    assert entry.source == "override"
+    assert check_licenses.is_allowed_core(entry.expression) is True
+
+    # License-Expression wins over License and Classifier.
+    dist_expr = _FakeDist(
+        [
+            ("Name", "sample-pkg"),
+            ("Version", "1.0.0"),
+            ("License-Expression", "MIT AND Apache-2.0"),
+            ("License", "GPL-3.0"),
+        ]
+    )
+    entry_expr = check_licenses.resolve_license(dist_expr)
+    assert entry_expr.source == "License-Expression"
+    assert entry_expr.expression == "MIT AND Apache-2.0"
+
+    # Missing metadata resolves to UNKNOWN and fails audit.
+    dist_missing = _FakeDist([("Name", "mystery"), ("Version", "0.1")])
+    entry_missing = check_licenses.resolve_license(dist_missing)
+    assert entry_missing.expression == "UNKNOWN"
+    assert check_licenses.is_allowed_extras(entry_missing.expression) is False
+
+
+def test_colorama_manual_override_resolves_generic_bsd_classifier():
+    """Windows-only colorama==0.4.6 sets only the generic BSD classifier on PyPI."""
+    dist_colorama = _FakeDist(
+        [
+            ("Name", "colorama"),
+            ("Version", "0.4.6"),
+            ("Classifier", "License :: OSI Approved :: BSD License"),
+        ]
+    )
+    entry = check_licenses.resolve_license(dist_colorama)
+    assert entry == check_licenses.AuditEntry(
+        name="colorama",
+        version="0.4.6",
+        expression="BSD-3-Clause",
+        source="override",
+    )
+    assert check_licenses.is_allowed_core(entry.expression) is True
+    assert check_licenses.is_allowed_extras(entry.expression) is True
+
+
+def test_current_environment_passes_extras_license_audit():
+    entries, violations = check_licenses.audit_environment(mode="extras", exclude=set())
+    assert entries
+    assert violations == []
