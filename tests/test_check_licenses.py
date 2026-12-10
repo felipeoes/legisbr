@@ -278,6 +278,31 @@ def test_resolve_license_cross_checks_license_and_classifiers():
     assert check_licenses.is_allowed_core(entry_prop.expression) is False
     assert check_licenses.is_allowed_extras(entry_prop.expression) is False
 
+    # Long MPL-2.0 License alongside MPL-2.0 + GPLv3 classifiers must preserve GPLv3 and fail extras.
+    long_mpl_plus_gpl_clf = _FakeDist(
+        [
+            ("Name", "sneaky-long-mpl-gpl"),
+            ("Version", "1.0.0"),
+            (
+                "License",
+                "Mozilla Public License Version 2.0\n" + ("x" * 150),
+            ),
+            (
+                "Classifier",
+                "License :: OSI Approved :: Mozilla Public License 2.0 (MPL 2.0)",
+            ),
+            (
+                "Classifier",
+                "License :: OSI Approved :: GNU General Public License v3 (GPLv3)",
+            ),
+        ]
+    )
+    entry_long_mpl_gpl = check_licenses.resolve_license(long_mpl_plus_gpl_clf)
+    assert entry_long_mpl_gpl.expression == "MPL-2.0 AND GPL-3.0"
+    assert entry_long_mpl_gpl.source == "License+Classifier"
+    assert check_licenses.is_allowed_core(entry_long_mpl_gpl.expression) is False
+    assert check_licenses.is_allowed_extras(entry_long_mpl_gpl.expression) is False
+
     # Short permissive License must not ignore GPL/Proprietary/MPL classifiers.
     short_with_gpl_clf = _FakeDist(
         [

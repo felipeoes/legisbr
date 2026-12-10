@@ -331,7 +331,9 @@ def resolve_license(dist: md.Distribution) -> AuditEntry:
     if lic_is_placeholder_or_long:
         restrictive_lic = _freeform_restrictive_signal(lic_raw)
         if restrictive_lic:
-            if from_clf and restrictive_lic not in _extract_expression_atoms(from_clf):
+            if from_clf:
+                if restrictive_lic in _extract_expression_atoms(from_clf):
+                    return AuditEntry(raw_name, version, from_clf, "License+Classifier")
                 return AuditEntry(
                     raw_name,
                     version,
