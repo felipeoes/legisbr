@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -14,8 +17,8 @@ jobs:
     name: Lint & Format
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
         with:
           enable-cache: true
           python-version: "3.12"
@@ -40,8 +43,8 @@ jobs:
           - os: windows-latest
             python-version: "3.12"
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
         with:
           enable-cache: true
           python-version: ${{ matrix.python-version }}
@@ -54,8 +57,8 @@ jobs:
     name: Lowest Direct Dependencies (py3.11)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
         with:
           enable-cache: true
           python-version: "3.11"
@@ -68,8 +71,8 @@ jobs:
     name: Wheel, Sdist & License Audit
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
         with:
           enable-cache: true
           python-version: "3.12"
@@ -80,7 +83,7 @@ jobs:
         run: |
           set -euo pipefail
           SDIST=$(ls dist/legisbr-*.tar.gz | head -n 1)
-          if tar -tzf "$SDIST" | grep -E '(^|/)(proxies[^/]*\.txt|\.env(\.[^/]*)?|logs/|outputs/|\.gemini/|\.claude/)'; then
+          if tar -tzf "$SDIST" | grep -E '(^|/)(proxies[^/]*\.txt|\.env(\.[^/]*)?|logs/|outputs/|\.gemini/|\.claude/|scripts/debug/)'; then
             echo "ERROR: Forbidden files found in $SDIST"
             exit 1
           fi
@@ -91,6 +94,7 @@ jobs:
           WHEEL=$(ls dist/legisbr-*.whl | head -n 1)
           uv venv .venv-core --python 3.12
           uv pip install --python .venv-core/bin/python "$WHEEL"
+          .venv-core/bin/python -c "import sys, zipfile; names = zipfile.ZipFile(sys.argv[1]).namelist(); assert 'legisbr/py.typed' in names, f'legisbr/py.typed missing from {sys.argv[1]}'" "$WHEEL"
           .venv-core/bin/legisbr list
           .venv-core/bin/python -c "import legisbr; assert len(legisbr.sources()) == 30"
           .venv-core/bin/python scripts/check_licenses.py --mode core --verbose

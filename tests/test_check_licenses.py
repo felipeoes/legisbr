@@ -179,6 +179,180 @@ def test_colorama_manual_override_resolves_generic_bsd_classifier():
     assert check_licenses.is_allowed_extras(entry.expression) is True
 
 
+def test_classifiers_unmapped_proprietary_and_mpl_fail_closed():
+    """Unmapped License:: classifiers and MPL-2.0 must join with AND (never silently dropped or OR'd)."""
+    mit_and_prop = check_licenses._extract_from_classifiers(
+        [
+            "License :: OSI Approved :: MIT License",
+            "License :: Other/Proprietary License",
+        ]
+    )
+    assert mit_and_prop == "MIT AND Other/Proprietary License"
+    assert check_licenses.is_allowed_core(mit_and_prop) is False
+    assert check_licenses.is_allowed_extras(mit_and_prop) is False
+
+    mit_and_mpl = check_licenses._extract_from_classifiers(
+        [
+            "License :: OSI Approved :: MIT License",
+            "License :: OSI Approved :: Mozilla Public License 2.0 (MPL 2.0)",
+        ]
+    )
+    assert mit_and_mpl == "MIT AND MPL-2.0"
+    assert check_licenses.is_allowed_core(mit_and_mpl) is False
+    assert check_licenses.is_allowed_extras(mit_and_mpl) is True
+
+    # Generic approval umbrella classifiers alongside a real permissive license stay clean;
+    # umbrella-only classifiers resolve to None (-> UNKNOWN, failing closed).
+    dfsg_and_mit = check_licenses._extract_from_classifiers(
+        [
+            "License :: DFSG approved",
+            "License :: OSI Approved :: MIT License",
+        ]
+    )
+    assert dfsg_and_mit == "MIT"
+    assert (
+        check_licenses._extract_from_classifiers(["License :: DFSG approved"]) is None
+    )
+
+
+def test_license_expression_beats_manual_override():
+    """PEP 639 License-Expression must override MANUAL_OVERRIDES if a package re-licenses."""
+    relicensed = _FakeDist(
+        [
+            ("Name", "cobble"),
+            ("Version", "9.9.9"),
+            ("License-Expression", "GPL-3.0-only"),
+        ]
+    )
+    entry = check_licenses.resolve_license(relicensed)
+    assert entry.source == "License-Expression"
+    assert entry.expression == "GPL-3.0-only"
+    assert check_licenses.is_allowed_core(entry.expression) is False
+    assert check_licenses.is_allowed_extras(entry.expression) is False
+
+    # Missing or UNKNOWN License-Expression still falls back to MANUAL_OVERRIDES.
+    unknown_expr = _FakeDist(
+        [
+            ("Name", "cobble"),
+            ("Version", "0.1.4"),
+            ("License-Expression", "UNKNOWN"),
+            ("Classifier", "License :: OSI Approved :: BSD License"),
+        ]
+    )
+    fallback = check_licenses.resolve_license(unknown_expr)
+    assert fallback.source == "override"
+    assert fallback.expression == "BSD-2-Clause"
+
+
+def test_resolve_license_cross_checks_license_and_classifiers():
+    """Neither a permissive Classifier nor a short License field may mask restrictive signals."""
+    # Long multi-line License containing GPLv3 must not be bypassed by an MIT classifier.
+    long_mit_plus_gpl = _FakeDist(
+        [
+            ("Name", "sneaky-long"),
+            ("Version", "1.0.0"),
+            (
+                "License",
+                "MIT License\n" + ("x" * 150) + "\nGNU General Public License v3",
+            ),
+            ("Classifier", "License :: OSI Approved :: MIT License"),
+        ]
+    )
+    entry_long = check_licenses.resolve_license(long_mit_plus_gpl)
+    assert check_licenses.is_allowed_core(entry_long.expression) is False
+    assert check_licenses.is_allowed_extras(entry_long.expression) is False
+
+    # Long License containing Proprietary text must fail closed even with MIT classifier.
+    long_prop = _FakeDist(
+        [
+            ("Name", "sneaky-prop"),
+            ("Version", "1.0.0"),
+            (
+                "License",
+                "MIT License\n" + ("x" * 150) + "\nParts are Proprietary software.",
+            ),
+            ("Classifier", "License :: OSI Approved :: MIT License"),
+        ]
+    )
+    entry_prop = check_licenses.resolve_license(long_prop)
+    assert check_licenses.is_allowed_core(entry_prop.expression) is False
+    assert check_licenses.is_allowed_extras(entry_prop.expression) is False
+
+    # Short permissive License must not ignore GPL/Proprietary/MPL classifiers.
+    short_with_gpl_clf = _FakeDist(
+        [
+            ("Name", "sneaky-short-gpl"),
+            ("Version", "1.0.0"),
+            ("License", "MIT"),
+            (
+                "Classifier",
+                "License :: OSI Approved :: GNU General Public License v3 (GPLv3)",
+            ),
+        ]
+    )
+    entry_short_gpl = check_licenses.resolve_license(short_with_gpl_clf)
+    assert entry_short_gpl.expression == "MIT AND GPL-3.0"
+    assert check_licenses.is_allowed_core(entry_short_gpl.expression) is False
+    assert check_licenses.is_allowed_extras(entry_short_gpl.expression) is False
+
+    short_with_prop_clf = _FakeDist(
+        [
+            ("Name", "sneaky-short-prop"),
+            ("Version", "1.0.0"),
+            ("License", "MIT"),
+            ("Classifier", "License :: Other/Proprietary License"),
+        ]
+    )
+    entry_short_prop = check_licenses.resolve_license(short_with_prop_clf)
+    assert check_licenses.is_allowed_core(entry_short_prop.expression) is False
+    assert check_licenses.is_allowed_extras(entry_short_prop.expression) is False
+
+    short_with_mpl_clf = _FakeDist(
+        [
+            ("Name", "mixed-mpl"),
+            ("Version", "1.0.0"),
+            ("License", "MIT"),
+            (
+                "Classifier",
+                "License :: OSI Approved :: Mozilla Public License 2.0 (MPL 2.0)",
+            ),
+        ]
+    )
+    entry_short_mpl = check_licenses.resolve_license(short_with_mpl_clf)
+    assert entry_short_mpl.expression == "MIT AND MPL-2.0"
+    assert check_licenses.is_allowed_core(entry_short_mpl.expression) is False
+    assert check_licenses.is_allowed_extras(entry_short_mpl.expression) is True
+
+    # Specific BSD-3-Clause in License alongside generic PyPI BSD classifier stays allowed.
+    bsd_with_generic_clf = _FakeDist(
+        [
+            ("Name", "clean-bsd"),
+            ("Version", "1.0.0"),
+            ("License", "BSD-3-Clause"),
+            ("Classifier", "License :: OSI Approved :: BSD License"),
+        ]
+    )
+    entry_bsd = check_licenses.resolve_license(bsd_with_generic_clf)
+    assert entry_bsd.expression == "BSD-3-Clause"
+    assert check_licenses.is_allowed_core(entry_bsd.expression) is True
+
+    # Dual permissive License OR with an undeclared GPL classifier must still fail closed.
+    dual_with_gpl_clf = _FakeDist(
+        [
+            ("Name", "sneaky-dual"),
+            ("Version", "1.0.0"),
+            ("License", "MIT OR Apache-2.0"),
+            (
+                "Classifier",
+                "License :: OSI Approved :: GNU General Public License v3 (GPLv3)",
+            ),
+        ]
+    )
+    entry_dual_gpl = check_licenses.resolve_license(dual_with_gpl_clf)
+    assert check_licenses.is_allowed_core(entry_dual_gpl.expression) is False
+    assert check_licenses.is_allowed_extras(entry_dual_gpl.expression) is False
+
+
 def test_current_environment_passes_extras_license_audit():
     entries, violations = check_licenses.audit_environment(mode="extras", exclude=set())
     assert entries

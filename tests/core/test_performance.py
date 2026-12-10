@@ -132,16 +132,22 @@ async def test_base_scraper_blake2b_dedup_on_iter_keys_and_pending():
 
 def test_lazy_package_startup_and_all_exports():
     code = (
-        "import sys, time, legisbr; "
+        "import sys, threading, time; "
         "t = time.perf_counter(); "
+        "import legisbr; "
+        "assert legisbr.Source.PI == 'pi'; "
+        "assert isinstance(legisbr.__version__, str) and legisbr.__version__; "
         "infos = legisbr.sources(); "
         "dt = (time.perf_counter() - t) * 1000; "
         "assert len(infos) == 30; "
+        "threads = threading.enumerate(); "
+        "assert len(threads) == 1, f'Background threads started at import: {threads}'; "
         "forbidden = ('aiohttp', 'bs4', 'pydantic', 'pypdfium2', 'PIL', 'pypdf'); "
         "loaded = [m for m in forbidden if m in sys.modules]; "
         "scrapers = [m for m in sys.modules if m.startswith('legisbr.scrapers')]; "
         "assert not loaded, f'Heavy modules loaded: {loaded}'; "
         "assert not scrapers, f'Scraper modules loaded: {scrapers}'; "
+        "assert dt < 250.0, f'Cold import + sources() too slow: {dt:.2f} ms'; "
         "print(f'{len(infos)} sources in {dt:.2f} ms')"
     )
     proc = subprocess.run(

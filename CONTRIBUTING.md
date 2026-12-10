@@ -32,8 +32,8 @@ Government portals periodically tweak their HTML markup or JSON endpoints. Most 
    ```
 5. **Run lint, formatting, and the offline suite:**
    ```bash
-   uv run ruff check src/legisbr tests
-   uv run ruff format --check src/legisbr tests
+   uv run ruff check src/legisbr tests scripts/check_proxies.py scripts/check_licenses.py
+   uv run ruff format --check src/legisbr tests scripts/check_proxies.py scripts/check_licenses.py
    uv run pytest tests -m "not integration" -n auto --timeout=60
    ```
 
@@ -53,11 +53,11 @@ Government portals periodically tweak their HTML markup or JSON endpoints. Most 
 - **Official sources only:** Never scrape third-party aggregators such as `leisestaduais.com.br`. Every scraper must target the official legislative assembly, government portal, or public agency directly.
 - **Respect portal rate limits:** Set conservative `rps` on `ScraperSpec` (the built-in GCRA limiter enforces strict `burst=1` spacing so portals like Paraná are not flooded).
 - **Secure TLS by default:** `HttpClient` enforces `verify_ssl=True`. Set `insecure_tls=True` on a `ScraperSpec` **only** when you have verified that the official government portal serves a broken certificate chain or legacy cipher.
-- **Permissive licensing:** Core dependencies must remain strictly permissive (MIT, BSD, Apache-2.0, ISC, PSF-2.0, Zlib). Optional extras must contain zero GPL/AGPL/LGPL dependencies. Run `python scripts/check_licenses.py` to verify.
+- **Permissive licensing:** Core dependencies must remain strictly permissive (MIT, BSD, Apache-2.0, ISC, PSF-2.0, Zlib). Optional extras must contain zero GPL/AGPL/LGPL dependencies. Run `uv run python scripts/check_licenses.py --mode extras` in your dev environment to verify (`--mode core` requires an isolated core-only venv without extras/dev packages).
 
 ## Pull Request Checklist
 
 - [ ] All modules include `from __future__ import annotations` (enforced by Ruff `I002`) and support Python 3.11+.
-- [ ] `uv run ruff check src/legisbr tests` and `uv run ruff format --check src/legisbr tests` pass cleanly.
+- [ ] `uv run ruff check src/legisbr tests scripts/check_proxies.py scripts/check_licenses.py` and `uv run ruff format --check src/legisbr tests scripts/check_proxies.py scripts/check_licenses.py` pass cleanly.
 - [ ] `uv run pytest tests -m "not integration" -n auto --timeout=60` passes with no skipped regressions.
 - [ ] New/updated parsers include offline regression tests with minimal fixtures (no secrets, proxy lists, or personal data).

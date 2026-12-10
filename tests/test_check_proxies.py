@@ -91,8 +91,95 @@ async def test_check_proxies_atomic_write_and_hoisted_headers(tmp_path, monkeypa
         ),
     )
     monkeypatch.setattr(sys, "argv", ["check_proxies.py", str(source), str(out)])
-    await check_proxies.main()
+    rc = await check_proxies.main()
 
+    assert rc == 0
     assert out.read_text(encoding="utf-8") == "http://a:1\nhttp://b:2\n"
     assert not out.with_name(out.name + ".tmp").exists()
     assert replace_calls == [(out.with_name(out.name + ".tmp"), out)]
+
+
+async def test_check_proxies_skips_comments_validates_ips_and_creates_parent_dir(
+    tmp_path, monkeypatch
+):
+    from unittest.mock import AsyncMock
+
+    source = tmp_path / "proxies.txt"
+    source.write_text(
+        "# comment line\n\n  # indented comment\nhttp://a:1\ninvalid line with spaces\nhttp://b:2\n",
+        encoding="utf-8",
+    )
+    out = tmp_path / "nested" / "dir" / "proxies.out.txt"
+
+    async def fake_get(proxy, url, timeout):
+        del timeout
+        if proxy is None:
+            return b"9.9.9.9\n", 0.05
+        if url == check_proxies.ECHO_URL:
+            if proxy == "http://a:1":
+                return b"<html>Error 200</html>", 0.1
+            return b"2.2.2.2", 0.2
+        return b"Paran ok", 0.2
+
+    monkeypatch.setattr(check_proxies, "_get", AsyncMock(side_effect=fake_get))
+    rc = await check_proxies.main([str(source), str(out), "--count", "5"])
+
+    assert rc == 0
+    assert out.read_text(encoding="utf-8") == "http://b:2\n"
+
+
+async def test_check_proxies_refuses_to_overwrite_non_empty_output_on_zero_hits(
+    tmp_path, monkeypatch
+):
+    from unittest.mock import AsyncMock
+
+    source = tmp_path / "proxies.txt"
+    source.write_text("http://a:1\n", encoding="utf-8")
+    out = tmp_path / "proxies.out.txt"
+    out.write_text("http://existing:8080\n", encoding="utf-8")
+
+    async def fake_get(proxy, url, timeout):
+        del timeout
+        if proxy is None:
+            return b"9.9.9.9", 0.05
+        if url == check_proxies.ECHO_URL:
+            return b"1.1.1.1", 0.1
+        return check_proxies.BLOCKED, 0.2
+
+    monkeypatch.setattr(check_proxies, "_get", AsyncMock(side_effect=fake_get))
+
+    # Default: refuse to wipe existing working pool and return exit code 1.
+    rc = await check_proxies.main([str(source), str(out)])
+    assert rc == 1
+    assert out.read_text(encoding="utf-8") == "http://existing:8080\n"
+
+    # Explicit --allow-empty permits overwriting with empty output.
+    rc_allow = await check_proxies.main([str(source), str(out), "--allow-empty"])
+    assert rc_allow == 0
+    assert out.read_text(encoding="utf-8") == ""
+
+
+async def test_check_proxies_rejects_non_positive_count_and_non_ip_own_ip(
+    tmp_path, monkeypatch
+):
+    from unittest.mock import AsyncMock
+
+    import pytest
+
+    source = tmp_path / "proxies.txt"
+    source.write_text("http://a:1\n", encoding="utf-8")
+    out = tmp_path / "proxies.out.txt"
+
+    with pytest.raises(SystemExit) as exc_info:
+        await check_proxies.main([str(source), str(out), "--count", "0"])
+    assert exc_info.value.code == 2
+
+    with pytest.raises(SystemExit) as exc_info_neg:
+        await check_proxies.main([str(source), str(out), "--count", "-1"])
+    assert exc_info_neg.value.code == 2
+
+    monkeypatch.setattr(
+        check_proxies, "_get", AsyncMock(return_value=(b"not-an-ip", 0.1))
+    )
+    with pytest.raises(ValueError, match="non-IP"):
+        await check_proxies.main([str(source), str(out)])

@@ -84,64 +84,123 @@ async def test_integration_scraper_factory_respects_insecure_tls(
 ):
     async with integration_scraper_factory(AcreLegisScraper, year=2024) as ac:
         assert ac.http.verify_ssl is False
+        assert ac.http._disable_cookies is False
     async with integration_scraper_factory(BahiaLegislaScraper, year=2024) as ba:
         assert ba.http.verify_ssl is True
         assert ba.http.legacy_tls_ciphers is True
+        assert ba.http._disable_cookies is False
     async with integration_scraper_factory(AmapaAlapScraper, year=2024) as ap:
         assert ap.http.verify_ssl is True
         assert ap.http.legacy_tls_ciphers is False
+        assert ap.http._disable_cookies is False
+    async with integration_scraper_factory(DFSinjScraper, year=2024) as df:
+        assert df.http.verify_ssl is True
+        assert df.http._disable_cookies is True
+
+
+@pytest.mark.parametrize("spec", SCRAPERS, ids=lambda s: s.name)
+def test_all_scrapers_accept_full_constructor_contract_without_io(spec):
+    from legisbr.core.http import HttpClient
+    from legisbr.core.images import ImageCache
+    from legisbr.core.store import Store
+
+    http = HttpClient(rps=1000, max_retries=1)
+    http.request = AsyncMock(side_effect=AssertionError("Unexpected I/O in __init__"))
+    cache = ImageCache(max_bytes=1024 * 1024)
+    scraper = spec.load_cls()(
+        store=Store(":memory:"),
+        http=http,
+        years=range(2024, 2025),
+        ocr=None,
+        workers=2,
+        overwrite=True,
+        image_cache=cache,
+        on_error=None,
+        pdf_executor="thread",
+        pdf_workers=1,
+    )
+    assert scraper.workers == 2
+    assert scraper.overwrite is True
+    assert scraper.image_cache is cache
+    assert scraper.pdf_executor == "thread"
+    assert scraper.pdf_workers == 1
 
 
 @pytest.mark.parametrize(
-    ("cls", "html", "extra"),
+    ("cls", "html", "extra", "derives_situation"),
     [
         (
             AcreLegisScraper,
             f'<div id="body-law"><p>{TEXT}</p></div>',
             {"_html_link": "https://example.org/law"},
+            False,
         ),
         (
             LegislaAMScraper,
             f'<div class="materia rounded"><p>{TEXT}</p></div>',
             {"_html_link": "/law"},
+            False,
         ),
         (
             AmapaAlapScraper,
             f"<table><tr><td><p>{TEXT}</p></td></tr></table>",
             {"_html_link": "/law"},
+            False,
         ),
         (
             BahiaLegislaScraper,
             f'<div class="field--name-body"><p>{TEXT}</p></div>',
             {"_html_link": "/law"},
+            False,
         ),
-        (CearaAleceScraper, f"<main><p>{TEXT}</p></main>", {"type": "Resolução"}),
-        (ESAlesScraper, f"<p>{TEXT}</p>", {"doc_link": "/law", "norm_type": "Lei"}),
-        (MSAlemsScraper, f"<p>{TEXT}</p>", {"_html_link": "https://example.org/law"}),
+        (
+            CearaAleceScraper,
+            f"<main><p>{TEXT}</p></main>",
+            {"type": "Resolução"},
+            False,
+        ),
+        (
+            ESAlesScraper,
+            f"<p>{TEXT}</p>",
+            {"doc_link": "/law", "norm_type": "Lei"},
+            False,
+        ),
+        (
+            MSAlemsScraper,
+            f"<p>{TEXT}</p>",
+            {"_html_link": "https://example.org/law"},
+            False,
+        ),
         (
             ParanaCVScraper,
             f'<form name="pesquisarAtoForm"><p>{TEXT}</p></form>',
             {"id": "1"},
+            True,
         ),
         (
             SaoPauloAlespScraper,
             f"<p>{TEXT}</p>",
             {"text_url": "https://example.org/law"},
+            False,
         ),
-        (ICMBioScraper, f'<div class="texto-dou"><p>{TEXT}</p></div>', {}),
+        (ICMBioScraper, f'<div class="texto-dou"><p>{TEXT}</p></div>', {}, False),
     ],
 )
-async def test_html_fetch_returns_validated_document(cls, html, extra):
+async def test_html_fetch_returns_validated_document(
+    cls, html, extra, derives_situation
+):
     scraper = make_scraper(cls)
     body = f"<html><body>{html}</body></html>"
     scraper.http.request = AsyncMock(return_value=make_mock_response(body))
-    ref = {**document().model_dump(), **extra}
+    ref = {**document().model_dump(), "_internal_probe": "drop-me", **extra}
     ref.pop("text_markdown")
+    if derives_situation:
+        ref.pop("situation")
     result = await scraper.fetch(ref)
     assert isinstance(result, Document)
-    assert "Art." in result.text_markdown
+    assert "organização da administração pública" in result.text_markdown
     assert result.year == 2024 and result.type and result.situation
-    assert result.raw and result.raw_ext == ".html"
+    assert result.raw == body.encode() and result.raw_ext == ".html"
     assert not any(k.startswith("_") for k in result.model_dump())
 
 
@@ -150,7 +209,7 @@ async def test_rs_single_page_without_pagination_yields_records():
     html = """<table class="TableResultado"><tr><td>Lei</td><td><a onclick='open("123")'>123</a></td><td>01/01/2024</td><td>Summary</td></tr></table>"""
     scraper.http.request = AsyncMock(return_value=make_mock_response(html))
     refs = [r async for r in scraper.list_documents(2024)]
-    laws = [r for r in refs if not r.get("constitution")]
+    laws = [r for r in refs if not (r.get("_constitution") or r.get("constitution"))]
     assert len(laws) == 1 and laws[0]["year"] == 2024
     assert "123" in laws[0]["document_url"]
     scraper.http.request.assert_awaited_once()
@@ -244,49 +303,64 @@ async def test_pdf_fetch_contracts(alias):
     scraper.http.request = AsyncMock(
         return_value=make_mock_response(pdf, content_type="application/pdf")
     )
-    ref = {**document().model_dump(), "_pdf_link": "https://example.org/law.pdf"}
+    ref = {
+        **document().model_dump(),
+        "_pdf_link": "https://example.org/law.pdf",
+        "_internal_probe": "drop-me",
+    }
     ref.pop("text_markdown")
     result = await scraper.fetch(ref)
     assert isinstance(result, Document) and result.raw == pdf
-    assert result.raw_ext == ".pdf" and "Art." in result.text_markdown
+    assert result.raw_ext == ".pdf"
+    assert "organização da administração pública" in result.text_markdown
     assert not any(k.startswith("_") for k in result.model_dump())
 
 
 @pytest.mark.parametrize(
-    ("alias", "html", "extra"),
+    ("alias", "html", "extra", "derives_situation"),
     [
-        ("DF", f'<div id="div_texto"><p>{TEXT}</p></div>', {}),
+        ("DF", f'<div id="div_texto"><p>{TEXT}</p></div>', {}, False),
         (
             "MG",
             f'<a href="/texto">Texto atualizado</a><span class="textNorma"><p>{TEXT}</p></span>',
             {"_html_link": "/details"},
+            True,
         ),
-        ("MT", f"<turbo-frame><p>{TEXT}</p></turbo-frame>", {"norm_link": "/lei/1"}),
+        (
+            "MT",
+            f"<turbo-frame><p>{TEXT}</p></turbo-frame>",
+            {"norm_link": "/lei/1"},
+            False,
+        ),
         (
             "RJ",
             f'<div id="divConteudo"><p>{TEXT}</p></div>',
             {"_html_link": "https://example.org/doc"},
+            True,
         ),
-        ("PE", f'<div class="WordSection1"><p>{TEXT}</p></div>', {}),
-        ("SC", f"<p>{TEXT}</p>", {}),
+        ("PE", f'<div class="WordSection1"><p>{TEXT}</p></div>', {}, True),
+        ("SC", f"<p>{TEXT}</p>", {}, True),
         (
             "CamaraDep",
             f'<div class="sessao"><a href="/texto">Texto - Publicação Original</a></div><div id="content"><p>{TEXT}</p></div>',
             {"metadata_url": "https://example.org/details"},
+            True,
         ),
     ],
 )
-async def test_other_html_fetch_contracts(alias, html, extra):
+async def test_other_html_fetch_contracts(alias, html, extra, derives_situation):
     spec = next(spec for spec in SCRAPERS if alias.lower() in spec.names)
     scraper = make_scraper(spec.cls)
     body = f"<html><body>{html}</body></html>"
     scraper.http.request = AsyncMock(return_value=make_mock_response(body))
-    ref = {**document().model_dump(), **extra}
+    ref = {**document().model_dump(), "_internal_probe": "drop-me", **extra}
     ref.pop("text_markdown")
+    if derives_situation:
+        ref.pop("situation")
     result = await scraper.fetch(ref)
-    assert isinstance(result, Document) and result.raw
+    assert isinstance(result, Document) and result.raw == body.encode()
     assert result.type and result.situation and result.year == 2024
-    assert "Art." in result.text_markdown
+    assert "organização da administração pública" in result.text_markdown
     assert not any(k.startswith("_") for k in result.model_dump())
 
 
@@ -299,15 +373,16 @@ async def test_api_fetch_contracts(alias):
     scraper = make_scraper(
         next(spec.cls for spec in SCRAPERS if alias.lower() in spec.names)
     )
-    ref = document().model_dump()
-    ref.pop("text_markdown")
     if alias == "AL":
-        ref.update(
-            link={"key": "k", "acess": "a"},
-            numeroDocumento="1",
-            tipoDocumento={"descricao": "Lei Ordinária"},
-            _year=2024,
-        )
+        ref = {
+            "document_url": "https://example.org/al/1",
+            "situation": "Vigente",
+            "link": {"key": "k", "acess": "a"},
+            "numeroDocumento": "1",
+            "tipoDocumento": {"descricao": "Lei Ordinária"},
+            "_year": 2024,
+            "_internal_probe": "drop-me",
+        }
         data = {
             "arquivo": {
                 "nomeArquivo": "lei.pdf",
@@ -315,18 +390,26 @@ async def test_api_fetch_contracts(alias):
             }
         }
     elif alias == "GO":
-        ref.update(
-            id=1,
-            numero="1",
-            ano=2024,
-            tipo_legislacao={"id": 2, "nome": "Lei Ordinária"},
-        )
+        ref = {
+            "id": 1,
+            "numero": "1",
+            "ano": 2024,
+            "tipo_legislacao": {"id": 2, "nome": "Lei Ordinária"},
+            "_internal_probe": "drop-me",
+        }
         data = {
             **ref,
             "conteudo": f"<p>{TEXT}</p>",
             "estado_legislacao": {"nome": "Vigente"},
         }
     else:
+        ref = {
+            "document_url": "https://example.org/se/1",
+            "title": "Lei 1",
+            "year": 2024,
+            "type": "Lei Ordinária",
+            "_internal_probe": "drop-me",
+        }
         data = {
             "data": {
                 "arquivoAtualizadoPdf": None,
@@ -339,7 +422,8 @@ async def test_api_fetch_contracts(alias):
     scraper.http.request = AsyncMock(side_effect=[make_mock_json_response(data), pdf])
     result = await scraper.fetch(ref)
     assert isinstance(result, Document) and result.raw
-    assert result.year == 2024 and "Art." in result.text_markdown
+    assert result.year == 2024 and result.type and result.situation
+    assert "organização da administração pública" in result.text_markdown
     assert not any(k.startswith("_") for k in result.model_dump())
 
 
@@ -400,10 +484,10 @@ def test_all_scraper_paginate_calls_are_wrapped_in_aclosing():
     import ast
     from pathlib import Path
 
-    scrapers_dir = Path(__file__).resolve().parents[2] / "src" / "legisbr" / "scrapers"
+    pkg_dir = Path(__file__).resolve().parents[2] / "src" / "legisbr"
     unwrapped: list[str] = []
 
-    for path in sorted(scrapers_dir.rglob("*.py")):
+    for path in sorted(pkg_dir.rglob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         parents: dict[ast.AST, ast.AST] = {}
         for node in ast.walk(tree):
@@ -440,10 +524,45 @@ def test_all_scraper_paginate_calls_are_wrapped_in_aclosing():
                     great_grandparent, ast.AsyncWith
                 )
                 if not (is_aclosing_call and is_async_with):
-                    rel = path.relative_to(scrapers_dir.parents[2])
+                    rel = path.relative_to(pkg_dir.parents[1])
                     unwrapped.append(f"{rel}:{node.lineno}")
 
     assert unwrapped == [], f"Unwrapped paginate() calls: {unwrapped}"
+
+
+def test_all_beautifulsoup_calls_use_lxml_parser():
+    import ast
+    from pathlib import Path
+
+    pkg_dir = Path(__file__).resolve().parents[2] / "src" / "legisbr"
+    violations: list[str] = []
+
+    for path in sorted(pkg_dir.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            fn = node.func
+            is_bs = (isinstance(fn, ast.Name) and fn.id == "BeautifulSoup") or (
+                isinstance(fn, ast.Attribute) and fn.attr == "BeautifulSoup"
+            )
+            if not is_bs:
+                continue
+            parser_arg: ast.AST | None = None
+            if len(node.args) >= 2:
+                parser_arg = node.args[1]
+            else:
+                for kw in node.keywords:
+                    if kw.arg == "features":
+                        parser_arg = kw.value
+                        break
+            if not (
+                isinstance(parser_arg, ast.Constant) and parser_arg.value == "lxml"
+            ):
+                rel = path.relative_to(pkg_dir.parents[1])
+                violations.append(f"{rel}:{node.lineno}")
+
+    assert violations == [], f"BeautifulSoup calls not using 'lxml': {violations}"
 
 
 async def test_paginate_early_break_cancels_tasks_immediately():

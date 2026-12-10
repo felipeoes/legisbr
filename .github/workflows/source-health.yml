@@ -10,28 +10,33 @@ on:
         required: false
         default: ""
 
+permissions:
+  contents: read
+
 jobs:
   health:
     name: Live Listing Smoke Check
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
         with:
           enable-cache: true
           python-version: "3.12"
       - name: Install core package
-        run: uv sync --python 3.12
+        run: uv sync --python 3.12 --no-dev
       - name: Run 1-ref smoke check across sources
         continue-on-error: true
         env:
           SOURCES_INPUT: ${{ inputs.sources }}
         run: |
-          uv run python - <<'PY'
+          uv run --no-sync python - <<'PY'
           from __future__ import annotations
 
           import asyncio
+          from contextlib import aclosing
+          from contextvars import ContextVar
           from datetime import UTC, datetime
           import os
           import time
@@ -40,23 +45,46 @@ jobs:
 
           TIMEOUT_SECONDS = 20.0
           CONCURRENCY = 6
+          _current_errors: ContextVar[list[str] | None] = ContextVar(
+              "current_errors", default=None
+          )
+
+
+          def _record_error(record: legisbr.ErrorRecord) -> None:
+              bucket = _current_errors.get()
+              if bucket is not None:
+                  bucket.append(record.message)
 
 
           async def check_one(client: legisbr.AsyncClient, info: object, gate: asyncio.Semaphore) -> dict[str, str]:
               name = info.name
               scope = getattr(info, "scope", "-")
               target_year = datetime.now(UTC).year
-              started = time.perf_counter()
               async with gate:
+                  started = time.perf_counter()
+                  errors: list[str] = []
+                  token = _current_errors.set(errors)
                   try:
                       async def first_ref():
-                          async for ref in client.list_refs(name, year=target_year):
-                              return ref
+                          async with aclosing(
+                              client.list_refs(name, year=target_year)
+                          ) as refs:
+                              async for ref in refs:
+                                  return ref
                           return None
 
                       ref = await asyncio.wait_for(first_ref(), timeout=TIMEOUT_SECONDS)
                       ms = int((time.perf_counter() - started) * 1000)
                       if ref is None:
+                          if errors:
+                              msg = errors[0].replace("\n", " ").replace("|", "/")[:80]
+                              return {
+                                  "source": name,
+                                  "scope": str(scope),
+                                  "status": "ERROR",
+                                  "latency": f"{ms} ms",
+                                  "detail": msg,
+                              }
                           return {
                               "source": name,
                               "scope": str(scope),
@@ -90,6 +118,8 @@ jobs:
                           "latency": f"{ms} ms",
                           "detail": msg,
                       }
+                  finally:
+                      _current_errors.reset(token)
 
 
           async def main() -> None:
@@ -108,7 +138,7 @@ jobs:
                   selected = list(all_sources)
 
               gate = asyncio.Semaphore(CONCURRENCY)
-              async with legisbr.AsyncClient() as client:
+              async with legisbr.AsyncClient(on_error=_record_error) as client:
                   rows = await asyncio.gather(
                       *(check_one(client, info, gate) for info in selected)
                   )

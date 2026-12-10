@@ -125,6 +125,30 @@ _COPYLEFT_TEXT_RE = re.compile(
     r"\b(?:gnu\s+affero|agpl|lgpl|gpl(?:v?[123])?|gnu\s+(?:lesser\s+|library\s+)?general\s+public|sspl|eupl|cpal)\b",
     re.IGNORECASE,
 )
+_PROPRIETARY_TEXT_RE = re.compile(r"\bproprietary\b", re.IGNORECASE)
+_MPL_TEXT_RE = re.compile(
+    r"\b(?:mozilla\s+public\s+license(?:\s+version)?\s+2\.0|mpl[\s-]*2\.0)\b",
+    re.IGNORECASE,
+)
+
+# Generic PyPI approval-category classifiers that accompany a specific license classifier.
+_UMBRELLA_CLASSIFIERS: frozenset[str] = frozenset(
+    {
+        "License :: OSI Approved",
+        "License :: DFSG approved",
+    }
+)
+_PERMISSIVE_CLASSIFIER_ATOMS: frozenset[str] = frozenset(
+    {
+        "MIT",
+        "Apache-2.0",
+        "BSD",
+        "ISC",
+        "PSF-2.0",
+        "Zlib",
+        "Unlicense",
+    }
+)
 
 
 def normalize_pkg_name(name: str) -> str:
@@ -154,25 +178,69 @@ def _normalize_atom(raw: str) -> str:
     return cleaned
 
 
+def _classifier_atom(clf: str) -> tuple[str, bool] | None:
+    """Return ``(atom, is_restrictive)`` for a ``License ::`` classifier, or None for umbrella tags."""
+    stripped = clf.strip()
+    if not stripped.startswith("License ::") or stripped in _UMBRELLA_CLASSIFIERS:
+        return None
+    mapped = _CLASSIFIER_MAP.get(stripped)
+    if mapped:
+        restrictive = (
+            mapped not in _PERMISSIVE_CLASSIFIER_ATOMS
+            or bool(_COPYLEFT_TEXT_RE.search(mapped))
+            or bool(_COPYLEFT_TEXT_RE.search(stripped))
+        )
+        return mapped, restrictive
+    if _COPYLEFT_TEXT_RE.search(stripped):
+        return _normalize_atom(stripped), True
+    tail = stripped.split("::")[-1].strip() or stripped
+    return tail, True
+
+
 def _extract_from_classifiers(classifiers: list[str]) -> str | None:
     found: list[str] = []
-    has_copyleft = False
+    require_and = False
     for clf in classifiers:
-        mapped = _CLASSIFIER_MAP.get(clf.strip())
-        if mapped:
-            if mapped not in found:
-                found.append(mapped)
-            if _COPYLEFT_TEXT_RE.search(mapped) or _COPYLEFT_TEXT_RE.search(clf):
-                has_copyleft = True
-        elif clf.startswith("License ::") and _COPYLEFT_TEXT_RE.search(clf):
-            atom = _normalize_atom(clf)
-            if atom not in found:
-                found.append(atom)
-            has_copyleft = True
+        parsed = _classifier_atom(clf)
+        if parsed is None:
+            continue
+        atom, is_restrictive = parsed
+        if atom not in found:
+            found.append(atom)
+        if is_restrictive:
+            require_and = True
     if not found:
         return None
-    joiner = " AND " if has_copyleft else " OR "
+    joiner = " AND " if require_and else " OR "
     return joiner.join(found)
+
+
+def _restrictive_classifier_atoms(classifiers: list[str]) -> list[str]:
+    """Return non-permissive or unmapped license atoms declared in classifiers."""
+    restrictive: list[str] = []
+    for clf in classifiers:
+        parsed = _classifier_atom(clf)
+        if parsed is None:
+            continue
+        atom, is_restrictive = parsed
+        if is_restrictive and atom not in restrictive:
+            restrictive.append(atom)
+    return restrictive
+
+
+def _freeform_restrictive_signal(text: str) -> str | None:
+    """Detect copyleft, proprietary, or MPL-2.0 signals anywhere in freeform license text."""
+    stripped = text.strip()
+    if not stripped or stripped.lower() in {"unknown", "none", "dual license"}:
+        return None
+    copyleft_match = _COPYLEFT_TEXT_RE.search(stripped)
+    if copyleft_match:
+        return _normalize_atom(copyleft_match.group(0))
+    if _PROPRIETARY_TEXT_RE.search(stripped):
+        return "Proprietary"
+    if _MPL_TEXT_RE.search(stripped):
+        return "MPL-2.0"
+    return None
 
 
 def _extract_from_freeform(text: str) -> str | None:
@@ -181,9 +249,9 @@ def _extract_from_freeform(text: str) -> str | None:
         return None
     # Multi-line full license texts (e.g. tiktoken, python-discovery).
     if "\n" in stripped or len(stripped) > 120:
-        copyleft_match = _COPYLEFT_TEXT_RE.search(stripped)
-        if copyleft_match:
-            return _normalize_atom(copyleft_match.group(0))
+        restrictive = _freeform_restrictive_signal(stripped)
+        if restrictive:
+            return restrictive
         first_line = stripped.splitlines()[0].strip()
         first_lower = first_line.lower()
         if (
@@ -201,6 +269,27 @@ def _extract_from_freeform(text: str) -> str | None:
     return stripped
 
 
+def _extract_expression_atoms(expr: str) -> set[str]:
+    """Return normalized leaf atoms present anywhere in an SPDX-like expression."""
+    cleaned = _strip_outer_parens(expr)
+    if not cleaned:
+        return set()
+    or_branches = _split_top_level(cleaned, "OR")
+    if len(or_branches) > 1:
+        atoms: set[str] = set()
+        for branch in or_branches:
+            atoms |= _extract_expression_atoms(branch)
+        return atoms
+    and_branches = _split_top_level(cleaned, "AND")
+    if len(and_branches) > 1:
+        atoms = set()
+        for branch in and_branches:
+            atoms |= _extract_expression_atoms(branch)
+        return atoms
+    atom = _normalize_atom(cleaned)
+    return {atom} if atom else set()
+
+
 @dataclass(frozen=True)
 class AuditEntry:
     name: str
@@ -215,33 +304,65 @@ def resolve_license(dist: md.Distribution) -> AuditEntry:
     version = meta.get("Version") or "?"
     norm_name = normalize_pkg_name(raw_name)
 
-    if norm_name in MANUAL_OVERRIDES:
-        return AuditEntry(raw_name, version, MANUAL_OVERRIDES[norm_name], "override")
-
+    # PEP 639 License-Expression is authoritative and always evaluated before manual overrides.
     expr = (meta.get("License-Expression") or "").strip()
     if expr and expr.upper() != "UNKNOWN":
         return AuditEntry(raw_name, version, expr, "License-Expression")
+
+    if norm_name in MANUAL_OVERRIDES:
+        return AuditEntry(raw_name, version, MANUAL_OVERRIDES[norm_name], "override")
 
     classifiers = [
         c for c in (meta.get_all("Classifier") or []) if c.startswith("License ::")
     ]
     lic_raw = (meta.get("License") or "").strip()
+    from_clf = _extract_from_classifiers(classifiers)
+    from_lic = _extract_from_freeform(lic_raw)
 
-    # Prefer classifiers over ambiguous placeholders or long pasted texts.
-    if (
+    lic_is_placeholder_or_long = (
         not lic_raw
-        or lic_raw.lower() in {"unknown", "dual license"}
+        or lic_raw.lower() in {"unknown", "none", "dual license"}
+        or "\n" in lic_raw
         or len(lic_raw) > 120
-    ):
-        from_clf = _extract_from_classifiers(classifiers)
+    )
+
+    # Prefer classifiers over ambiguous placeholders or long pasted texts, while never
+    # skipping restrictive/copyleft signals present in the long License text.
+    if lic_is_placeholder_or_long:
+        restrictive_lic = _freeform_restrictive_signal(lic_raw)
+        if restrictive_lic:
+            if from_clf and restrictive_lic not in _extract_expression_atoms(from_clf):
+                return AuditEntry(
+                    raw_name,
+                    version,
+                    f"({from_clf}) AND {restrictive_lic}",
+                    "License+Classifier",
+                )
+            return AuditEntry(raw_name, version, restrictive_lic, "License")
         if from_clf:
             return AuditEntry(raw_name, version, from_clf, "Classifier")
+        if from_lic:
+            return AuditEntry(raw_name, version, from_lic, "License")
+        return AuditEntry(raw_name, version, "UNKNOWN", "missing")
 
-    from_lic = _extract_from_freeform(lic_raw)
     if from_lic:
+        # Never allow a short permissive License field to mask restrictive classifiers.
+        restrictive_clfs = _restrictive_classifier_atoms(classifiers)
+        if restrictive_clfs:
+            lic_atoms = _extract_expression_atoms(from_lic)
+            missing_restrictive = [
+                atom for atom in restrictive_clfs if atom not in lic_atoms
+            ]
+            if missing_restrictive:
+                extra = " AND ".join(missing_restrictive)
+                combined = (
+                    f"({from_lic}) AND {extra}"
+                    if len(_split_top_level(_strip_outer_parens(from_lic), "OR")) > 1
+                    else f"{from_lic} AND {extra}"
+                )
+                return AuditEntry(raw_name, version, combined, "License+Classifier")
         return AuditEntry(raw_name, version, from_lic, "License")
 
-    from_clf = _extract_from_classifiers(classifiers)
     if from_clf:
         return AuditEntry(raw_name, version, from_clf, "Classifier")
 

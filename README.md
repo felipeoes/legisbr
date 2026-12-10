@@ -7,7 +7,7 @@
 <p>30 official federal, state, and environmental portals · Sync &amp; async · Zero browser dependencies.</p>
 
 [![PyPI](https://img.shields.io/pypi/v/legisbr.svg)](https://pypi.org/project/legisbr/)
-[![Python](https://img.shields.io/pypi/pyversions/legisbr.svg)](https://pypi.org/project/legisbr/)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![CI](https://github.com/felipeoes/legisbr/actions/workflows/ci.yml/badge.svg)](https://github.com/felipeoes/legisbr/actions/workflows/ci.yml)
 
@@ -234,7 +234,7 @@ For remote HTTP clients, pass `--transport streamable-http --host 127.0.0.1 --po
 | `ba` | `BAHIA` | State | 1891 | No | No | year | 4 rps, 4 workers, strict TLS (`legacy_tls_ciphers`) |
 | `ce` | `CEARA` | State | 1968 | No | Yes | year, type | 40 rps, 32 workers |
 | `df` | `DISTRITO_FEDERAL` | State | 1922 | Yes | Yes | year | 100 rps, 48 workers, cookies disabled |
-| `es` | `ESPIRITO_SANTO` | State | 1947 | Yes | Yes | year, type, number, text, situation | 50 rps, 48 workers; ALES + Conslegis SEG hybrid |
+| `es` | `ESPIRITO_SANTO` | State | 1947 | Yes | Yes | year, type, number, text, situation | 50 rps, 48 workers, cookies disabled; ALES + Conslegis SEG hybrid |
 | `go` | `GOIAS` | State | 1887 | Yes | Yes | year | 100 rps, 48 workers |
 | `ma` | `MARANHAO` | State | 1906 | Yes | Yes | year, type | — |
 | `mg` | `MINAS_GERAIS` | State | 1831 | Yes | Yes | year, type, number, text | 30 rps, 24 workers; ALMG Dados Abertos CSV |

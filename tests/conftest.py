@@ -67,6 +67,7 @@ def integration_scraper_factory(tmp_path):
         http = HttpClient(
             rps=1,
             max_retries=2,
+            disable_cookies=spec.disable_cookies,
             verify_ssl=not spec.insecure_tls,
             legacy_tls_ciphers=spec.legacy_tls_ciphers,
         )
