@@ -269,7 +269,7 @@ SCRAPERS: list[ScraperSpec] = [
         Source.AP,
         ("Amapa", "AP"),
         1991,
-        capabilities=_CAP_YEAR_TYPE,
+        capabilities=SearchCapabilities(native_year=False, native_type=True),
     ),
     _state(
         "BAHIA",

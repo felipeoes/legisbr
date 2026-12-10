@@ -45,10 +45,6 @@ class _LoopThread:
     def is_running(self) -> bool:
         return self._loop is not None and not self._closed
 
-    @property
-    def is_closed(self) -> bool:
-        return self._closed
-
     def is_on_loop_thread(self) -> bool:
         thread = self._thread
         return thread is not None and threading.current_thread() is thread
@@ -274,35 +270,36 @@ class _StreamState(Generic[_T]):
         if ev_loop is None and self._loop_thread is not None:
             ev_loop = self._loop_thread._loop
 
-        if ev_loop is not None and space_event is not None:
-            try:
-                if on_loop_thread:
-                    space_event.set()
-                else:
-                    ev_loop.call_soon_threadsafe(space_event.set)
-            except RuntimeError:
-                pass
-
-        future = self.future
-        if future is not None:
-            if not future.done():
-                future.cancel()
-            if not on_loop_thread:
+        try:
+            if ev_loop is not None and space_event is not None:
                 try:
-                    future.result(timeout=5.0)
-                except (concurrent.futures.CancelledError, TimeoutError, Exception):
-                    pass
-
-        on_close = self._on_close
-        if on_close is not None:
-            self._on_close = None
-            if on_loop_thread and ev_loop is not None:
-                try:
-                    ev_loop.call_soon(on_close)
+                    if on_loop_thread:
+                        space_event.set()
+                    else:
+                        ev_loop.call_soon_threadsafe(space_event.set)
                 except RuntimeError:
                     pass
-            else:
-                on_close()
+
+            future = self.future
+            if future is not None:
+                if not future.done():
+                    future.cancel()
+                if not on_loop_thread:
+                    try:
+                        future.result(timeout=5.0)
+                    except (concurrent.futures.CancelledError, TimeoutError, Exception):
+                        pass
+        finally:
+            on_close = self._on_close
+            if on_close is not None:
+                self._on_close = None
+                if on_loop_thread and ev_loop is not None:
+                    try:
+                        ev_loop.call_soon(on_close)
+                    except RuntimeError:
+                        pass
+                else:
+                    on_close()
 
 
 class _BridgeStream(Iterator[_T]):
@@ -330,9 +327,13 @@ class _BridgeStream(Iterator[_T]):
         return self
 
     def __next__(self) -> _T:
+        state = self._state
+        if state._loop_thread is not None and state._loop_thread.is_on_loop_thread():
+            raise RuntimeError(
+                "Cannot block synchronously on Client's internal event loop thread"
+            )
         if self._exhausted:
             raise StopIteration
-        state = self._state
         try:
             with state.cond:
                 while not state.buf:

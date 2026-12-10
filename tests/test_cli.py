@@ -1454,3 +1454,144 @@ def test_mcp_serve_configures_stderr_logging_discovers_scoped_dirs_and_handles_s
         MagicMock(side_effect=KeyboardInterrupt()),
     )
     assert cli.main(["mcp", "serve", "--data-dir", str(tmp_path)], settings=cfg) == 130
+
+
+async def test_cancelled_runner_ignores_process_lookup_error_on_exited_children(
+    tmp_path, monkeypatch
+):
+    """#33: ProcessLookupError on terminate()/kill() when a child exits concurrently does not escape."""
+
+    class AlreadyGoneOnTerminateProcess:
+        def __init__(self) -> None:
+            self.returncode: int | None = None
+            self.terminate_called = False
+            self._ready = asyncio.Event()
+
+        async def wait(self) -> int:
+            await self._ready.wait()
+            self.returncode = 130
+            return 130
+
+        def terminate(self) -> None:
+            self.terminate_called = True
+            self._ready.set()
+            raise ProcessLookupError("process already exited")
+
+        def kill(self) -> None:
+            raise AssertionError("kill() should not be needed")
+
+    class GoneRightBeforeKillProcess:
+        def __init__(self) -> None:
+            self.returncode: int | None = None
+            self.kill_called = False
+            self._ready = asyncio.Event()
+
+        async def wait(self) -> int:
+            await self._ready.wait()
+            self.returncode = 130
+            return 130
+
+        def terminate(self) -> None:
+            return None
+
+        def kill(self) -> None:
+            self.kill_called = True
+            self._ready.set()
+            raise ProcessLookupError("exited just as timeout fired")
+
+    spawned: list[AlreadyGoneOnTerminateProcess | GoneRightBeforeKillProcess] = []
+    factories = iter([AlreadyGoneOnTerminateProcess, GoneRightBeforeKillProcess])
+
+    async def spawn(*argv, env):
+        proc = next(factories)()
+        spawned.append(proc)
+        return proc
+
+    monkeypatch.setattr(cli, "SCRAPERS", _three_specs()[:2])
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(cli, "_CHILD_TERMINATE_TIMEOUT", 0.02)
+
+    task = asyncio.create_task(
+        cli.async_main(
+            ["run", "--all", "--jobs", "2"], settings=Settings(save_dir=tmp_path)
+        )
+    )
+    while len(spawned) < 2:
+        await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert spawned[0].terminate_called is True
+    assert spawned[1].kill_called is True
+
+
+async def test_cli_single_scraper_jobs_validation_low_memory_ocr_cap_and_polish(
+    tmp_path, monkeypatch
+):
+    """#35 + polish: single-scraper --jobs < 1 fails; --low-memory never raises LLM_CONCURRENCY=1 -> 2."""
+    # 1. select_scrapers strips leading/trailing whitespace.
+    assert [s.name for s in cli.select_scrapers(["  PB  ", " federal "])] == [
+        "LEGISLACAO_FEDERAL",
+        "PARAIBA",
+    ]
+
+    # 2. Single scraper rejects --jobs 0 / --jobs -2 before running scraper.
+    run_spy = AsyncMock(return_value=True)
+    monkeypatch.setattr(cli, "run_scraper", run_spy)
+    cfg = Settings(llm_model="", save_dir=tmp_path)
+    assert await cli.async_main(["run", "-s", "AC", "--jobs", "0"], settings=cfg) == 1
+    assert await cli.async_main(["run", "-s", "AC", "--jobs", "-2"], settings=cfg) == 1
+    run_spy.assert_not_awaited()
+
+    # 3. --low-memory caps OCR concurrency at min(cfg.llm_concurrency, 2), never raising 1 -> 2.
+    seen_ocr_concurrency: list[int] = []
+
+    class FakeAgent:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return None
+
+    class SpyOCR:
+        def __init__(self, models, **kwargs):
+            seen_ocr_concurrency.append(kwargs["concurrency"])
+            self.agent = FakeAgent()
+
+    monkeypatch.setattr("legisbr.core.ocr.OCR", SpyOCR)
+    assert (
+        await cli.async_main(
+            ["run", "-s", "SP", "--low-memory"],
+            settings=Settings(
+                llm_model="openai:gpt-4.1-mini", llm_concurrency=1, save_dir=tmp_path
+            ),
+        )
+        == 0
+    )
+    assert (
+        await cli.async_main(
+            ["run", "-s", "SP", "--low-memory"],
+            settings=Settings(
+                llm_model="openai:gpt-4.1-mini", llm_concurrency=24, save_dir=tmp_path
+            ),
+        )
+        == 0
+    )
+    assert seen_ocr_concurrency == [1, 2]
+
+    # 4. _discover_archive_target deduplicates equivalent resolved paths.
+    data_dir = tmp_path / "legis"
+    data_dir.mkdir()
+    same_dir_alt = tmp_path / "sub" / ".." / "legis"
+    cfg_same = Settings(
+        save_dir=data_dir,
+        state_legislation_save_dir=same_dir_alt,
+        specific_legislation_save_dir=data_dir,
+    )
+    resolved_dir, databases = cli._discover_archive_target(cfg_same, None)
+    assert resolved_dir == data_dir
+    assert databases is None
+
+    # 5. async_main refuses synchronous `mcp serve` cleanly instead of nesting event loops.
+    with pytest.raises(RuntimeError, match="Use legisbr.cli.main"):
+        await cli.async_main(["mcp", "serve"], settings=cfg)

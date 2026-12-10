@@ -1522,3 +1522,336 @@ async def test_client_get_and_fetch_ref_pb_skip_assuntonorma():
         assert doc2.title == "Lei Ordinária nº 123/2024"
         assert "Art. 1º" in doc2.text_markdown
         assert fetch_urls == [doc_url]
+
+
+async def test_client_per_source_url_validator_mapping_and_arg_validation():
+    """#28 + validation: per-source url_validator mapping isolates HttpClients and rejects bad args."""
+    from legisbr.client import Client
+    from legisbr.registry import Source
+
+    def fed_val(url: str) -> None:
+        return None
+
+    def sp_val(url: str) -> None:
+        return None
+
+    async with AsyncClient(
+        url_validator={Source.FEDERAL: fed_val, Source.SP: sp_val}
+    ) as client:
+        assert (
+            client._get_http_client(get_spec(Source.FEDERAL)).url_validator is fed_val
+        )
+        assert client._get_http_client(get_spec(Source.SP)).url_validator is sp_val
+        with pytest.raises(ValueError, match="No URL validator configured"):
+            client._get_http_client(get_spec(Source.AC))
+
+    with Client(url_validator={Source.SP: sp_val}) as sync_client:
+        assert sync_client.url_validator == {Source.SP: sp_val}
+        assert (
+            sync_client._async_client._get_http_client(
+                get_spec(Source.SP)
+            ).url_validator
+            is sp_val
+        )
+
+    for bad_rps in (float("nan"), float("inf"), float("-inf"), 0, -1, True):
+        with pytest.raises(ValueError, match="rps"):
+            AsyncClient(rps=bad_rps)  # type: ignore[arg-type]
+    for bad_workers in (0, -1, True, 1.5):
+        with pytest.raises(ValueError, match="workers"):
+            AsyncClient(workers=bad_workers)  # type: ignore[arg-type]
+    for bad_cache in (0, -2, True, 2.5):
+        with pytest.raises(ValueError, match="image_cache_mb"):
+            AsyncClient(image_cache_mb=bad_cache)  # type: ignore[arg-type]
+    for bad_pdf_workers in (-1, True, 1.5):
+        with pytest.raises(ValueError, match="pdf_workers"):
+            AsyncClient(pdf_workers=bad_pdf_workers)  # type: ignore[arg-type]
+    # pdf_workers=0 is explicitly valid (thread mode).
+    assert AsyncClient(pdf_workers=0).pdf_workers == 0
+
+    async with AsyncClient() as client:
+        with pytest.raises(ValueError, match="concurrency"):
+            await client.fetch_many([], concurrency=1.5)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="limit"):
+            await client.run("sp", year=2024, limit=1.5)  # type: ignore[arg-type]
+
+
+async def test_get_scraper_close_race_and_setup_visibility(monkeypatch):
+    """#30: _get_scraper rejects closed client after setup(), closes http, and never caches un-setup scraper."""
+    entered_setup = asyncio.Event()
+    finish_setup = asyncio.Event()
+    setup_done_flag = False
+    http_closed = 0
+
+    class SlowSetupScraper(BaseScraper):
+        name = "SLOW_SETUP"
+        base_url = "https://example.org"
+
+        async def setup(self) -> None:
+            nonlocal setup_done_flag
+            entered_setup.set()
+            await finish_setup.wait()
+            setup_done_flag = True
+
+        async def list_documents(self, year):
+            if False:
+                yield {}
+
+    spec = _make_fake_spec(SlowSetupScraper, code="slowsetup", name="SLOW_SETUP")
+
+    # 1. Closing client while setup() is awaiting raises RuntimeError and leaves caches empty.
+    client = AsyncClient()
+    http = client._get_http_client(spec)
+    real_http_close = http.close
+
+    async def spy_http_close() -> None:
+        nonlocal http_closed
+        http_closed += 1
+        await real_http_close()
+
+    http.close = spy_http_close  # type: ignore[method-assign]
+    task = asyncio.create_task(client._get_scraper(spec, ensure_setup=True))
+    await entered_setup.wait()
+    await client.close()
+    finish_setup.set()
+    with pytest.raises(RuntimeError, match="Client is closed"):
+        await task
+    assert client._scrapers == {}
+    assert client._setup_done == set()
+    assert http_closed >= 2  # once in client.close(), once in _get_scraper cleanup
+
+    # 2. Concurrent ensure_setup=False waits until ensure_setup=True finishes (no un-setup leak).
+    entered_setup.clear()
+    finish_setup.clear()
+    setup_done_flag = False
+    async with AsyncClient() as client2:
+        t_setup = asyncio.create_task(client2._get_scraper(spec, ensure_setup=True))
+        await entered_setup.wait()
+        assert spec.code not in client2._scrapers
+        t_nosetup = asyncio.create_task(client2._get_scraper(spec, ensure_setup=False))
+        await asyncio.sleep(0.01)
+        assert not t_nosetup.done()
+        finish_setup.set()
+        s1, s2 = await asyncio.gather(t_setup, t_nosetup)
+        assert s1 is s2
+        assert setup_done_flag is True
+
+    # 3. Failed setup() does not leave a broken scraper cached.
+    class FlakySetupScraper(BaseScraper):
+        name = "FLAKY_SETUP"
+        base_url = "https://example.org"
+        attempts = 0
+
+        async def setup(self) -> None:
+            FlakySetupScraper.attempts += 1
+            if FlakySetupScraper.attempts == 1:
+                raise RuntimeError("transient setup error")
+
+    flaky_spec = _make_fake_spec(FlakySetupScraper, code="flakys", name="FLAKY_SETUP")
+    async with AsyncClient() as client3:
+        with pytest.raises(RuntimeError, match="transient setup error"):
+            await client3._get_scraper(flaky_spec, ensure_setup=True)
+        assert flaky_spec.code not in client3._scrapers
+        s_ok = await client3._get_scraper(flaky_spec, ensure_setup=True)
+        assert isinstance(s_ok, FlakySetupScraper)
+        assert FlakySetupScraper.attempts == 2
+
+
+async def test_list_refs_scopes_yearless_scraper_and_routes_custom_iter_year_refs(
+    monkeypatch,
+):
+    """#34 & #40: list_refs narrows yearless scraper years without mutating cache and uses _iter_year_refs."""
+    seen_yearless_ranges: list[range] = []
+    seen_yearless_cur_years: list[int | None] = []
+
+    class YearlessScopedScraper(BaseScraper):
+        name = "YEARLESS_SCOPED"
+        base_url = "https://example.org"
+        yearless = True
+
+        async def list_documents(self, year: int | None):
+            seen_yearless_ranges.append(self.years)
+            seen_yearless_cur_years.append(year)
+            for yr in (2022, 2024):
+                yield {
+                    "year": yr,
+                    "type": "Portaria",
+                    "title": f"Portaria {yr}",
+                    "document_url": f"https://example.org/{yr}",
+                }
+
+    yearless_spec = ScraperSpec(
+        name="YEARLESS_SCOPED",
+        cls_name="YearlessScopedScraper",
+        cls_path=f"{YearlessScopedScraper.__module__}:YearlessScopedScraper",
+        code="yls",
+        scope="environment",
+        aliases=("yls",),
+        start_year=2020,
+        _cls=YearlessScopedScraper,
+    )
+
+    custom_iter_calls: list[tuple[int | None, object]] = []
+
+    class CustomIterYearRefsScraper(BaseScraper):
+        name = "CUSTOM_ITER"
+        base_url = "https://example.org"
+        types = {"Lei": 1, "Decreto": 2}
+
+        async def list_documents(self, year: int | None):
+            raise AssertionError(
+                "list_documents must be bypassed by custom _iter_year_refs"
+            )
+            yield {}  # pragma: no cover
+
+        async def _iter_year_refs(self, year: int | None, types):
+            custom_iter_calls.append((year, types))
+            yield {
+                "year": year,
+                "type": "Lei",
+                "title": f"Lei Narrowed/{year}",
+                "document_url": f"https://example.org/lei/{year}",
+            }
+
+    custom_spec = _make_fake_spec(
+        CustomIterYearRefsScraper,
+        code="citer",
+        name="CUSTOM_ITER",
+        capabilities=SearchCapabilities(native_year=True, native_type=True),
+    )
+    specs = {"yls": yearless_spec, "citer": custom_spec}
+    monkeypatch.setattr("legisbr.client.get_spec", lambda name: specs[str(name)])
+
+    async with AsyncClient() as client:
+        # #34: Narrowed yearless list_refs builds a year-scoped scraper with years=range(2024, 2025).
+        narrowed = [r async for r in client.list_refs("yls", year=2024)]
+        assert [r.year for r in narrowed] == [2024]
+        assert seen_yearless_ranges == [range(2024, 2025)]
+        assert seen_yearless_cur_years == [None]
+        assert "yls" not in client._scrapers  # cached scraper untouched
+
+        # Un-narrowed call uses spec.years and caches normally.
+        full = [r async for r in client.list_refs("yls")]
+        assert [r.year for r in full] == [2022, 2024]
+        assert seen_yearless_ranges[-1] == yearless_spec.years
+        assert "yls" in client._scrapers
+
+        # #40: Custom _iter_year_refs is invoked even when list_documents is overridden.
+        typed_refs = [
+            r async for r in client.list_refs("citer", year=2024, types=["Lei"])
+        ]
+        assert len(typed_refs) == 1
+        assert typed_refs[0].title == "Lei Narrowed/2024"
+        assert custom_iter_calls == [(2024, ["Lei"])]
+
+
+async def test_fetch_ref_copies_url_when_document_url_blank_and_run_limit_preserves_stream_errors(
+    monkeypatch,
+):
+    """#29 (client) & #8: blank document_url falls back to url; run(limit=N) preserves per-doc stream errors."""
+    from contextlib import asynccontextmanager
+
+    seen_urls: list[str] = []
+
+    class BlankUrlAndBoundedRunScraper(BaseScraper):
+        name = "BOUNDED"
+        base_url = "https://example.org"
+
+        async def fetch(self, ref):
+            seen_urls.append(ref["document_url"])
+            return document(
+                year=2024,
+                type="Lei",
+                title=ref.get("title", "Lei 1/2024"),
+                document_url=ref["document_url"],
+            )
+
+        @asynccontextmanager
+        async def stream(
+            self, *, types=None, limit=None, drop_raw=False, run_setup=True
+        ):
+            self._result = legisbr.RunResult()
+            self._run_id = await self.store.start_run(self.name)
+            try:
+
+                async def _docs():
+                    # Simulate per-doc save error handled inside BaseScraper.stream() (#8)
+                    # followed by 2 successful docs.
+                    await self.error(
+                        {
+                            "year": 2024,
+                            "type": "Lei",
+                            "title": "Lei 1/2024",
+                            "document_url": "https://example.org/lei/1",
+                        },
+                        RuntimeError("save boom on first doc"),
+                    )
+                    for idx in (2, 3):
+                        d = document(
+                            year=2024,
+                            type="Lei",
+                            title=f"Lei {idx}/2024",
+                            document_url=f"https://example.org/lei/{idx}",
+                        )
+                        await self.store.save(
+                            d, ref_url=d.document_url, ref_title=d.title
+                        )
+                        self._result.docs += 1
+                        yield d
+                        if limit is not None and self._result.docs >= limit:
+                            return
+
+                yield _docs()
+            finally:
+                await self.store.finish_run(
+                    self._run_id, self._result.docs, self._result.errors, {}, {}
+                )
+
+    class RecordingSink:
+        def __init__(self) -> None:
+            self.saved: list[str] = []
+            self.errors: list[ErrorRecord] = []
+
+        async def iter_keys(self):
+            if False:
+                yield ("", "")
+
+        async def save(self, doc, *, ref_url="", ref_title=""):
+            self.saved.append(doc.title)
+
+        async def record_error(self, error: ErrorRecord):
+            self.errors.append(error)
+
+        async def start_run(self, scraper: str) -> int:
+            return 1
+
+        async def finish_run(self, run_id, docs, errors, llm_usage=None, stats=None):
+            return None
+
+    fake_spec = _make_fake_spec(
+        BlankUrlAndBoundedRunScraper, code="bounded", name="BOUNDED"
+    )
+    monkeypatch.setattr("legisbr.client.get_spec", lambda name: fake_spec)
+
+    async with AsyncClient() as client:
+        # #29: empty/whitespace document_url falls back to stripped url.
+        doc = await client.fetch_ref(
+            "bounded",
+            {
+                "document_url": "   ",
+                "url": "  https://example.org/lei/99  ",
+                "title": "Lei 99/2024",
+            },
+        )
+        assert doc.document_url == "https://example.org/lei/99"
+        assert seen_urls == ["https://example.org/lei/99"]
+
+        # #8: AsyncClient.run(limit=2) preserves full ErrorRecord metadata and finishes remaining docs.
+        sink = RecordingSink()
+        res = await client.run("bounded", year=2024, limit=2, store=sink)
+        assert res.docs == 2
+        assert res.errors == 1
+        assert sink.saved == ["Lei 2/2024", "Lei 3/2024"]
+        assert len(sink.errors) == 1
+        assert sink.errors[0].url == "https://example.org/lei/1"
+        assert sink.errors[0].title == "Lei 1/2024"

@@ -1252,3 +1252,192 @@ async def test_mcp_default_client_factory_configures_max_response_bytes():
         with pytest.raises(ResponseTooLargeError, match="exceeds limit"):
             await http.request("https://www2.camara.leg.br/legin/fed/lei/2024/huge.pdf")
         oversized_resp.close.assert_called_once()
+
+
+def test_run_mcp_server_normalizes_loopback_host_preserving_dns_rebinding_protection(
+    monkeypatch, tmp_path, caplog
+):
+    """#9: Uppercase/padded loopback hosts normalize before warning check & mcp 2.x bind."""
+    import logging
+
+    from legisbr import mcp_server as mod
+
+    run_calls: list[tuple[str, dict[str, Any]]] = []
+
+    class _DummyServer:
+        def run(self, transport: str = "stdio", **kwargs: Any) -> None:
+            run_calls.append((transport, kwargs))
+
+    with monkeypatch.context() as mp:
+        mp.setattr(mod, "_load_mcp_server_class", lambda: (_DummyServer, 2))
+        mp.setattr(mod, "create_mcp_server", lambda *a, **kw: _DummyServer())
+
+        with caplog.at_level(logging.WARNING, logger="legisbr.mcp_server"):
+            run_mcp_server(
+                tmp_path,
+                transport="streamable-http",
+                host=" LOCALHOST ",
+                port=8080,
+            )
+            run_mcp_server(
+                tmp_path,
+                transport="streamable-http",
+                host=" 127.0.0.1 ",
+                port=8081,
+            )
+
+    assert run_calls == [
+        ("streamable-http", {"host": "localhost", "port": 8080}),
+        ("streamable-http", {"host": "127.0.0.1", "port": 8081}),
+    ]
+    assert not caplog.records
+
+    # Verify normalized host keeps real mcp 2.x DNS rebinding protection enabled.
+    real_server = create_mcp_server(tmp_path)
+    if hasattr(real_server, "streamable_http_app"):
+        real_server.streamable_http_app(host=run_calls[0][1]["host"])
+        sec = real_server._lowlevel_server._session_manager.security_settings
+        assert sec is not None and sec.enable_dns_rebinding_protection is True
+
+
+async def test_mcp_default_client_factory_enforces_per_source_redirect_isolation():
+    """#28: Outbound HTTP redirects/secondary fetches stay isolated to the active source's domains."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from legisbr.mcp_server import _default_client_factory
+    from legisbr.registry import get_spec
+
+    async with _default_client_factory() as client:
+        fed_http = client._get_http_client(get_spec("federal"))
+        icmbio_http = client._get_http_client(get_spec("icmbio"))
+
+        # Federal HttpClient rejects cross-source redirects to SP, ICMBio, and PowerBI.
+        for cross_target in (
+            "https://www.al.sp.gov.br/norma/1",
+            "https://www.gov.br/icmbio/pt-br/portaria.pdf",
+            "https://app.powerbi.com/view?r=abc",
+        ):
+            redirect_resp = MagicMock()
+            redirect_resp.status = 302
+            redirect_resp.reason = "Found"
+            redirect_resp.url = "https://www2.camara.leg.br/redirect"
+            redirect_resp.headers = {"Location": cross_target}
+
+            class _RedirectCM:
+                def __init__(self, resp):
+                    self._resp = resp
+
+                async def __aenter__(self):
+                    return self._resp
+
+                async def __aexit__(self, *exc):
+                    return None
+
+            fake_session = MagicMock()
+            fake_session.closed = False
+            fake_session.close = AsyncMock()
+            fake_session.request = MagicMock(return_value=_RedirectCM(redirect_resp))
+            fed_http._default_session = fake_session
+
+            with pytest.raises(
+                ValueError, match="not an allowed official portal domain"
+            ):
+                await fed_http.request("https://www2.camara.leg.br/redirect")
+            assert fake_session.request.call_count == 1
+
+        # ICMBio HttpClient allows /icmbio on www.gov.br but rejects camara.leg.br.
+        assert icmbio_http.url_validator is not None
+        icmbio_http.url_validator("https://www.gov.br/icmbio/pt-br/portaria.pdf")
+        with pytest.raises(ValueError, match="not an allowed official portal domain"):
+            icmbio_http.url_validator("https://www2.camara.leg.br/legin/1")
+
+
+async def test_mcp_ref_id_no_payload_pollution_blank_doc_url_and_cache_clear_on_close(
+    tmp_path,
+):
+    """#29 + nice-to-have: _ref_id uses clean cached_raw, blank/missing document_url handled, aclose clears ref_cache."""
+    fake_client = _FakeClient()
+    server = create_mcp_server(
+        tmp_path, allow_live_fetch=True, client_factory=lambda: fake_client
+    )
+    try:
+        refs = _extract_tool_result(
+            await server.call_tool(
+                "live_search_norms", {"source": "federal", "year": 2024, "limit": 1}
+            )
+        )
+        assert len(refs) == 1
+
+        # 1. Echoing full live_search_norms dict uses clean cached_raw (no source/url/number=None pollution).
+        await server.call_tool("live_fetch_norm", {"source": "federal", "ref": refs[0]})
+        sent_echoed = fake_client.fetch_calls[-1][1]
+        assert "source" not in sent_echoed
+        assert "url" not in sent_echoed
+        assert "number" not in sent_echoed
+        assert "_internal_link" in sent_echoed
+
+        # 2. Tampered _pdf_link alongside valid _ref_id is STILL rejected before using cache.
+        before = len(fake_client.fetch_calls)
+        with pytest.raises(Exception):
+            await server.call_tool(
+                "live_fetch_norm",
+                {
+                    "source": "federal",
+                    "ref": {
+                        "_ref_id": refs[0]["_ref_id"],
+                        "_pdf_link": "http://169.254.169.254/secret.pdf",
+                    },
+                },
+            )
+        assert len(fake_client.fetch_calls) == before
+
+        # 3. Blank document_url alongside valid url copies url -> document_url (both with & without _ref_id).
+        await server.call_tool(
+            "live_fetch_norm",
+            {
+                "source": "federal",
+                "ref": {
+                    "_ref_id": refs[0]["_ref_id"],
+                    "document_url": "",
+                    "url": refs[0]["url"],
+                },
+            },
+        )
+        assert fake_client.fetch_calls[-1][1]["document_url"] == refs[0]["url"]
+
+        direct_url = "https://www2.camara.leg.br/legin/fed/lei/2024/lei-77.html"
+        await server.call_tool(
+            "live_fetch_norm",
+            {
+                "source": "federal",
+                "ref": {"document_url": "", "url": direct_url},
+            },
+        )
+        assert fake_client.fetch_calls[-1][1]["document_url"] == direct_url
+
+        # 4. Arbitrary *_url key without document_url/url is rejected.
+        before = len(fake_client.fetch_calls)
+        with pytest.raises(Exception) as exc_info:
+            await server.call_tool(
+                "live_fetch_norm",
+                {
+                    "source": "federal",
+                    "ref": {"other_url": direct_url},
+                },
+            )
+        cause = exc_info.value.__cause__ or exc_info.value
+        assert isinstance(cause, ValueError) and "document_url" in str(cause)
+        assert len(fake_client.fetch_calls) == before
+
+        # 5. aclose() clears ref_cache so old handles fail in subsequent sessions.
+        saved_token = refs[0]["_ref_id"]
+        await server.aclose()
+        with pytest.raises(Exception) as exc_info:
+            await server.call_tool(
+                "live_fetch_norm",
+                {"source": "federal", "ref": {"_ref_id": saved_token}},
+            )
+        cause = exc_info.value.__cause__ or exc_info.value
+        assert "Unknown or expired ref handle" in str(cause)
+    finally:
+        await server.aclose()

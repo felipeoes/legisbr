@@ -63,6 +63,11 @@ def _parse_env_file(path: Path) -> dict[str, str]:
     return values
 
 
+def _str_env(merged: Mapping[str, str], key: str) -> str:
+    raw = merged.get(key)
+    return raw.strip() if raw is not None else ""
+
+
 def _int_env(merged: Mapping[str, str], key: str, default: int) -> int:
     raw = merged.get(key)
     if raw is None:
@@ -82,7 +87,7 @@ def export_dotenv(env_file: Path) -> None:
     Intended strictly for CLI entry points; library code should use
     :meth:`Settings.from_env`, which never mutates ``os.environ``.
     """
-    has_explicit_save_dir = bool(os.environ.get("SAVE_DIR"))
+    has_explicit_save_dir = bool(_str_env(os.environ, "SAVE_DIR"))
     for key, value in _parse_env_file(env_file).items():
         if has_explicit_save_dir and key in _SAVE_DIR_OVERRIDE_KEYS:
             continue
@@ -124,23 +129,24 @@ class Settings:
         merged: dict[str, str] = {**file_map, **env_map}
 
         pdf_workers = _int_env(merged, "PDF_WORKERS", min(8, os.cpu_count() or 1))
-        scoped_source = env_map if env_map.get("SAVE_DIR") else merged
-        raw_state = scoped_source.get("STATE_LEGISLATION_SAVE_DIR")
-        raw_specific = scoped_source.get("SPECIFIC_LEGISLATION_SAVE_DIR")
-        raw_log_dir = merged.get("LOG_DIR")
+        scoped_source = env_map if _str_env(env_map, "SAVE_DIR") else merged
+        raw_state = _str_env(scoped_source, "STATE_LEGISLATION_SAVE_DIR")
+        raw_specific = _str_env(scoped_source, "SPECIFIC_LEGISLATION_SAVE_DIR")
+        raw_log_dir = _str_env(merged, "LOG_DIR")
+        raw_save_dir = _str_env(merged, "SAVE_DIR")
         return cls(
-            llm_model=merged.get("LLM_MODEL", ""),
-            llm_pdf_input=merged.get("LLM_PDF_INPUT", "false").strip().lower()
+            llm_model=_str_env(merged, "LLM_MODEL"),
+            llm_pdf_input=_str_env(merged, "LLM_PDF_INPUT").lower()
             in {"1", "true", "yes"},
             llm_batch_size=_int_env(merged, "LLM_BATCH_SIZE", 5),
             llm_concurrency=_int_env(merged, "LLM_CONCURRENCY", 24),
             pdf_workers=pdf_workers,
-            save_dir=Path(merged.get("SAVE_DIR") or "outputs/legislation"),
+            save_dir=Path(raw_save_dir or "outputs/legislation"),
             state_legislation_save_dir=Path(raw_state) if raw_state else None,
             specific_legislation_save_dir=Path(raw_specific) if raw_specific else None,
             log_dir=Path(raw_log_dir) if raw_log_dir else None,
-            proxy_file_path=merged.get("PROXY_FILE_PATH") or None,
-            proxy_endpoint=merged.get("PROXY_ENDPOINT") or None,
+            proxy_file_path=_str_env(merged, "PROXY_FILE_PATH") or None,
+            proxy_endpoint=_str_env(merged, "PROXY_ENDPOINT") or None,
         )
 
     def build_proxy_config(self) -> dict[str, str] | None:

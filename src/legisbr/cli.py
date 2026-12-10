@@ -239,7 +239,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def select_scrapers(names: list[str] | None) -> list[ScraperSpec]:
     if names is None:
         return SCRAPERS
-    requested = {name.lower() for name in names}
+    requested = {name.strip().lower() for name in names}
     unknown = requested - set().union(*(spec.names for spec in SCRAPERS))
     if unknown:
         raise ValueError(f"Unknown scrapers: {', '.join(sorted(unknown))}")
@@ -503,13 +503,20 @@ async def run_in_processes(
                 return await process.wait()
             finally:
                 if process.returncode is None:
-                    process.terminate()
+                    try:
+                        process.terminate()
+                    except ProcessLookupError:
+                        pass
                     try:
                         await asyncio.wait_for(
                             process.wait(), timeout=_CHILD_TERMINATE_TIMEOUT
                         )
                     except TimeoutError:
-                        process.kill()
+                        if process.returncode is None:
+                            try:
+                                process.kill()
+                            except ProcessLookupError:
+                                pass
                         await process.wait()
 
     async with asyncio.TaskGroup() as group:
@@ -676,12 +683,16 @@ def _discover_archive_target(
     if data_dir is not None:
         return data_dir, None
     roots: list[Path] = [cfg.save_dir]
+    seen_resolved: set[Path] = {cfg.save_dir.resolve()}
     for extra_root in (
         cfg.state_legislation_save_dir,
         cfg.specific_legislation_save_dir,
     ):
-        if extra_root is not None and extra_root not in roots:
-            roots.append(extra_root)
+        if extra_root is not None:
+            resolved_extra = extra_root.resolve()
+            if resolved_extra not in seen_resolved:
+                seen_resolved.add(resolved_extra)
+                roots.append(extra_root)
     if len(roots) == 1:
         return roots[0], None
     databases: dict[str, Path] = {}
@@ -783,7 +794,10 @@ async def _async_main_args(
 
     cfg = settings or load_settings()
     if args.command == "mcp" and args.mcp_command == "serve":
-        return _run_mcp_serve(args, cfg)
+        raise RuntimeError(
+            "Use legisbr.cli.main() for 'mcp serve'; cannot run synchronous MCP "
+            "server inside an active asyncio event loop"
+        )
 
     file_handler: logging.Handler | None = None
     try:
@@ -812,9 +826,11 @@ async def _async_main_args(
         if args.command == "stats":
             await print_stats(specs, cfg)
             return 0
-        if args.command == "run" and len(specs) > 1:
-            return await run_in_processes(specs, args, settings=cfg)
         if args.command == "run":
+            if args.jobs is not None and args.jobs < 1:
+                raise ValueError("--jobs must be positive")
+            if len(specs) > 1:
+                return await run_in_processes(specs, args, settings=cfg)
             from legisbr.core.ocr import OCR
 
             async with AsyncExitStack() as stack:
@@ -824,7 +840,11 @@ async def _async_main_args(
                     ocr = OCR(
                         cfg.llm_model,
                         batch_size=cfg.llm_batch_size,
-                        concurrency=2 if low_memory else cfg.llm_concurrency,
+                        concurrency=(
+                            max(1, min(cfg.llm_concurrency, 2))
+                            if low_memory
+                            else cfg.llm_concurrency
+                        ),
                         pdf_input=cfg.llm_pdf_input,
                         dpi=120,
                     )

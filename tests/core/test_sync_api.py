@@ -1268,3 +1268,176 @@ def test_loop_thread_startup_failure_does_not_deadlock(monkeypatch):
         assert lt.submit(_noop()) == 42
     finally:
         lt.close()
+
+
+def test_bridge_stream_reentrant_next_on_loop_thread_raises_instead_of_deadlocking(
+    monkeypatch,
+):
+    """#7: Calling next(stream) from inside _LoopThread raises RuntimeError instead of deadlocking."""
+    from legisbr._sync import _LoopThread
+
+    assert not hasattr(_LoopThread(), "is_closed")
+
+    stream_holder: list[object] = []
+    callback_errors: list[BaseException] = []
+    callback_ran = threading.Event()
+
+    class ErrorThenSlowScraper(BaseScraper):
+        name = "REENTRANT"
+        base_url = "https://example.org"
+
+        async def list_documents(self, year):
+            yield {
+                "year": year,
+                "type": "Lei",
+                "title": "Lei 1/2024",
+                "document_url": "https://example.org/1",
+            }
+            yield {
+                "year": year,
+                "type": "Lei",
+                "title": "Lei 2/2024",
+                "document_url": "https://example.org/2",
+            }
+
+        async def fetch(self, ref):
+            if ref["document_url"].endswith("/1"):
+                raise ValueError("trigger on_error")
+            await asyncio.sleep(0.05)
+            return document(
+                year=ref["year"],
+                type=ref["type"],
+                title=ref["title"],
+                document_url=ref["document_url"],
+            )
+
+    fake_spec = _make_fake_spec(
+        ErrorThenSlowScraper, code="reent", name="REENTRANT", workers=1
+    )
+    monkeypatch.setattr("legisbr.client.get_spec", lambda name: fake_spec)
+
+    def on_error(_err) -> None:
+        try:
+            next(stream_holder[0])  # type: ignore[call-overload]
+        except BaseException as exc:
+            callback_errors.append(exc)
+        finally:
+            callback_ran.set()
+
+    with Client(workers=1, on_error=on_error) as client:
+        stream = client.scrape("reent", year=2024)
+        stream_holder.append(stream)
+        docs = list(stream)
+
+    assert callback_ran.wait(timeout=2.0)
+    assert len(docs) == 1
+    assert len(callback_errors) == 1
+    assert isinstance(callback_errors[0], RuntimeError)
+    assert "Cannot block synchronously" in str(callback_errors[0])
+
+
+def test_stream_state_close_runs_on_close_even_on_keyboard_interrupt_during_join():
+    """#32: Double Ctrl-C during future.result() in _StreamState.close() still runs on_close."""
+    from contextlib import aclosing
+
+    from legisbr._sync import _BridgeStream, _LoopThread
+
+    lt = _LoopThread(name="legisbr-sync-double-ki")
+    started = threading.Event()
+    on_close_called = threading.Event()
+
+    async def _slow_gen():
+        started.set()
+        await asyncio.sleep(60)
+        yield 1
+
+    try:
+        stream = _BridgeStream(
+            lt,
+            lambda: aclosing(_slow_gen()),
+            on_close=on_close_called.set,
+        )
+        assert started.wait(timeout=2.0)
+        fut = stream._state.future
+        assert fut is not None
+
+        def _ki_result(timeout=None):
+            raise KeyboardInterrupt("second ctrl-c during close")
+
+        fut.result = _ki_result  # type: ignore[method-assign]
+        with pytest.raises(KeyboardInterrupt, match="second ctrl-c"):
+            stream.close()
+        assert on_close_called.is_set()
+        assert stream._state.closed is True
+    finally:
+        lt.close()
+
+
+def test_client_concurrent_close_and_stream_creation_never_truncates(monkeypatch):
+    """#31: Concurrent Client.close() vs stream creation raises RuntimeError or waits cleanly."""
+
+    class YieldingScraper(BaseScraper):
+        name = "RACE_STREAM"
+        base_url = "https://example.org"
+
+        async def list_documents(self, year):
+            for i in range(5):
+                yield {
+                    "year": year,
+                    "type": "Lei",
+                    "title": f"Lei {i}/{year}",
+                    "document_url": f"https://example.org/{year}/{i}",
+                }
+                await asyncio.sleep(0.01)
+
+        async def fetch(self, ref):
+            return document(
+                year=ref["year"],
+                type=ref["type"],
+                title=ref["title"],
+                document_url=ref["document_url"],
+            )
+
+    fake_spec = _make_fake_spec(
+        YieldingScraper, code="racestrm", name="RACE_STREAM", workers=2
+    )
+    monkeypatch.setattr("legisbr.client.get_spec", lambda name: fake_spec)
+
+    # 1. Deterministic race: close() happens between stream construction and _register_stream.
+    client = Client(workers=2)
+    orig_register = client._register_stream
+
+    def _racy_register(stream):
+        client.close()
+        return orig_register(stream)
+
+    monkeypatch.setattr(client, "_register_stream", _racy_register)
+    with pytest.raises(RuntimeError, match="Client is closed"):
+        client.scrape("racestrm", year=2024)
+
+    # 2. Concurrent close() from second thread waits until first close finishes teardown.
+    client2 = Client(workers=2)
+    _ = client2.search("racestrm", year=2024, limit=1)
+    first_entered = threading.Event()
+    allow_first_finish = threading.Event()
+    second_done = threading.Event()
+    real_finalizer = client2._finalizer
+
+    def _slow_finalizer():
+        first_entered.set()
+        allow_first_finish.wait(timeout=2.0)
+        return real_finalizer()
+
+    client2._finalizer = _slow_finalizer  # type: ignore[assignment]
+    t1 = threading.Thread(target=client2.close)
+    t2 = threading.Thread(target=lambda: (client2.close(), second_done.set()))
+    t1.start()
+    assert first_entered.wait(timeout=2.0)
+    t2.start()
+    time.sleep(0.05)
+    assert not second_done.is_set()
+    allow_first_finish.set()
+    t1.join(timeout=3.0)
+    t2.join(timeout=3.0)
+    assert second_done.is_set()
+    assert not t1.is_alive() and not t2.is_alive()

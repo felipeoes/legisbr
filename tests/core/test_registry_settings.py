@@ -184,6 +184,9 @@ def test_registry_tuned_portal_settings():
     assert get_spec(Source.AL).capabilities == SearchCapabilities(
         native_year=True, native_type=True, native_number=True
     )
+    assert get_spec(Source.AP).capabilities == SearchCapabilities(
+        native_year=False, native_type=True
+    )
     assert get_spec(Source.CE).capabilities == SearchCapabilities(
         native_year=True, native_type=True
     )
@@ -431,3 +434,75 @@ def test_settings_dotenv_unescapes_double_quoted_quotes_and_backslashes(tmp_path
     assert settings.save_dir == Path(r"C:\data\legis")
     assert settings.log_dir == Path(r"C:\Users\alice\logs")
     assert settings.proxy_file_path == r"literal\"quote\\slash"
+
+
+def test_settings_from_env_and_export_dotenv_strip_whitespace_env_vars(
+    tmp_path: Path, monkeypatch
+):
+    """#35: Whitespace-only string/path env vars fall back to defaults instead of bogus paths/models."""
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\n".join(
+            [
+                f"SAVE_DIR={tmp_path / 'from_dotenv'}",
+                f"STATE_LEGISLATION_SAVE_DIR={tmp_path / 'dotenv_states'}",
+                f"SPECIFIC_LEGISLATION_SAVE_DIR={tmp_path / 'dotenv_specific'}",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    # Whitespace-only env values are treated as unset, and whitespace SAVE_DIR does not
+    # suppress .env's scoped save-dir defaults.
+    cfg = Settings.from_env(
+        env_file=env_file,
+        environ={
+            "LLM_MODEL": "   ",
+            "SAVE_DIR": "   ",
+            "LOG_DIR": "\t",
+            "PROXY_FILE_PATH": "  ",
+            "PROXY_ENDPOINT": " \t ",
+        },
+    )
+    assert cfg.llm_model == ""
+    assert cfg.save_dir == Path("outputs/legislation")
+    assert cfg.state_legislation_save_dir == tmp_path / "dotenv_states"
+    assert cfg.specific_legislation_save_dir == tmp_path / "dotenv_specific"
+    assert cfg.log_dir is None
+    assert cfg.proxy_file_path is None
+    assert cfg.proxy_endpoint is None
+
+    # Padded valid values are stripped cleanly.
+    padded = Settings.from_env(
+        environ={
+            "LLM_MODEL": "  openai:gpt-4.1-mini  ",
+            "SAVE_DIR": f"  {tmp_path / 'padded'}  ",
+            "STATE_LEGISLATION_SAVE_DIR": "   ",
+            "SPECIFIC_LEGISLATION_SAVE_DIR": "\t",
+            "LOG_DIR": f" {tmp_path / 'logs'} ",
+            "PROXY_FILE_PATH": " proxies.txt ",
+            "PROXY_ENDPOINT": " https://proxy.example/list ",
+        }
+    )
+    assert padded.llm_model == "openai:gpt-4.1-mini"
+    assert padded.save_dir == tmp_path / "padded"
+    assert padded.state_legislation_save_dir is None
+    assert padded.specific_legislation_save_dir is None
+    assert padded.log_dir == tmp_path / "logs"
+    assert padded.proxy_file_path == "proxies.txt"
+    assert padded.proxy_endpoint == "https://proxy.example/list"
+
+    # export_dotenv does not treat whitespace-only SAVE_DIR as an explicit override.
+    for key in (
+        "SAVE_DIR",
+        "STATE_LEGISLATION_SAVE_DIR",
+        "SPECIFIC_LEGISLATION_SAVE_DIR",
+    ):
+        monkeypatch.setenv(key, "")
+        os.environ.pop(key, None)
+    monkeypatch.setenv("SAVE_DIR", "   ")
+    export_dotenv(env_file)
+    assert os.environ["STATE_LEGISLATION_SAVE_DIR"] == str(tmp_path / "dotenv_states")
+    assert os.environ["SPECIFIC_LEGISLATION_SAVE_DIR"] == str(
+        tmp_path / "dotenv_specific"
+    )
