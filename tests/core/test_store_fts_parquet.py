@@ -1325,3 +1325,142 @@ async def test_archive_index_relative_paths_and_special_uri_characters(
             assert len(hits) == 1 and hits[0].source == "ACRE"
             doc = idx_special.get("AC", hits[0].id)
             assert doc is not None and doc["title"] == f"Lei {dirname}"
+
+
+async def test_export_uses_year_ref_index_and_legacy_fallback_preserves_order(
+    tmp_path, monkeypatch
+):
+    from legisbr.core import store as store_mod
+
+    db_path = tmp_path / "documents.db"
+    # Insert rows intentionally out of (year, ref_url, ref_title) order.
+    unsorted_rows = [
+        (2024, "https://example.org/b", "Lei B"),
+        (2023, "https://example.org/z", "Lei Z"),
+        (2024, "https://example.org/a", "Lei A2"),
+        (2024, "https://example.org/a", "Lei A1"),
+        (2023, "https://example.org/a", "Lei A0"),
+    ]
+    expected_order = sorted(unsorted_rows)
+
+    async with Store(db_path, source="SP") as store:
+        for year, url, title in unsorted_rows:
+            await store.save(
+                make_doc(year=year, title=title, document_url=url),
+                ref_url=url,
+                ref_title=title,
+            )
+
+        indexes = {
+            row[1] for row in store.connection.execute("PRAGMA index_list(documents)")
+        }
+        assert "documents_year_ref" in indexes
+
+        # Indexed DB must have zero TEMP B-TREE for both all-years and single-year export.
+        for sql, params in (
+            (
+                "EXPLAIN QUERY PLAN SELECT ref_url, ref_title, text_markdown "
+                "FROM documents ORDER BY year, ref_url, ref_title",
+                (),
+            ),
+            (
+                "EXPLAIN QUERY PLAN SELECT ref_url, ref_title, text_markdown "
+                "FROM documents WHERE year=? ORDER BY ref_url, ref_title",
+                (2024,),
+            ),
+        ):
+            plan = " ".join(
+                str(r[3]) for r in store.connection.execute(sql, params).fetchall()
+            )
+            assert "TEMP B-TREE" not in plan
+
+        # Indexed export order check (JSONL + Parquet).
+        indexed_jsonl = tmp_path / "indexed.jsonl"
+        assert await store.export(indexed_jsonl, fmt="jsonl", single_file=True) == 5
+        indexed_rows = [
+            json.loads(line)
+            for line in indexed_jsonl.read_text(encoding="utf-8").splitlines()
+        ]
+        assert [
+            (r["year"], r["ref_url"], r["ref_title"]) for r in indexed_rows
+        ] == expected_order
+
+        # Drop documents_year_ref to simulate a legacy/read-only DB lacking the index,
+        # and force small chunking to exercise multi-chunk primary-key hydration.
+        with store.connection:
+            store.connection.execute("DROP INDEX documents_year_ref")
+        assert store_mod._has_year_ref_index(store.connection) is False
+        monkeypatch.setattr(store_mod, "_EXPORT_ID_CHUNK_SIZE", 2)
+
+        for fmt in ("json", "jsonl"):
+            out_file = tmp_path / f"legacy_all.{fmt}"
+            assert await store.export(out_file, fmt=fmt, single_file=True) == 5
+            text = out_file.read_text(encoding="utf-8")
+            rows = (
+                json.loads(text)
+                if fmt == "json"
+                else [json.loads(line) for line in text.splitlines()]
+            )
+            assert [
+                (r["year"], r["ref_url"], r["ref_title"]) for r in rows
+            ] == expected_order
+            assert all("_export_row_id" not in r for r in rows)
+
+        legacy_pq = tmp_path / "legacy_all.parquet"
+        assert await store.export(legacy_pq, fmt="parquet", single_file=True) == 5
+        pq_rows = pq.read_table(legacy_pq).to_pylist()
+        assert [
+            (r["year"], r["ref_url"], r["ref_title"]) for r in pq_rows
+        ] == expected_order
+
+        # Single-year filtered legacy export also preserves deterministic order.
+        legacy_2024 = tmp_path / "legacy_2024.jsonl"
+        assert (
+            await store.export(legacy_2024, fmt="jsonl", single_file=True, year=2024)
+            == 3
+        )
+        rows_2024 = [
+            json.loads(line)
+            for line in legacy_2024.read_text(encoding="utf-8").splitlines()
+        ]
+        assert [(r["year"], r["ref_url"], r["ref_title"]) for r in rows_2024] == [
+            row for row in expected_order if row[0] == 2024
+        ]
+
+
+async def test_strip_data_uri_images_handles_brackets_in_alt_text_and_is_linear(
+    tmp_path,
+):
+    import time
+
+    samples = [
+        "Antes ![Brasão [SP]](data:image/png;base64,BRACKETBASE64TOKEN1==) Depois",
+        "Antes ![[Figura 1]](data:image/jpeg;base64,BRACKETBASE64TOKEN2==) Depois",
+        r"Antes ![Alt \] Escaped](data:image/gif;base64,BRACKETBASE64TOKEN3==) Depois",
+    ]
+    for raw in samples:
+        stripped = strip_data_uri_images(raw)
+        assert "data:image/" not in stripped
+        assert "BRACKETBASE64TOKEN" not in stripped
+        assert stripped == "Antes Depois"
+
+    # Adversarial unclosed brackets must execute linearly without catastrophic backtracking.
+    adversarial = "![" + "[" * 20_000 + "a" * 20_000 + "data:image/"
+    t0 = time.perf_counter()
+    assert strip_data_uri_images(adversarial) == adversarial
+    assert time.perf_counter() - t0 < 0.2
+
+    # End-to-end FTS5 verification: bracketed alt-text base64 blob is never indexed.
+    async with Store(tmp_path / "documents.db", fts=True, source="SP") as store:
+        await store.save(
+            make_doc(
+                title="Lei com Brasão",
+                text_markdown=(
+                    "Art. 1º Estabelece regras sobre saneamento estadual.\n\n"
+                    "![Brasão [SP]](data:image/png;base64,SECRETBRACKETBLOB999==)\n\n"
+                    "Art. 2º Disposições finais."
+                ),
+            )
+        )
+        assert await store.search("SECRETBRACKETBLOB999") == []
+        assert len(await store.search("saneamento")) == 1

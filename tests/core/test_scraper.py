@@ -410,3 +410,130 @@ async def test_base_scraper_markdown_passes_default_max_image_bytes():
     assert seen_calls[0][0] == "https://example.org/brasao.png"
     assert seen_calls[0][1]["max_bytes"] == DEFAULT_MAX_IMAGE_BYTES
     assert "data:image/png;base64," in md
+
+
+async def test_stream_catches_per_doc_save_errors_with_ref_metadata_and_continues():
+    async with Store(":memory:", save_raw=False) as store:
+        # Abort only when saving Lei 1/2024; other docs must save and stream cleanly.
+        store.connection.execute(
+            "CREATE TRIGGER fail_lei_1 BEFORE INSERT ON documents "
+            "WHEN NEW.title = 'Lei 1/2024' "
+            "BEGIN SELECT RAISE(ABORT, 'save failed for lei 1'); END"
+        )
+        scraper = _SimpleScraper(
+            store=store,
+            http=HttpClient(),
+            years=range(2024, 2025),
+            workers=1,
+            count=4,
+        )
+        async with scraper.stream(limit=2) as docs:
+            yielded = [doc async for doc in docs]
+
+        assert [doc.title for doc in yielded] == ["Lei 0/2024", "Lei 2/2024"]
+        assert scraper._result.docs == 2
+        assert scraper._result.errors == 1
+
+        err_row = store.connection.execute(
+            "SELECT year, type, title, url, message FROM errors"
+        ).fetchone()
+        assert err_row is not None
+        assert dict(err_row) == {
+            "year": 2024,
+            "type": "Lei",
+            "title": "Lei 1/2024",
+            "url": "https://example.org/2024/1",
+            "message": "save failed for lei 1",
+        }
+
+
+async def test_stream_drop_raw_clears_yielded_raw_even_with_store(tmp_path):
+    from legisbr.core.sink import NullSink
+
+    class RawScraper(_SimpleScraper):
+        async def fetch(self, ref):
+            return document(
+                title=ref["title"],
+                year=ref["year"],
+                document_url=ref["document_url"],
+                raw=b"%PDF-1.4 payload",
+                raw_ext=".pdf",
+            )
+
+    # 1. With SQLite Store(save_raw=True): raw file is persisted on disk, yielded doc.raw is None.
+    async with Store(tmp_path / "documents.db", save_raw=True) as store:
+        scraper = RawScraper(
+            store=store,
+            http=HttpClient(),
+            years=range(2024, 2025),
+            workers=1,
+            count=2,
+        )
+        async with scraper.stream(drop_raw=True) as docs:
+            yielded = [doc async for doc in docs]
+        assert len(yielded) == 2
+        assert all(doc.raw is None for doc in yielded)
+        saved_files = list((tmp_path / "2024" / "docs").glob("*.pdf"))
+        assert len(saved_files) == 2
+        assert all(f.read_bytes() == b"%PDF-1.4 payload" for f in saved_files)
+
+    # 2. With custom sink retaining Document references in memory, model_copy does not mutate saved doc.
+    retained = []
+
+    class MemorySink(NullSink):
+        async def save(self, doc, *, ref_url=None, ref_title=None):
+            retained.append(doc)
+
+    scraper2 = RawScraper(
+        store=MemorySink(),
+        http=HttpClient(),
+        years=range(2024, 2025),
+        workers=1,
+        count=1,
+    )
+    async with scraper2.stream(drop_raw=True) as docs:
+        yielded2 = [doc async for doc in docs]
+    assert len(yielded2) == 1 and yielded2[0].raw is None
+    assert len(retained) == 1 and retained[0].raw == b"%PDF-1.4 payload"
+
+
+async def test_download_uses_final_redirected_url_for_images_and_pdf_check():
+    from legisbr.core.http import Response
+
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"A" * 200
+    seen_urls: list[str] = []
+
+    async def fake_request(url: str, *args, **kwargs):
+        seen_urls.append(url)
+        if url == "https://portal.gov.br/get?id=1":
+            return Response(
+                "https://cdn.gov.br/docs/2024/lei.html",
+                200,
+                {"Content-Type": "text/html; charset=utf-8"},
+                b'<html><body><p>Art. 1o Texto oficial.</p><img src="fig.png"></body></html>',
+            )
+        if url == "https://cdn.gov.br/docs/2024/fig.png":
+            return Response(url, 200, {"Content-Type": "image/png"}, png_bytes)
+        if url == "https://portal.gov.br/get?id=2":
+            return Response(
+                "https://cdn.gov.br/docs/2024/lei.pdf",
+                200,
+                {"Content-Type": "application/octet-stream"},
+                b"<html>not a pdf</html>",
+            )
+        raise AssertionError(f"Unexpected URL requested: {url}")
+
+    http = HttpClient()
+    http.request = fake_request  # type: ignore[method-assign]
+    scraper = _SimpleScraper(http=http, years=range(2024, 2025), workers=1)
+
+    md, _, ext = await scraper.download("https://portal.gov.br/get?id=1")
+    assert ext == ".html"
+    assert "data:image/png;base64," in md
+    assert seen_urls == [
+        "https://portal.gov.br/get?id=1",
+        "https://cdn.gov.br/docs/2024/fig.png",
+    ]
+
+    with pytest.raises(ValueError, match="Expected PDF"):
+        await scraper.download("https://portal.gov.br/get?id=2")

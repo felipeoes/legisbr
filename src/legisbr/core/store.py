@@ -9,7 +9,7 @@ import os
 import re
 import sqlite3
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Self, TypeVar, overload
@@ -114,7 +114,7 @@ _OWNED_RAW_RE = re.compile(r"\d+/docs/[0-9a-f]{64}\.[a-zA-Z0-9]+")
 # never bloat the index or pollute BM25/snippets.
 _DATA_URI_FAST_RE = re.compile(r"data:image/", re.IGNORECASE)
 _DATA_URI_IMAGE_RE = re.compile(
-    r"!\[[^\]]*\]\(\s*<?data:image/[^)\s>]+>?(?:\s+(?:\"[^\"]*\"|'[^']*'))?\s*\)",
+    r"!\[(?:[^\[\]\\]|\\.|\[[^\[\]]*\])*\]\(\s*<?data:image/[^)\s>]+>?(?:\s+(?:\"[^\"]*\"|'[^']*'))?\s*\)",
     re.IGNORECASE,
 )
 
@@ -374,7 +374,8 @@ class Store:
             connection.execute("PRAGMA busy_timeout=5000")
             connection.execute("PRAGMA journal_mode=WAL")
             connection.execute("PRAGMA synchronous=NORMAL")
-            connection.execute("PRAGMA temp_store=MEMORY")
+            if not self.low_memory:
+                connection.execute("PRAGMA temp_store=MEMORY")
             cache_kb = -4000 if self.low_memory else -16000
             connection.execute(f"PRAGMA cache_size={cache_kb}")
 
@@ -383,6 +384,10 @@ class Store:
                 connection.execute(_CREATE_DOCUMENTS_SQL)
                 connection.execute(
                     "CREATE INDEX IF NOT EXISTS documents_year ON documents(year)"
+                )
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS documents_year_ref "
+                    "ON documents(year, ref_url, ref_title)"
                 )
                 connection.execute(
                     "CREATE INDEX IF NOT EXISTS documents_type ON documents(type)"
@@ -948,15 +953,77 @@ _EXPORT_SUFFIX_TO_FMT: dict[str, str] = {
     ".jsonl": "jsonl",
     ".json": "json",
 }
+_EXPORT_ID_CHUNK_SIZE = 128
+
+
+def _has_year_ref_index(connection: sqlite3.Connection) -> bool:
+    row = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='index' AND name='documents_year_ref'"
+    ).fetchone()
+    return row is not None
+
+
+def _iter_export_rows(
+    connection: sqlite3.Connection,
+    select_cols: str,
+    *,
+    year: int | None = None,
+) -> Iterator[sqlite3.Row]:
+    """Stream document rows in ``(year, ref_url, ref_title)`` order without sorting full bodies."""
+    if _has_year_ref_index(connection):
+        if year is None:
+            yield from connection.execute(
+                f"SELECT {select_cols} FROM documents ORDER BY year, ref_url, ref_title"
+            )
+        else:
+            yield from connection.execute(
+                f"SELECT {select_cols} FROM documents "
+                "WHERE year=? ORDER BY ref_url, ref_title",
+                (year,),
+            )
+        return
+
+    # Legacy/read-only archives lacking documents_year_ref: sort only lightweight
+    # key columns per year and hydrate full rows in bounded primary-key chunks.
+    if year is None:
+        years = [
+            int(row[0])
+            for row in connection.execute(
+                "SELECT DISTINCT year FROM documents ORDER BY year"
+            )
+        ]
+    else:
+        years = [year]
+    for yr in years:
+        ids = [
+            int(row[0])
+            for row in connection.execute(
+                "SELECT id FROM documents WHERE year=? ORDER BY ref_url, ref_title",
+                (yr,),
+            )
+        ]
+        for start in range(0, len(ids), _EXPORT_ID_CHUNK_SIZE):
+            chunk = ids[start : start + _EXPORT_ID_CHUNK_SIZE]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = connection.execute(
+                f"SELECT id AS _export_row_id, {select_cols} "
+                f"FROM documents WHERE id IN ({placeholders})",
+                chunk,
+            ).fetchall()
+            by_id = {int(row["_export_row_id"]): row for row in rows}
+            for doc_id in chunk:
+                row = by_id.get(doc_id)
+                if row is not None:
+                    yield row
 
 
 def _export_json_target(
     connection: sqlite3.Connection,
     target: Path,
     fmt: str,
-    sql: str,
-    params: tuple[Any, ...],
+    select_cols: str,
     *,
+    year: int | None = None,
     default_source: str = "",
 ) -> int:
     count = 0
@@ -967,8 +1034,9 @@ def _export_json_target(
             if fmt == "json":
                 output.write("[\n")
             first = True
-            for row in connection.execute(sql, params):
+            for row in _iter_export_rows(connection, select_cols, year=year):
                 data = dict(row)
+                data.pop("_export_row_id", None)
                 raw_extra = data.pop("extra", None)
                 extra = json.loads(raw_extra) if raw_extra else {}
                 if not data.get("source"):
@@ -1010,19 +1078,13 @@ def _export_json_connection(
             if out_path.suffix.lower() == f".{fmt}"
             else out_path / f"data.{fmt}"
         )
-        if year is None:
-            sql = (
-                f"SELECT {select_cols} FROM documents ORDER BY year, ref_url, ref_title"
-            )
-            params: tuple[Any, ...] = ()
-        else:
-            sql = (
-                f"SELECT {select_cols} FROM documents "
-                "WHERE year=? ORDER BY ref_url, ref_title"
-            )
-            params = (year,)
         return _export_json_target(
-            connection, target, fmt, sql, params, default_source=default_source
+            connection,
+            target,
+            fmt,
+            select_cols,
+            year=year,
+            default_source=default_source,
         )
 
     count = 0
@@ -1047,8 +1109,8 @@ def _export_json_connection(
             connection,
             target,
             fmt,
-            f"SELECT {select_cols} FROM documents WHERE year=? ORDER BY ref_url, ref_title",
-            (yr,),
+            select_cols,
+            year=yr,
             default_source=default_source,
         )
     return count
@@ -1094,13 +1156,12 @@ def _export_parquet_connection(
         "type, situation, summary, text_markdown, file_path, extra"
     )
 
-    def write_query(target: Path, sql: str, params: tuple[Any, ...]) -> int:
+    def write_query(target: Path, target_year: int | None) -> int:
         written = 0
         target.parent.mkdir(parents=True, exist_ok=True)
         temporary = _temp_path(target)
         try:
             with pq.ParquetWriter(temporary, schema, compression="zstd") as writer:
-                cursor = connection.execute(sql, params)
                 pending: list[sqlite3.Row] = []
                 pending_bytes = 0
 
@@ -1132,7 +1193,7 @@ def _export_parquet_connection(
                     pending.clear()
                     pending_bytes = 0
 
-                for row in cursor:
+                for row in _iter_export_rows(connection, select_cols, year=target_year):
                     text_bytes = len(str(row["text_markdown"]).encode("utf-8"))
                     extra_bytes = len(str(row["extra"] or "{}").encode("utf-8"))
                     row_bytes = max(text_bytes, extra_bytes)
@@ -1160,18 +1221,7 @@ def _export_parquet_connection(
             if out_dir.suffix.lower() == ".parquet"
             else out_dir / "data.parquet"
         )
-        if year is None:
-            sql = (
-                f"SELECT {select_cols} FROM documents ORDER BY year, ref_url, ref_title"
-            )
-            params: tuple[Any, ...] = ()
-        else:
-            sql = (
-                f"SELECT {select_cols} FROM documents "
-                "WHERE year=? ORDER BY ref_url, ref_title"
-            )
-            params = (year,)
-        return write_query(target, sql, params)
+        return write_query(target, year)
 
     total = 0
     if year is None:
@@ -1191,11 +1241,7 @@ def _export_parquet_connection(
         ]
     for yr in years:
         target = out_dir / str(yr) / "data.parquet"
-        total += write_query(
-            target,
-            f"SELECT {select_cols} FROM documents WHERE year=? ORDER BY ref_url, ref_title",
-            (yr,),
-        )
+        total += write_query(target, yr)
     return total
 
 

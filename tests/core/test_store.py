@@ -254,11 +254,15 @@ async def test_low_memory_and_default_cache_pragmas(tmp_path):
         assert cache_size == -16000
         (busy_timeout,) = store.connection.execute("PRAGMA busy_timeout").fetchone()
         assert busy_timeout == 5000
+        (temp_store,) = store.connection.execute("PRAGMA temp_store").fetchone()
+        assert temp_store == 2
     async with Store(tmp_path / "low.db", low_memory=True) as store:
         (cache_size,) = store.connection.execute("PRAGMA cache_size").fetchone()
         assert cache_size == -4000
         (busy_timeout,) = store.connection.execute("PRAGMA busy_timeout").fetchone()
         assert busy_timeout == 5000
+        (temp_store,) = store.connection.execute("PRAGMA temp_store").fetchone()
+        assert temp_store != 2
 
 
 async def test_save_raw_false_skips_pre_insert_file_path_select(tmp_path):

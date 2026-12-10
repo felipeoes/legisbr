@@ -608,3 +608,192 @@ async def test_sapl_setup_is_noop_and_list_documents_loads_subjects_once():
     assert refs_2023[0]["subject"] == ["Saúde"]
     assert refs_2024[0]["subject"] == ["Saúde"]
     assert sum(1 for u in requested if "assuntonorma" in u) == 1
+
+
+@pytest.mark.parametrize(
+    "error_cls_name", ["ResponseTooLargeError", "_BlockedAddressError"]
+)
+async def test_sapl_fetch_never_downgrades_https_to_http_on_security_or_size_error(
+    error_cls_name,
+):
+    from legisbr.core import http as http_mod
+
+    error_cls = getattr(http_mod, error_cls_name)
+    scraper = _make_scraper(base_url="https://sapl.example.leg.br")
+    seen_urls: list[str] = []
+
+    async def fake_download(url: str):
+        seen_urls.append(url)
+        raise error_cls(f"blocked or too large: {url}")
+
+    scraper.download = fake_download  # type: ignore[method-assign]
+    ref = {
+        "year": 2024,
+        "title": "Lei 1",
+        "type": "Lei Ordinária",
+        "situation": "Vigente",
+        "document_url": "http://sapl.example.leg.br/media/big.pdf",
+        "_pdf_link": "http://sapl.example.leg.br/media/big.pdf",
+    }
+    with pytest.raises(error_cls):
+        await scraper.fetch(ref)
+    assert seen_urls == ["https://sapl.example.leg.br/media/big.pdf"]
+
+
+def test_find_exact_title_match_requires_word_boundary():
+    scraper = _make_scraper()
+    lines = [
+        "LEI Nº 10/2024",
+        "Art. 1º Texto da lei anterior no Diário Oficial.",
+        "LEI Nº 1/2024",
+        "Art. 1º Texto da lei correta.",
+    ]
+    assert scraper._find_content_start(lines, "Lei nº 1") == 2
+
+    lines_dec = [
+        "DECRETO Nº 50/2024",
+        "Art. 1º Decreto anterior.",
+        "Decreto nº 5 - Regulamenta matéria estadual",
+        "Art. 1º Decreto correto.",
+    ]
+    assert scraper._find_content_start(lines_dec, "Decreto nº 5") == 2
+
+
+@pytest.mark.parametrize(
+    "payloads",
+    [
+        [{"detail": "throttled"}],
+        [["not", "a", "dict"]],
+        [
+            {
+                "pagination": {"total_pages": 2},
+                "results": [{"id": 1, "assunto": "Saúde"}],
+            },
+            {"detail": "page 2 malformed"},
+        ],
+    ],
+    ids=["missing-results-p1", "non-dict-p1", "missing-results-p2"],
+)
+async def test_ensure_subjects_rejects_malformed_http_200_json(payloads):
+    from conftest import make_mock_json_response
+
+    scraper = _make_scraper(base_url="https://sapl.example.leg.br")
+    scraper.http.request = AsyncMock(
+        side_effect=[make_mock_json_response(p) for p in payloads]
+    )
+    with pytest.raises(ValueError, match="Malformed SAPL assuntonorma"):
+        await scraper._ensure_subjects()
+    assert scraper._subjects_loaded is False
+    assert scraper.subjects == {}
+
+
+async def test_sapl_iter_year_refs_narrows_by_type_and_preserves_unfiltered_listing():
+    import asyncio
+    from urllib.parse import parse_qs, urlsplit
+
+    from conftest import make_mock_json_response
+
+    from legisbr.core.http import HttpError
+    from legisbr.core.scraper import _search_error_handler
+
+    scraper = _make_scraper(base_url="https://sapl.example.leg.br", types=TYPES)
+    seen_urls: list[str] = []
+
+    async def fake_request(url: str, **kwargs):
+        seen_urls.append(url)
+        if "assuntonorma" in url:
+            return make_mock_json_response(
+                {"pagination": {"total_pages": 1}, "results": []}
+            )
+        qs = parse_qs(urlsplit(url).query)
+        tipo = int(qs["tipo"][0]) if "tipo" in qs else 2
+        if tipo == 3:
+            raise HttpError(url, 503, "down")
+        return make_mock_json_response(
+            {
+                "pagination": {"total_pages": 1},
+                "results": [_make_api_item(doc_id=tipo, tipo=tipo, ano=2024)],
+            }
+        )
+
+    scraper.http.request = fake_request  # type: ignore[method-assign]
+
+    # 1. Filtered types passes native &tipo=<id> (case/diacritic-insensitive).
+    refs = [ref async for ref in scraper._iter_year_refs(2024, ["lei ordinaria"])]
+    assert len(refs) == 1 and refs[0]["type"] == "Lei Ordinária"
+    norma_urls = [u for u in seen_urls if "normajuridica" in u]
+    assert len(norma_urls) == 1
+    assert parse_qs(urlsplit(norma_urls[0]).query)["tipo"] == ["2"]
+
+    # 2. Unknown or empty types make zero normajuridica requests.
+    seen_urls.clear()
+    assert [ref async for ref in scraper._iter_year_refs(2024, ["Desconhecida"])] == []
+    assert [ref async for ref in scraper._iter_year_refs(2024, [])] == []
+    assert seen_urls == []
+
+    # 3. Unfiltered (types=None) preserves all-types single-query listing without tipo=.
+    refs_all = [ref async for ref in scraper._iter_year_refs(2024, None)]
+    assert len(refs_all) == 1
+    assert "tipo=" not in seen_urls[-1]
+
+    # 4. Failing type among multiple types is isolated and routes to _search_error_handler when active.
+    seen_errors: list[tuple[dict, Exception]] = []
+
+    async def on_err(ref: dict, exc: Exception) -> None:
+        seen_errors.append((ref, exc))
+
+    token = _search_error_handler.set(on_err)
+    try:
+        refs_multi = [
+            ref
+            async for ref in scraper._iter_year_refs(
+                2024, ["Decreto", "Lei Complementar"]
+            )
+        ]
+    finally:
+        _search_error_handler.reset(token)
+    assert [r["type"] for r in refs_multi] == ["Lei Complementar"]
+    assert len(seen_errors) == 1
+    assert seen_errors[0][0] == {"year": 2024, "type": "Decreto"}
+
+    # 5. Early aclose() during narrowed listing cancels paginate tasks cleanly.
+    page_2_started = asyncio.Event()
+    page_2_cancelled = asyncio.Event()
+
+    async def slow_request(url: str, **kwargs):
+        if "assuntonorma" in url:
+            return make_mock_json_response(
+                {"pagination": {"total_pages": 1}, "results": []}
+            )
+        if "page=1&" in url:
+            return make_mock_json_response(
+                {
+                    "pagination": {"total_pages": 3},
+                    "results": [_make_api_item(doc_id=1, tipo=2, ano=2024)],
+                }
+            )
+        page_2_started.set()
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            page_2_cancelled.set()
+            raise
+        return make_mock_json_response(
+            {"pagination": {"total_pages": 3}, "results": []}
+        )
+
+    scraper2 = _make_scraper(
+        base_url="https://sapl.example.leg.br", types=TYPES, workers=2
+    )
+    scraper2.http.request = slow_request  # type: ignore[method-assign]
+    before_tasks = set(asyncio.all_tasks())
+    gen = scraper2._iter_year_refs(2024, ["Lei Ordinária"])
+    try:
+        async for ref in gen:
+            await asyncio.wait_for(page_2_started.wait(), timeout=2.0)
+            assert ref["id"] == 1
+            break
+    finally:
+        await gen.aclose()
+    assert page_2_cancelled.is_set()
+    assert not (set(asyncio.all_tasks()) - before_tasks)

@@ -21,7 +21,7 @@ _DEFAULT_MAX_IMAGE_BYTES = DEFAULT_MAX_IMAGE_BYTES
 _XML_PI_RE = re.compile(rb"<\?.*?\?>", re.DOTALL)
 _XML_COMMENT_RE = re.compile(rb"<!--.*?-->", re.DOTALL)
 _SVG_DOCTYPE_RE = re.compile(
-    rb"<!doctype\s+svg\b(?:\[[^\]]*\]|[^>\[]+)*>", re.IGNORECASE | re.DOTALL
+    rb"<!doctype\s+svg\b(?:\[[^\]]*\]|[^>\[])*>", re.IGNORECASE | re.DOTALL
 )
 _SVG_ROOT_RE = re.compile(rb"<svg(?:[\s>/]|$)", re.IGNORECASE)
 

@@ -211,7 +211,7 @@ class _RetryableError(HttpError):
 class _HostCooldown:
     resume_at: float = 0.0
     streak: int = 0
-    last_triggered: float = 0.0
+    last_triggered: float = -math.inf
     ok_since_429: int = 0
     base_rps: float = 0.0
 
@@ -357,6 +357,14 @@ class Response:
             return "cp1252"
         if head.startswith(b"\xef\xbb\xbf") and canonical == "utf-8":
             return "utf-8-sig"
+        if (head.startswith(b"\xff\xfe\x00\x00") and canonical == "utf-32-le") or (
+            head.startswith(b"\x00\x00\xfe\xff") and canonical == "utf-32-be"
+        ):
+            return "utf-32"
+        if (head.startswith(b"\xff\xfe") and canonical == "utf-16-le") or (
+            head.startswith(b"\xfe\xff") and canonical == "utf-16-be"
+        ):
+            return "utf-16"
         if decoded is not None:
             self.__dict__["text"] = decoded
         return charset
@@ -376,6 +384,8 @@ class Response:
         return json.loads(self.text)
 
     def soup(self) -> BeautifulSoup:
+        if self.charset in {"utf-16", "utf-32"}:
+            return BeautifulSoup(self.text, "lxml")
         return BeautifulSoup(self.content, "lxml", from_encoding=self.charset)
 
     @cached_property
@@ -629,7 +639,7 @@ class HttpClient:
         if state is None:
             state = _HostCooldown()
             self._host_cooldowns[host] = state
-        if sent_at >= state.last_triggered:
+        if sent_at > state.last_triggered:
             state.streak += 1
             state.last_triggered = now
             state.ok_since_429 = 0
@@ -687,7 +697,7 @@ class HttpClient:
         sent_at: float,
     ) -> None:
         state = self._host_cooldowns.get(host)
-        if state is None or sent_at < state.last_triggered:
+        if state is None or sent_at <= state.last_triggered:
             return
         state.streak = 0
         state.ok_since_429 += 1
@@ -1064,8 +1074,7 @@ class HttpClient:
                                         503,
                                         504,
                                     } or (
-                                        response.status == 403
-                                        and (self.pause_on_403 > 0 or bool(proxy))
+                                        response.status == 403 and self.pause_on_403 > 0
                                     )
                                     if retryable:
                                         raise _RetryableError(
@@ -1075,7 +1084,7 @@ class HttpClient:
                                             retry_after=_parse_retry_after(
                                                 response.headers
                                             ),
-                                            failed_proxy=proxy,
+                                            failed_proxy=None,
                                         )
                                     raise HttpError(
                                         current_url,

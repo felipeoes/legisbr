@@ -11,25 +11,31 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import aclosing
 from typing import Any
 from urllib.parse import urlencode, urljoin, urlsplit, urlunsplit
 
 from legisbr.core.document import DocRef, Document, clean_title
-from legisbr.core.http import HttpError
+from legisbr.core.http import (
+    HttpError,
+    ResponseTooLargeError,
+    _BlockedAddressError,
+)
 from legisbr.core.query import (
     Query,
     SearchCapabilities,
     UnsupportedQueryError,
     match_type_entry,
     matches_query,
+    normalize_search_text,
     split_query_number,
 )
 from legisbr.core.scraper import (
     DEFAULT_INVALID_SITUATION,
     DEFAULT_VALID_SITUATION,
     BaseScraper,
+    _search_error_handler,
 )
 
 
@@ -183,9 +189,15 @@ class SAPLBaseScraper(BaseScraper):
             or lower.startswith("roraima, em ")
         )
 
-    def _format_year_url(self, year: int, page: int = 1) -> str:
-        """Format URL for all-types SAPL API query for a given year."""
-        return f"{self.base_url}/api/norma/normajuridica/?page={page}&ano={year}&page_size={self._page_size}"
+    def _format_year_url(
+        self, year: int, page: int = 1, tipo: Any | None = None
+    ) -> str:
+        """Format URL for SAPL API query for a given year (optionally narrowed by *tipo*)."""
+        base = (
+            f"{self.base_url}/api/norma/normajuridica/"
+            f"?page={page}&ano={year}&page_size={self._page_size}"
+        )
+        return f"{base}&tipo={tipo}" if tipo is not None else base
 
     def _format_subjects_url(self, page: int = 1) -> str:
         """Format URL for SAPL subject listing."""
@@ -230,7 +242,8 @@ class SAPLBaseScraper(BaseScraper):
         for idx, compact in enumerate(compact_lines):
             norm = normalize_title_text(compact)
             if norm and (
-                norm == normalized_expected or norm.startswith(normalized_expected)
+                norm == normalized_expected
+                or norm.startswith(f"{normalized_expected} ")
             ):
                 return idx
         return None
@@ -510,21 +523,37 @@ class SAPLBaseScraper(BaseScraper):
         async with self._subjects_lock:
             if self._subjects_loaded:
                 return
-            first = (await self.http.request(self._format_subjects_url())).json()
-            pages = (first.get("pagination") or {}).get("total_pages") or 1
-            page_payloads = [first]
-            if pages > 1:
-                responses = await asyncio.gather(
-                    *(
-                        self.http.request(self._format_subjects_url(page))
-                        for page in range(2, pages + 1)
-                    )
+            first_url = self._format_subjects_url()
+            first = (await self.http.request(first_url)).json()
+            if not isinstance(first, dict) or not isinstance(
+                first.get("results"), list
+            ):
+                raise ValueError(
+                    f"Malformed SAPL assuntonorma response from {first_url}: missing results"
                 )
-                page_payloads.extend(response.json() for response in responses)
+            pages = (first.get("pagination") or {}).get("total_pages") or 1
+            page_payloads: list[tuple[str, Any]] = [(first_url, first)]
+            if pages > 1:
+                extra_urls = [
+                    self._format_subjects_url(page) for page in range(2, pages + 1)
+                ]
+                responses = await asyncio.gather(
+                    *(self.http.request(u) for u in extra_urls)
+                )
+                page_payloads.extend(
+                    (u, response.json())
+                    for u, response in zip(extra_urls, responses, strict=True)
+                )
             loaded: dict[int, str] = {}
-            for data in page_payloads:
-                for item in data.get("results") or []:
-                    if "id" in item and "assunto" in item:
+            for page_url, data in page_payloads:
+                if not isinstance(data, dict) or not isinstance(
+                    data.get("results"), list
+                ):
+                    raise ValueError(
+                        f"Malformed SAPL assuntonorma response from {page_url}: missing results"
+                    )
+                for item in data["results"]:
+                    if isinstance(item, dict) and "id" in item and "assunto" in item:
                         loaded[item["id"]] = item["assunto"]
             self.subjects = loaded
             self._subjects_loaded = True
@@ -574,22 +603,67 @@ class SAPLBaseScraper(BaseScraper):
             refs.append(ref)
         return refs
 
-    async def list_documents(self, year: int) -> AsyncIterator[dict]:
+    async def _list_year_query(
+        self, year: int, *, tipo: Any | None = None
+    ) -> AsyncIterator[DocRef]:
         await self._ensure_subjects()
-        url = self._format_year_url(year)
+        url = self._format_year_url(year, tipo=tipo)
         first = (await self.http.request(url)).json()
 
         async def fetch_page(page: int) -> list[dict]:
             return (
                 await self._get_docs_links(url, first)
                 if page == 1
-                else await self._get_docs_links(self._format_year_url(year, page))
+                else await self._get_docs_links(
+                    self._format_year_url(year, page, tipo=tipo)
+                )
             )
 
         total_pages = (first.get("pagination") or {}).get("total_pages") or 1
         async with aclosing(self.paginate(fetch_page, total_pages)) as refs:
             async for ref in refs:
                 yield ref
+
+    async def list_documents(self, year: int | None) -> AsyncIterator[DocRef]:
+        if year is None:
+            return
+        async with aclosing(self._list_year_query(year)) as refs:
+            async for ref in refs:
+                yield ref
+
+    async def _iter_year_refs(
+        self, year: int | None, types: Sequence[str] | None
+    ) -> AsyncIterator[DocRef]:
+        if types is None:
+            async with aclosing(self.list_documents(year)) as refs:
+                async for ref in refs:
+                    yield ref
+            return
+        if year is None:
+            return
+        wanted = {normalize_search_text(t) for t in types}
+        wanted.discard("")
+        if not wanted:
+            return
+        selected = [
+            (name, value)
+            for name, value in self.types.items()
+            if normalize_search_text(name) in wanted
+        ]
+        if not selected:
+            return
+        for name, value in selected:
+            try:
+                async with aclosing(self._list_year_query(year, tipo=value)) as refs:
+                    async for ref in refs:
+                        yield ref
+            except Exception as exc:
+                error_ref: DocRef = {"year": year, "type": name}
+                search_handler = _search_error_handler.get()
+                if search_handler is not None:
+                    await search_handler(error_ref, exc)
+                else:
+                    await self.error(error_ref, exc)
 
     async def search_refs(
         self,
@@ -689,6 +763,8 @@ class SAPLBaseScraper(BaseScraper):
                 )
                 downloaded = (url, markdown, raw, ext)
                 break
+            except (_BlockedAddressError, ResponseTooLargeError):
+                raise
             except (HttpError, ValueError) as exc:
                 errors.append(exc)
         if downloaded is None:

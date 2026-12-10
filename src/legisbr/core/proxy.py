@@ -158,19 +158,18 @@ async def _read_bounded_endpoint_text(response: Any, max_bytes: int) -> str:
 class ProxyService:
     """Service to load and provide proxies from a file or an endpoint."""
 
-    def __init__(self, config: dict, verbose: bool = False) -> None:
+    def __init__(self, config: dict) -> None:
         """
         Initialize the ProxyService.
 
         Args:
             config: A dictionary containing either 'file_path' or 'endpoint'.
-            verbose: If True, prints extra loading info.
         """
         self.config = config
-        self.verbose = verbose
         self.proxies: list[str] = []
+        self._file_proxies: list[str] = []
+        self._endpoint_proxies: list[str] = []
         self._loaded = False
-        self._last_loaded = 0.0
         self._next_reload = 0.0
         self._load_lock = asyncio.Lock()
         self._session: aiohttp.ClientSession | None = None
@@ -195,20 +194,24 @@ class ProxyService:
             logger.debug("Reloading proxies...")
             file_path = self.config.get("file_path")
             endpoint = self.config.get("endpoint")
-            all_proxies: list[str] = []
             sources: list[str] = []
             succeeded_sources = 0
+            failed_sources = 0
             if file_path:
                 try:
                     content = await asyncio.to_thread(
                         Path(file_path).read_text, encoding="utf-8"
                     )
-                    file_proxies = _parse_proxy_list(content)
-                    all_proxies.extend(file_proxies)
-                    sources.append(f"file ({len(file_proxies)})")
+                    self._file_proxies = _parse_proxy_list(content)
+                    sources.append(f"file ({len(self._file_proxies)})")
                     succeeded_sources += 1
                 except Exception as e:
+                    failed_sources += 1
+                    if self._file_proxies:
+                        sources.append(f"file (cached {len(self._file_proxies)})")
                     logger.error(f"Failed to load proxies from {file_path}: {e}")
+            else:
+                self._file_proxies = []
             if endpoint:
                 endpoint_label = _redact_endpoint(endpoint)
                 try:
@@ -221,33 +224,45 @@ class ProxyService:
                             content = await _read_bounded_endpoint_text(
                                 response, _MAX_ENDPOINT_BYTES
                             )
-                            endpoint_proxies = _parse_proxy_list(content)
-                            all_proxies.extend(endpoint_proxies)
-                            sources.append(f"endpoint ({len(endpoint_proxies)})")
+                            self._endpoint_proxies = _parse_proxy_list(content)
+                            sources.append(f"endpoint ({len(self._endpoint_proxies)})")
                             succeeded_sources += 1
                         else:
+                            failed_sources += 1
+                            if self._endpoint_proxies:
+                                sources.append(
+                                    f"endpoint (cached {len(self._endpoint_proxies)})"
+                                )
                             logger.error(
                                 "Failed to load proxies from endpoint %s: HTTP %s",
                                 endpoint_label,
                                 response.status,
                             )
                 except Exception as e:
+                    failed_sources += 1
+                    if self._endpoint_proxies:
+                        sources.append(
+                            f"endpoint (cached {len(self._endpoint_proxies)})"
+                        )
                     logger.error(
                         "Failed to load proxies from endpoint %s: %s",
                         endpoint_label,
                         _safe_endpoint_error(e, endpoint, endpoint_label),
                     )
+            else:
+                self._endpoint_proxies = []
 
             now_after = time.monotonic()
             if not file_path and not endpoint:
                 logger.warning("No 'file_path' or 'endpoint' provided in proxy_config.")
                 self._loaded = True
-                self._last_loaded = now_after
                 self._next_reload = now_after + ttl
                 return
 
             if succeeded_sources > 0:
-                unique_proxies = list(dict.fromkeys(all_proxies))
+                unique_proxies = list(
+                    dict.fromkeys([*self._file_proxies, *self._endpoint_proxies])
+                )
                 self.proxies = unique_proxies
                 active_set = set(unique_proxies)
                 self._resting = {
@@ -263,8 +278,9 @@ class ProxyService:
                 else:
                     logger.warning("No proxies loaded.")
                 self._loaded = True
-                self._last_loaded = now_after
-                self._next_reload = now_after + ttl
+                self._next_reload = now_after + (
+                    min(ttl, 10) if failed_sources > 0 else ttl
+                )
             else:
                 # Transient reload failure: keep previous pool and retry sooner.
                 self._resting = {

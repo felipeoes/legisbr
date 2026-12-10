@@ -429,6 +429,8 @@ def test_detect_image_mime_svg_doctype_has_no_redos():
         b"<!doctype svg " + b"[a]" * 200,
         b"<!doctype svg " + b"[" * 1000,
         b"<!doctype svg " + b"[a" * 500,
+        b"<!doctype svg " + b"a" * 1000,
+        b"<!doctype svg " + b"a" * 2034,
     ):
         t0 = time.perf_counter()
         assert _detect_image_mime(payload) is None

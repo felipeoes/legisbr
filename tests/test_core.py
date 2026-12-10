@@ -51,92 +51,114 @@ class TestCleanMdTag:
 
 
 class TestRateLimiter:
+    @staticmethod
+    def _patch_clock(monkeypatch: pytest.MonkeyPatch, start: float = 100.0):
+        import legisbr.core.http as http_mod
+
+        state = {"now": start}
+        sleeps: list[float] = []
+
+        async def fake_sleep(delay: float) -> None:
+            sleeps.append(delay)
+            state["now"] += delay
+
+        monkeypatch.setattr(http_mod.time, "monotonic", lambda: state["now"])
+        monkeypatch.setattr(http_mod.asyncio, "sleep", fake_sleep)
+        return state, sleeps
+
     @pytest.mark.asyncio
     async def test_acquire_does_not_block_below_limit(self):
         limiter = RateLimiter(1000)
-        start = asyncio.get_event_loop().time()
+        start = asyncio.get_running_loop().time()
         for _ in range(5):
             await limiter.acquire()
-        elapsed = asyncio.get_event_loop().time() - start
+        elapsed = asyncio.get_running_loop().time() - start
         assert elapsed < 0.5
 
     @pytest.mark.asyncio
-    async def test_acquire_rate_limits(self):
+    async def test_acquire_rate_limits(self, monkeypatch):
+        state, sleeps = self._patch_clock(monkeypatch)
         limiter = RateLimiter(2)
-        start = asyncio.get_event_loop().time()
+        start = state["now"]
         for _ in range(3):
             await limiter.acquire()
-        elapsed = asyncio.get_event_loop().time() - start
-        assert elapsed >= 0.4
+        elapsed = state["now"] - start
+        assert elapsed == pytest.approx(1.0)
+        assert sleeps == pytest.approx([0.5, 0.5])
 
     @pytest.mark.asyncio
-    async def test_fractional_rps(self):
+    async def test_fractional_rps(self, monkeypatch):
+        state, sleeps = self._patch_clock(monkeypatch)
         limiter = RateLimiter(0.5)
-        start = asyncio.get_event_loop().time()
+        start = state["now"]
         await limiter.acquire()
         await limiter.acquire()
-        elapsed = asyncio.get_event_loop().time() - start
-        assert elapsed >= 1.5
+        elapsed = state["now"] - start
+        assert elapsed == pytest.approx(2.0)
+        assert sleeps == pytest.approx([2.0])
 
     def test_stores_requests_per_second(self):
         limiter = RateLimiter(42)
         assert limiter.requests_per_second == 42
 
     @pytest.mark.asyncio
-    async def test_no_burst_even_spacing(self):
+    async def test_no_burst_even_spacing(self, monkeypatch):
         """Verify requests are evenly spaced (no burst).
 
         With rps=5, each request should be spaced ~200ms apart.
         If burst were allowed, all 5 would fire instantly then wait 1s.
         """
+        state, _ = self._patch_clock(monkeypatch)
         limiter = RateLimiter(5)
         timestamps = []
         for _ in range(4):
             await limiter.acquire()
-            timestamps.append(asyncio.get_event_loop().time())
+            timestamps.append(state["now"])
         gaps = [timestamps[i + 1] - timestamps[i] for i in range(len(timestamps) - 1)]
         expected_gap = 1.0 / 5
         for gap in gaps:
-            assert gap >= expected_gap - 0.1, (
-                f"Gap {gap:.3f}s too short (expected ~{expected_gap:.3f}s)"
-            )
+            assert gap == pytest.approx(expected_gap)
 
     @pytest.mark.asyncio
-    async def test_concurrent_acquires_are_serialized(self):
+    async def test_concurrent_acquires_are_serialized(self, monkeypatch):
         """Multiple concurrent acquire() calls should still be rate-limited."""
+        import legisbr.core.http as http_mod
+
+        now = 100.0
+        delays: list[float] = []
+
+        async def record_sleep(delay: float) -> None:
+            delays.append(delay)
+
+        monkeypatch.setattr(http_mod.time, "monotonic", lambda: now)
+        monkeypatch.setattr(http_mod.asyncio, "sleep", record_sleep)
+
         limiter = RateLimiter(5)
-        timestamps = []
-
-        async def worker():
-            await limiter.acquire()
-            timestamps.append(asyncio.get_event_loop().time())
-
-        await asyncio.gather(*[worker() for _ in range(4)])
-        total_elapsed = timestamps[-1] - timestamps[0]
-        assert total_elapsed >= 0.4, (
-            f"Elapsed {total_elapsed:.3f}s — concurrent requests were not serialized"
-        )
+        await asyncio.gather(*[limiter.acquire() for _ in range(4)])
+        assert sorted(delays) == pytest.approx([0.2, 0.4, 0.6])
 
     @pytest.mark.asyncio
     async def test_independent_limiters_do_not_interfere(self):
         """Two separate RateLimiter instances should not affect each other."""
         RateLimiter(1)
-        fast = RateLimiter(100)
-        start = asyncio.get_event_loop().time()
+        fast = RateLimiter(1000)
+        start = asyncio.get_running_loop().time()
         for _ in range(5):
             await fast.acquire()
-        elapsed = asyncio.get_event_loop().time() - start
+        elapsed = asyncio.get_running_loop().time() - start
         assert elapsed < 0.5
 
     @pytest.mark.asyncio
-    async def test_very_low_fractional_rps(self):
+    async def test_very_low_fractional_rps(self, monkeypatch):
         """Verify rps=0.33 (~1 request every 3 seconds) works."""
+        state, sleeps = self._patch_clock(monkeypatch)
         limiter = RateLimiter(0.33)
-        start = asyncio.get_event_loop().time()
+        start = state["now"]
         await limiter.acquire()
         await limiter.acquire()
-        elapsed = asyncio.get_event_loop().time() - start
-        assert elapsed >= 2.5
+        elapsed = state["now"] - start
+        assert elapsed == pytest.approx(1.0 / 0.33)
+        assert sleeps == pytest.approx([1.0 / 0.33])
 
 
 class TestBaseScraperHelpers:

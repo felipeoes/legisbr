@@ -560,7 +560,7 @@ class BaseScraper:
             else self.workers
         )
         output: asyncio.Queue[
-            tuple[Document, str, str, float] | _StreamDone | _StreamError
+            tuple[DocRef, Document, str, str, float] | _StreamDone | _StreamError
         ] = asyncio.Queue(maxsize=max(1, effective_workers * 2))
 
         def _drain_output() -> None:
@@ -599,7 +599,7 @@ class BaseScraper:
                         await output.put(_StreamError(exc))
 
             bg_task = asyncio.create_task(_background())
-            save_to_store = not isinstance(self.store, NullSink)
+            save_to_store = type(self.store).save is not NullSink.save
 
             async def _iter_docs() -> AsyncIterator[Document]:
                 yielded = 0
@@ -609,11 +609,17 @@ class BaseScraper:
                         return
                     if isinstance(item, _StreamError):
                         raise item.exc
-                    doc, ref_url, ref_title, elapsed = item
+                    ref, doc, ref_url, ref_title, elapsed = item
                     if save_to_store:
-                        await self.store.save(doc, ref_url=ref_url, ref_title=ref_title)
-                    elif drop_raw:
-                        doc.raw = None
+                        try:
+                            await self.store.save(
+                                doc, ref_url=ref_url, ref_title=ref_title
+                            )
+                        except Exception as exc:
+                            await self.error(ref, exc)
+                            continue
+                    if drop_raw:
+                        doc = doc.model_copy(update={"raw": None})
                     self._result.docs += 1
                     self._result.fetch_histogram.observe(elapsed)
                     yield doc
@@ -698,7 +704,7 @@ class BaseScraper:
         *,
         types: Sequence[str] | None = None,
         output: asyncio.Queue[
-            tuple[Document, str, str, float] | _StreamDone | _StreamError
+            tuple[DocRef, Document, str, str, float] | _StreamDone | _StreamError
         ]
         | None = None,
         workers: int | None = None,
@@ -773,7 +779,7 @@ class BaseScraper:
                         raise ValueError("Fetch produced no document")
                     elapsed = time.perf_counter() - fetch_started
                     if output is not None:
-                        await output.put((doc, ref_url, ref_title, elapsed))
+                        await output.put((ref, doc, ref_url, ref_title, elapsed))
                         keys.add(digest)
                     else:
                         await self.store.save(doc, ref_url=ref_url, ref_title=ref_title)
@@ -847,17 +853,20 @@ class BaseScraper:
 
     async def download(self, url: str) -> tuple[str, bytes, str]:
         response = await self.http.request(url)
+        final_url = response.url or url
         sniffed = sniff_extension(response.content)
         declared = detect_extension(response.content_type, response.filename)
         if (
-            declared == ".pdf" or urlsplit(url).path.lower().endswith(".pdf")
+            declared == ".pdf"
+            or urlsplit(url).path.lower().endswith(".pdf")
+            or urlsplit(final_url).path.lower().endswith(".pdf")
         ) and sniffed != ".pdf":
-            raise ValueError(f"Expected PDF from {url}")
+            raise ValueError(f"Expected PDF from {final_url}")
         ext = sniffed or declared
         markdown = await bytes_to_markdown(
             response.content,
             response._get_header("content-type") or response.content_type,
-            url,
+            final_url,
             self.http,
             self.ocr,
             pdf_executor=self.pdf_executor,

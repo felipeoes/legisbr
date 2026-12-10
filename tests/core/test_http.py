@@ -2069,3 +2069,192 @@ def test_backoff_and_429_streak_exponent_never_overflow():
     wait = http._record_429("slow.test", http.limiter, sent_at=1.0, retry_after=None)
     assert 0.0 < wait <= 60.0
     assert http._host_cooldowns["slow.test"].streak == 1025
+
+
+async def test_proxied_origin_5xx_honors_retry_after_and_backoff_without_fast_failover(
+    tmp_path, monkeypatch
+):
+    import legisbr.core.http as module
+
+    monkeypatch.setattr(module.random, "uniform", lambda a, b: 0.5)
+    service = _proxy_service(tmp_path, "http://a:1", "http://b:2")
+    await service.get_proxy()
+
+    http = HttpClient(rps=1000, max_retries=3, proxy_service=service)
+    recorded_waits: list[float] = []
+    orig_wait = HttpClient._retry_wait
+
+    def spy_wait(self, state):
+        delay = orig_wait(self, state)
+        recorded_waits.append(delay)
+        return 0.0
+
+    monkeypatch.setattr(HttpClient, "_retry_wait", spy_wait)
+
+    # 1. Proxied 503 with Retry-After: 15 must honor 15.0s (not 0.1s failover) and not suspend proxies.
+    resp_503 = MagicMock(
+        status=503,
+        reason="Service Unavailable",
+        url="https://origin.test/a",
+        headers={"Retry-After": "15"},
+    )
+    resp_503.read = AsyncMock(return_value=b"")
+    ctx_503 = MagicMock()
+    ctx_503.__aenter__ = AsyncMock(return_value=resp_503)
+    ctx_503.__aexit__ = AsyncMock(return_value=False)
+    sess_503 = MagicMock()
+    sess_503.request.return_value = ctx_503
+    http._ensure_session = AsyncMock(return_value=sess_503)
+
+    with pytest.raises(HttpError) as exc:
+        await http.request("https://origin.test/a")
+    assert exc.value.status == 503
+    assert recorded_waits[:2] == pytest.approx([15.0, 15.0])
+    assert all(w == pytest.approx(15.0) for w in recorded_waits)
+    assert service._resting == {}
+
+    # 2. Proxied 500 without Retry-After uses exponential backoff (1.5s, 2.5s), not 0.1s.
+    recorded_waits.clear()
+    http._ensure_session = AsyncMock(return_value=_session(status=500))
+    with pytest.raises(HttpError) as exc2:
+        await http.request("https://origin.test/b")
+    assert exc2.value.status == 500
+    assert recorded_waits[:2] == pytest.approx([1.5, 2.5])
+    assert all(w >= 1.0 for w in recorded_waits)
+    assert service._resting == {}
+
+
+@pytest.mark.parametrize(
+    ("bom", "encoding", "expected_charset"),
+    [
+        (b"\xff\xfe", "utf-16-le", "utf-16"),
+        (b"\xfe\xff", "utf-16-be", "utf-16"),
+        (b"\xff\xfe\x00\x00", "utf-32-le", "utf-32"),
+        (b"\x00\x00\xfe\xff", "utf-32-be", "utf-32"),
+    ],
+    ids=["utf16-le", "utf16-be", "utf32-le", "utf32-be"],
+)
+def test_response_utf16_utf32_bom_strips_bom_for_text_json_and_soup(
+    bom, encoding, expected_charset
+):
+    json_payload = bom + '{"texto": "Resolução"}'.encode(encoding)
+    r_json = Response(
+        "https://x.test/data",
+        200,
+        {"Content-Type": "application/json"},
+        json_payload,
+    )
+    assert r_json.charset == expected_charset
+    assert not r_json.text.startswith("\ufeff")
+    assert r_json.json() == {"texto": "Resolução"}
+
+    html_payload = bom + "<html><body><p>Resolução</p></body></html>".encode(encoding)
+    r_html = Response(
+        "https://x.test/page",
+        200,
+        {"Content-Type": "text/html"},
+        html_payload,
+    )
+    assert r_html.charset == expected_charset
+    assert not r_html.text.startswith("\ufeff")
+    assert r_html.soup().find("p").get_text() == "Resolução"
+
+
+def test_same_tick_429_wave_guard_prevents_double_escalation_and_premature_reset(
+    monkeypatch,
+):
+    import legisbr.core.http as module
+
+    # Works even when monotonic clock is at 0.0 (last_triggered defaults to -inf).
+    clock = 0.0
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock)
+    monkeypatch.setattr(module.random, "uniform", lambda a, b: 0.0)
+
+    http = HttpClient(rps=10.0)
+    limiter = http._direct_limiter("https://coarse.test/1")
+
+    http._record_429("coarse.test", limiter, sent_at=0.0, retry_after=None)
+    state = http._host_cooldowns["coarse.test"]
+    assert state.streak == 1
+    assert http._direct_limiter(
+        "https://coarse.test/1"
+    ).requests_per_second == pytest.approx(6.0)
+
+    # Second concurrent 429 on the exact same monotonic tick must NOT escalate wave or cut RPS again.
+    http._record_429("coarse.test", limiter, sent_at=0.0, retry_after=None)
+    assert state.streak == 1
+    assert http._direct_limiter(
+        "https://coarse.test/1"
+    ).requests_per_second == pytest.approx(6.0)
+
+    # Same-tick 200 OK must NOT reset streak or count toward recovery.
+    http._record_ok("coarse.test", limiter, sent_at=0.0)
+    assert state.streak == 1
+    assert state.ok_since_429 == 0
+
+    # Later request sent strictly after last_triggered DOES reset streak.
+    clock = 5.0
+    http._record_ok("coarse.test", limiter, sent_at=5.0)
+    assert state.streak == 0
+    assert state.ok_since_429 == 1
+
+
+async def test_proxy_service_partial_reload_failure_retains_endpoint_pool_and_retries_sooner(
+    tmp_path, monkeypatch
+):
+    import legisbr.core.proxy as proxy_mod
+    from legisbr.core.proxy import ProxyService
+
+    clock = 1000.0
+    monkeypatch.setattr(proxy_mod.time, "monotonic", lambda: clock)
+
+    file_path = tmp_path / "proxies.txt"
+    file_path.write_text("http://file1:8080\n", encoding="utf-8")
+    service = ProxyService(
+        {
+            "file_path": str(file_path),
+            "endpoint": "https://proxy.example.com/list",
+            "ttl": 60,
+        }
+    )
+    assert not hasattr(service, "_last_loaded")
+    assert not hasattr(service, "verbose")
+
+    endpoint_outcomes: list[tuple[int, str] | Exception] = [
+        (200, "http://ep1:9000\n"),
+        RuntimeError("transient timeout"),
+        (200, "http://ep2:9001\n"),
+    ]
+
+    def fake_get(url, **kwargs):
+        nxt = endpoint_outcomes.pop(0)
+        if isinstance(nxt, Exception):
+            raise nxt
+        status, body = nxt
+        resp = MagicMock(status=status)
+        resp.text = AsyncMock(return_value=body)
+        ctx = MagicMock()
+        ctx.__aenter__ = AsyncMock(return_value=resp)
+        ctx.__aexit__ = AsyncMock(return_value=False)
+        return ctx
+
+    fake_session = MagicMock(closed=False)
+    fake_session.get.side_effect = fake_get
+    fake_session.close = AsyncMock()
+    service._session = fake_session
+
+    # Initial load combines both sources.
+    assert await service.get_proxy() == "http://file1:8080"
+    assert service.proxies == ["http://file1:8080", "http://ep1:9000"]
+
+    # On reload: file becomes empty while endpoint transiently fails -> cached endpoint pool survives!
+    file_path.write_text("# comment only\n", encoding="utf-8")
+    clock += 61.0
+    assert await service.get_proxy() == "http://ep1:9000"
+    assert service.proxies == ["http://ep1:9000"]
+
+    # Retries after 10s backoff (not 60s full TTL) and picks up refreshed endpoint pool.
+    clock += 11.0
+    assert await service.get_proxy() == "http://ep2:9001"
+    assert service.proxies == ["http://ep2:9001"]
+    await service.cleanup()
