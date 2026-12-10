@@ -1890,3 +1890,314 @@ asyncio.run(main())
             f"stdout={proc_script.stdout}\nstderr={proc_script.stderr}"
         )
         assert "SCRIPT_OK" in proc_script.stdout
+
+
+class TestCoreMediaReviewFixes:
+    async def test_merge_same_baseline_orders_three_fragments_left_to_right_with_spaces(
+        self,
+    ):
+        import io as _io
+
+        import pypdf
+        from pdf_fixtures import _escape_pdf_text, _make_helvetica_font
+        from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+        # Direct unit check: tight-box top jitter orders [right, left, middle] by top.
+        lines = [
+            pdf_mod._LineBox(x0=50.0, top=100.5, x1=90.0, bottom=110.5, text="Art. 1º"),
+            pdf_mod._LineBox(
+                x0=100.0, top=101.0, x1=150.0, bottom=111.0, text="Dispõe"
+            ),
+            pdf_mod._LineBox(
+                x0=160.0, top=100.0, x1=250.0, bottom=110.0, text="sobre a lei."
+            ),
+        ]
+        merged = pdf_mod._merge_same_baseline(lines)
+        assert len(merged) == 1
+        assert merged[0].text == "Art. 1º Dispõe sobre a lei."
+
+        # End-to-end column-major PDF with 3 fragments on the exact same baseline y=720.
+        writer = pypdf.PdfWriter()
+        page = writer.add_blank_page(width=595, height=842)
+        page[NameObject("/Resources")] = DictionaryObject(
+            {
+                NameObject("/Font"): DictionaryObject(
+                    {NameObject("/F1"): writer._add_object(_make_helvetica_font())}
+                )
+            }
+        )
+        ops = [
+            b"BT /F1 10 Tf 50 760 Td ("
+            + _escape_pdf_text(
+                "Art. 1o Esta Lei dispoe sobre a tabela de cargos e vencimentos da administracao publica estadual."
+            )
+            + b") Tj ET",
+            b"BT /F1 10 Tf 50 720 Td (" + _escape_pdf_text("analista") + b") Tj ET",
+            b"BT /F1 10 Tf 50 700 Td (" + _escape_pdf_text("tecnico") + b") Tj ET",
+            b"BT /F1 10 Tf 200 720 Td (" + _escape_pdf_text("superior") + b") Tj ET",
+            b"BT /F1 10 Tf 200 700 Td (" + _escape_pdf_text("medio") + b") Tj ET",
+            b"BT /F1 11 Tf 360 720 Td (" + _escape_pdf_text("R$ 5.000,00") + b") Tj ET",
+            b"BT /F1 11 Tf 360 700 Td (" + _escape_pdf_text("R$ 3.000,00") + b") Tj ET",
+        ]
+        stream = DecodedStreamObject()
+        stream.set_data(b"\n".join(ops))
+        page[NameObject("/Contents")] = writer._add_object(stream)
+        buf = _io.BytesIO()
+        writer.write(buf)
+
+        md = await pdf_to_markdown(buf.getvalue(), executor="thread")
+        assert "analista superior R$ 5.000,00" in md
+        assert "tecnico medio R$ 3.000,00" in md
+        assert "R$ 5.000,00superior" not in md
+
+    async def test_selective_per_page_ocr_triggers_for_localized_cmap_gibberish_pages(
+        self,
+    ):
+        import io as _io
+
+        import pypdf
+        from pdf_fixtures import _add_text_page
+
+        clean = (
+            "Esta Lei dispoe sobre normas gerais de administracao publica estadual "
+            "e procedimentos orcamentarios permanentes. "
+        ) * 5
+        caesar = "'LiULR\x032?FLDO\x03GR\x03'LVWULWR\x03)HGHUDO\x03" * 20
+        assert pdf_mod._page_has_cmap_gibberish(caesar) is True
+
+        # 1. 7 clean digital pages + 3 localized CMap-gibberish pages -> OCR ONLY [7, 8, 9].
+        writer = pypdf.PdfWriter()
+        for idx in range(7):
+            _add_text_page(writer, f"Art. {idx + 1}o " + clean)
+        for _ in range(3):
+            _add_text_page(writer, caesar)
+        buf = _io.BytesIO()
+        writer.write(buf)
+        mixed_pdf = buf.getvalue()
+
+        res = pdf_mod._extract_pdf_core(mixed_pdf, check_readable=True)
+        assert res.markdown is None
+        assert res.ocr_pages_0based == [7, 8, 9]
+        assert res.page_markdowns is not None and len(res.page_markdowns) == 10
+
+        seen_pages: list[list[int] | None] = []
+
+        class _PageAwareOCR:
+            async def pdf(self, data: bytes, pages: list[int] | None = None) -> str:
+                seen_pages.append(list(pages) if pages is not None else None)
+                return "Art. 8o Texto recuperado seletivamente via OCR."
+
+        md = await pdf_to_markdown(mixed_pdf, ocr=_PageAwareOCR(), executor="thread")  # type: ignore[arg-type]
+        assert seen_pages == [[7, 8, 9]]
+        assert "Art. 1o" in md and "Art. 7o" in md and "Art. 8o" in md
+        assert md.find("Art. 7o") < md.find("Art. 8o")
+
+        # 2. All pages CMap-corrupted -> still routes to full-document OCR (pages=None).
+        w_all = pypdf.PdfWriter()
+        for _ in range(3):
+            _add_text_page(w_all, caesar)
+        b_all = _io.BytesIO()
+        w_all.write(b_all)
+        seen_pages.clear()
+        md_all = await pdf_to_markdown(
+            b_all.getvalue(),
+            ocr=_PageAwareOCR(),  # type: ignore[arg-type]
+            executor="thread",
+        )
+        assert seen_pages == [None]
+        assert "Art. 8o" in md_all
+
+    async def test_multicolumn_page_keeps_col2_table_and_image_inside_col2(self):
+        import io as _io
+
+        import pypdf
+        from pdf_fixtures import (
+            _escape_pdf_text,
+            _make_helvetica_font,
+            _make_rgb_image_xobject,
+        )
+        from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+        # 1. 2-column Diário Oficial PDF with a ruled table in Column 2.
+        writer = pypdf.PdfWriter()
+        page = writer.add_blank_page(width=595, height=842)
+        page[NameObject("/Resources")] = DictionaryObject(
+            {
+                NameObject("/Font"): DictionaryObject(
+                    {NameObject("/F1"): writer._add_object(_make_helvetica_font())}
+                )
+            }
+        )
+        ops: list[bytes] = []
+        for i in range(16):
+            y = 750 - i * 30
+            ops.append(
+                b"BT /F1 10 Tf 40 "
+                + f"{y} Td (".encode("ascii")
+                + _escape_pdf_text(f"Coluna1 linha {i + 1:02d} texto normativo.")
+                + b") Tj ET"
+            )
+        for i in range(6):
+            y = 750 - i * 30
+            ops.append(
+                b"BT /F1 10 Tf 320 "
+                + f"{y} Td (".encode("ascii")
+                + _escape_pdf_text(f"Coluna2 inicio {i + 1:02d} antes tabela.")
+                + b") Tj ET"
+            )
+        ops.append(b"0.8 w")
+        for y in (570, 540, 510):
+            ops.append(f"320 {y} m 550 {y} l S".encode("ascii"))
+        for x in (320, 435, 550):
+            ops.append(f"{x} 570 m {x} 510 l S".encode("ascii"))
+        ops.extend(
+            [
+                b"BT /F1 10 Tf 326 550 Td (ColA) Tj ET",
+                b"BT /F1 10 Tf 441 550 Td (ColB) Tj ET",
+                b"BT /F1 10 Tf 326 520 Td (Val1) Tj ET",
+                b"BT /F1 10 Tf 441 520 Td (Val2) Tj ET",
+            ]
+        )
+        for i in range(6):
+            y = 460 - i * 30
+            ops.append(
+                b"BT /F1 10 Tf 320 "
+                + f"{y} Td (".encode("ascii")
+                + _escape_pdf_text(f"Coluna2 final {i + 1:02d} apos tabela.")
+                + b") Tj ET"
+            )
+        stream = DecodedStreamObject()
+        stream.set_data(b"\n".join(ops))
+        page[NameObject("/Contents")] = writer._add_object(stream)
+        buf = _io.BytesIO()
+        writer.write(buf)
+
+        md = await pdf_to_markdown(buf.getvalue(), executor="thread")
+        assert "| ColA | ColB |" in md
+        assert (
+            md.find("Coluna1 linha 01")
+            < md.find("Coluna1 linha 16")
+            < md.find("Coluna2 inicio 06")
+            < md.find("| ColA | ColB |")
+            < md.find("Coluna2 final 01")
+        )
+
+        # 2. 2-column PDF with a substantive figure in Column 2 (ratio ~0.12).
+        w2 = pypdf.PdfWriter()
+        p2 = w2.add_blank_page(width=595, height=842)
+        fig_ref = _make_rgb_image_xobject(w2, 220, 260, color=(40, 90, 170))
+        p2[NameObject("/Resources")] = DictionaryObject(
+            {
+                NameObject("/Font"): DictionaryObject(
+                    {NameObject("/F1"): w2._add_object(_make_helvetica_font())}
+                ),
+                NameObject("/XObject"): DictionaryObject(
+                    {NameObject("/ImFig"): fig_ref}
+                ),
+            }
+        )
+        ops2: list[bytes] = []
+        for i in range(16):
+            y = 750 - i * 30
+            ops2.append(
+                b"BT /F1 10 Tf 40 "
+                + f"{y} Td (".encode("ascii")
+                + _escape_pdf_text(f"Col1 item {i + 1:02d} disposicao legal.")
+                + b") Tj ET"
+            )
+        for i in range(4):
+            y = 750 - i * 30
+            ops2.append(
+                b"BT /F1 10 Tf 320 "
+                + f"{y} Td (".encode("ascii")
+                + _escape_pdf_text(f"Col2 topo {i + 1:02d} antes figura.")
+                + b") Tj ET"
+            )
+        # Image in Column 2: x=[320..540] (w=220), y=[360..620] (h=260) -> ratio = 57200/500990 ~= 0.114
+        ops2.append(b"q 220 0 0 260 320 360 cm /ImFig Do Q")
+        for i in range(5):
+            y = 320 - i * 30
+            ops2.append(
+                b"BT /F1 10 Tf 320 "
+                + f"{y} Td (".encode("ascii")
+                + _escape_pdf_text(f"Col2 base {i + 1:02d} apos figura.")
+                + b") Tj ET"
+            )
+        s2 = DecodedStreamObject()
+        s2.set_data(b"\n".join(ops2))
+        p2[NameObject("/Contents")] = w2._add_object(s2)
+        buf2 = _io.BytesIO()
+        w2.write(buf2)
+
+        md2 = await pdf_to_markdown(
+            buf2.getvalue(), executor="thread", embed_images=True
+        )
+        assert "data:image/png;base64," in md2
+        assert (
+            md2.find("Col1 item 01")
+            < md2.find("Col1 item 16")
+            < md2.find("Col2 topo 04")
+            < md2.find("data:image/png;base64,")
+            < md2.find("Col2 base 01")
+        )
+
+    async def test_heavily_cropped_multicolumn_pdf_detects_gutter_in_mediabox_coords(
+        self,
+    ):
+        import io as _io
+
+        import pypdf
+        from pdf_fixtures import _escape_pdf_text, _make_helvetica_font
+        from pypdf.generic import (
+            ArrayObject,
+            DecodedStreamObject,
+            DictionaryObject,
+            FloatObject,
+            NameObject,
+        )
+
+        # MediaBox is 612x792, CropBox is [200, 100, 500, 700] (pa.width=300, pa.height=600).
+        # Content sits at MediaBox x in [210..490] with a gutter at x=345 (> 300 * 31 / 40 = 232.5!).
+        writer = pypdf.PdfWriter()
+        page = writer.add_blank_page(width=612, height=792)
+        page[NameObject("/CropBox")] = ArrayObject(
+            [FloatObject(200), FloatObject(100), FloatObject(500), FloatObject(700)]
+        )
+        page[NameObject("/Resources")] = DictionaryObject(
+            {
+                NameObject("/Font"): DictionaryObject(
+                    {NameObject("/F1"): writer._add_object(_make_helvetica_font())}
+                )
+            }
+        )
+        ops: list[bytes] = []
+        for i in range(14):
+            y = 660 - i * 35
+            ops.append(
+                b"BT /F1 8 Tf 210 "
+                + f"{y} Td (".encode("ascii")
+                + _escape_pdf_text(f"Esq {i + 1:02d} texto legal.")
+                + b") Tj ET"
+            )
+        for i in range(14):
+            y = 660 - i * 35
+            ops.append(
+                b"BT /F1 8 Tf 365 "
+                + f"{y} Td (".encode("ascii")
+                + _escape_pdf_text(f"Dir {i + 1:02d} outro texto.")
+                + b") Tj ET"
+            )
+        stream = DecodedStreamObject()
+        stream.set_data(b"\n".join(ops))
+        page[NameObject("/Contents")] = writer._add_object(stream)
+        buf = _io.BytesIO()
+        writer.write(buf)
+
+        md = await pdf_to_markdown(buf.getvalue(), executor="thread")
+        # All left-column lines must precede all right-column lines (gutter at x=345 detected!).
+        assert (
+            md.find("Esq 01")
+            < md.find("Esq 14")
+            < md.find("Dir 01")
+            < md.find("Dir 14")
+        )

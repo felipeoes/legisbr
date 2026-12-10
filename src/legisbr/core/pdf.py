@@ -468,6 +468,21 @@ def _analyze_page(
     )
 
 
+def _page_visual_size(
+    page: pdfium.PdfPage, fallback_w: float, fallback_h: float
+) -> tuple[float, float]:
+    """Return MediaBox visual ``(width, height)`` after applying page ``/Rotate``."""
+    mb = page.get_mediabox()
+    mx0, my0, mx1, my1 = mb
+    mw = abs(mx1 - mx0)
+    mh = abs(my1 - my0)
+    rot = page.get_rotation() % 360
+    vis_w, vis_h = (mh, mw) if rot in (90, 270) else (mw, mh)
+    if vis_w <= 0 or vis_h <= 0:
+        return fallback_w, fallback_h
+    return vis_w, vis_h
+
+
 def _populate_page_objects(
     page: pdfium.PdfPage,
     pa: _PageAnalysis,
@@ -477,13 +492,8 @@ def _populate_page_objects(
 ) -> _PageAnalysis:
     """Inspect PDFium page objects (images, invisible text, ruled paths) on an analyzed page."""
     mb = page.get_mediabox()
-    mx0, my0, mx1, my1 = mb
-    mw = abs(mx1 - mx0)
-    mh = abs(my1 - my0)
     rot = page.get_rotation() % 360
-    vis_w, vis_h = (mh, mw) if rot in (90, 270) else (mw, mh)
-    if vis_w <= 0 or vis_h <= 0:
-        vis_w, vis_h = pa.width, pa.height
+    vis_w, vis_h = _page_visual_size(page, pa.width, pa.height)
     page_area = vis_w * vis_h if vis_w > 0 and vis_h > 0 else 0.0
     if page_area <= 0:
         return pa
@@ -1026,34 +1036,66 @@ def _merge_same_baseline(lines: list[_LineBox]) -> list[_LineBox]:
     if not lines:
         return []
     ordered = sorted(lines, key=lambda ln: (ln.top, ln.x0))
-    merged: list[_LineBox] = [ordered[0]]
+    groups: list[list[_LineBox]] = [[ordered[0]]]
+    group_top = ordered[0].top
+    group_bottom = ordered[0].bottom
     for ln in ordered[1:]:
-        prev = merged[-1]
-        prev_h = max(6.0, prev.bottom - prev.top)
+        prev_h = max(6.0, group_bottom - group_top)
         ln_h = max(6.0, ln.bottom - ln.top)
         tol = min(prev_h, ln_h) * 0.45
-        prev_mid = (prev.top + prev.bottom) * 0.5
+        prev_mid = (group_top + group_bottom) * 0.5
         ln_mid = (ln.top + ln.bottom) * 0.5
         if abs(ln_mid - prev_mid) <= tol:
-            if ln.x0 < prev.x0:
-                left, right = ln, prev
-            else:
-                left, right = prev, ln
-            gap = right.x0 - left.x1
+            groups[-1].append(ln)
+            if ln.top < group_top:
+                group_top = ln.top
+            if ln.bottom > group_bottom:
+                group_bottom = ln.bottom
+        else:
+            groups.append([ln])
+            group_top = ln.top
+            group_bottom = ln.bottom
+
+    merged: list[_LineBox] = []
+    for group in groups:
+        if len(group) == 1:
+            merged.append(group[0])
+            continue
+        group.sort(key=lambda ln: ln.x0)
+        first = group[0]
+        parts: list[str] = [first.text]
+        prev_x1 = first.x1
+        min_x0 = first.x0
+        min_top = first.top
+        max_x1 = first.x1
+        max_bottom = first.bottom
+        for frag in group[1:]:
+            gap = frag.x0 - prev_x1
             sep = (
                 ""
-                if (gap <= 1.0 or right.text.startswith((",", ".", ";", ":", ")", "]")))
+                if (gap <= 1.0 or frag.text.startswith((",", ".", ";", ":", ")", "]")))
                 else " "
             )
-            merged[-1] = _LineBox(
-                x0=min(prev.x0, ln.x0),
-                top=min(prev.top, ln.top),
-                x1=max(prev.x1, ln.x1),
-                bottom=max(prev.bottom, ln.bottom),
-                text=f"{left.text}{sep}{right.text}",
+            parts.append(f"{sep}{frag.text}")
+            if frag.x1 > prev_x1:
+                prev_x1 = frag.x1
+            if frag.x0 < min_x0:
+                min_x0 = frag.x0
+            if frag.top < min_top:
+                min_top = frag.top
+            if frag.x1 > max_x1:
+                max_x1 = frag.x1
+            if frag.bottom > max_bottom:
+                max_bottom = frag.bottom
+        merged.append(
+            _LineBox(
+                x0=min_x0,
+                top=min_top,
+                x1=max_x1,
+                bottom=max_bottom,
+                text="".join(parts),
             )
-        else:
-            merged.append(ln)
+        )
     return merged
 
 
@@ -1908,16 +1950,26 @@ def _select_substantive_images(
     return keep
 
 
+@dataclass
+class _ImageBlock:
+    x0: float
+    top: float
+    x1: float
+    bottom: float
+    markdown: str
+
+
 def _encode_page_images(
     page: pdfium.PdfPage,
     pa: _PageAnalysis,
     selected_obj_indices: set[int],
-) -> list[tuple[float, str]]:
-    """Extract and base64-encode selected substantive images with their top Y-coord."""
+) -> list[_ImageBlock]:
+    """Extract and base64-encode selected substantive images with visual bounding boxes."""
     if not selected_obj_indices:
         return []
+    vis_w, vis_h = _page_visual_size(page, pa.width, pa.height)
     info_by_idx = {im.obj_index: im for im in pa.images}
-    encoded: list[tuple[float, str]] = []
+    encoded: list[_ImageBlock] = []
     cur_idx = 0
     for obj in page.get_objects(filter=[pdfium_c.FPDF_PAGEOBJ_IMAGE], max_depth=4):
         idx = cur_idx
@@ -1927,13 +1979,24 @@ def _encode_page_images(
         im = info_by_idx.get(idx)
         if im is None:
             continue
+        x0 = im.nbbox[0] * vis_w
+        x1 = im.nbbox[2] * vis_w
+        bottom = max(im.top, im.nbbox[3] * vis_h)
         try:
             if im.is_jpeg:
                 raw_bytes = bytes(obj.get_data(decode_simple=False))
                 if len(raw_bytes) < 100:
                     continue
                 b64 = base64.b64encode(raw_bytes).decode("ascii")
-                encoded.append((im.top, f"![image](data:image/jpeg;base64,{b64})"))
+                encoded.append(
+                    _ImageBlock(
+                        x0=x0,
+                        top=im.top,
+                        x1=x1,
+                        bottom=bottom,
+                        markdown=f"![image](data:image/jpeg;base64,{b64})",
+                    )
+                )
             else:
                 px_w, px_h = obj.get_px_size()
                 if px_w <= 0 or px_h <= 0 or px_w * px_h > _MAX_RENDER_PIXELS:
@@ -1959,7 +2022,15 @@ def _encode_page_images(
                 if len(png_bytes) < 100:
                     continue
                 b64 = base64.b64encode(png_bytes).decode("ascii")
-                encoded.append((im.top, f"![image](data:image/png;base64,{b64})"))
+                encoded.append(
+                    _ImageBlock(
+                        x0=x0,
+                        top=im.top,
+                        x1=x1,
+                        bottom=bottom,
+                        markdown=f"![image](data:image/png;base64,{b64})",
+                    )
+                )
         except Exception:
             logger.debug(
                 "Skipping non-decodable PDF image on page %d",
@@ -1972,44 +2043,16 @@ def _encode_page_images(
 # ---------------------------------------------------------------------------
 # Page assembly (Y-ordered lines + in-place tables + in-place images)
 # ---------------------------------------------------------------------------
-def _assemble_page_markdown(
-    page: pdfium.PdfPage,
-    pa: _PageAnalysis,
-    tables: list[_TableBlock],
-    images_md: list[tuple[float, str]],
+def _interleave_lines_and_anchors(
+    lines: list[_LineBox], anchors: list[tuple[float, str]]
 ) -> str:
-    """Assemble clean reading-order Markdown for one page with in-place tables and images."""
-    raw_lines = _extract_visual_lines(page)
-    lines = _sort_and_merge_lines(raw_lines, pa.width, pa.height)
-
-    if tables:
-        filtered: list[_LineBox] = []
-        for ln in lines:
-            cx = (ln.x0 + ln.x1) * 0.5
-            cy = (ln.top + ln.bottom) * 0.5
-            in_table = any(
-                (t.x0 - 2.0) <= cx <= (t.x1 + 2.0)
-                and (t.top - 2.0) <= cy <= (t.bottom + 2.0)
-                for t in tables
-            )
-            if not in_table:
-                filtered.append(ln)
-        lines = filtered
-
-    if not tables and not images_md:
+    if not anchors:
         return _join_lines_to_paragraphs(lines)
-
-    anchors: list[tuple[float, str]] = []
-    for t in tables:
-        anchors.append((t.top, t.markdown))
-    for y_top, img_md in images_md:
-        anchors.append((y_top, img_md))
-    anchors.sort(key=lambda item: item[0])
-
+    anchors_sorted = sorted(anchors, key=itemgetter(0))
     chunks: list[str] = []
     line_idx = 0
     n_lines = len(lines)
-    for anchor_y, block_md in anchors:
+    for anchor_y, block_md in anchors_sorted:
         seg: list[_LineBox] = []
         while line_idx < n_lines and lines[line_idx].top < anchor_y:
             seg.append(lines[line_idx])
@@ -2024,6 +2067,110 @@ def _assemble_page_markdown(
         if txt:
             chunks.append(txt)
     return "\n\n".join(chunks)
+
+
+def _assemble_page_markdown(
+    page: pdfium.PdfPage,
+    pa: _PageAnalysis,
+    tables: list[_TableBlock],
+    images_md: list[_ImageBlock],
+) -> str:
+    """Assemble clean reading-order Markdown for one page with in-place tables and images."""
+    vis_w, vis_h = _page_visual_size(page, pa.width, pa.height)
+    raw_lines = _extract_visual_lines(page)
+
+    if not tables and not images_md:
+        return _join_lines_to_paragraphs(_sort_and_merge_lines(raw_lines, vis_w, vis_h))
+
+    def _filter_table_lines(lines_in: list[_LineBox]) -> list[_LineBox]:
+        if not tables:
+            return lines_in
+        filtered: list[_LineBox] = []
+        for ln in lines_in:
+            cx = (ln.x0 + ln.x1) * 0.5
+            cy = (ln.top + ln.bottom) * 0.5
+            in_table = any(
+                (t.x0 - 2.0) <= cx <= (t.x1 + 2.0)
+                and (t.top - 2.0) <= cy <= (t.bottom + 2.0)
+                for t in tables
+            )
+            if not in_table:
+                filtered.append(ln)
+        return filtered
+
+    cuts = _detect_vertical_columns(raw_lines, vis_w, vis_h)
+    if cuts:
+        top_band = vis_h * 0.12
+        bot_band = vis_h * 0.88
+        header_lines: list[_LineBox] = []
+        footer_lines: list[_LineBox] = []
+        col_lines: list[list[_LineBox]] = [[] for _ in range(len(cuts) + 1)]
+        for ln in raw_lines:
+            crosses_any = any(ln.x0 < c - 4.0 and ln.x1 > c + 4.0 for c in cuts)
+            if crosses_any and ln.top <= top_band:
+                header_lines.append(ln)
+            elif crosses_any and ln.bottom >= bot_band:
+                footer_lines.append(ln)
+            else:
+                cx = (ln.x0 + ln.x1) * 0.5
+                col_idx = 0
+                for c in cuts:
+                    if cx >= c:
+                        col_idx += 1
+                col_lines[col_idx].append(ln)
+
+        header_lines = _filter_table_lines(_merge_same_baseline(header_lines))
+        footer_lines = _filter_table_lines(_merge_same_baseline(footer_lines))
+        col_lines = [_filter_table_lines(_merge_same_baseline(c)) for c in col_lines]
+
+        header_anchors: list[tuple[float, str]] = []
+        footer_anchors: list[tuple[float, str]] = []
+        col_anchors: list[list[tuple[float, str]]] = [[] for _ in range(len(cuts) + 1)]
+        all_blocks: Sequence[_TableBlock | _ImageBlock] = (*tables, *images_md)
+        for blk in all_blocks:
+            crosses_any = any(blk.x0 < c - 4.0 and blk.x1 > c + 4.0 for c in cuts)
+            if crosses_any and blk.top <= top_band:
+                header_anchors.append((blk.top, blk.markdown))
+            elif crosses_any and blk.bottom >= bot_band:
+                footer_anchors.append((blk.top, blk.markdown))
+            elif crosses_any:
+                col_tops = [c[0].top for c in col_lines if c]
+                col_bots = [c[-1].bottom for c in col_lines if c]
+                if col_tops and blk.bottom <= min(col_tops) + 4.0:
+                    header_anchors.append((blk.top, blk.markdown))
+                elif col_bots and blk.top >= max(col_bots) - 4.0:
+                    footer_anchors.append((blk.top, blk.markdown))
+                else:
+                    col_idx = 0
+                    for c in cuts:
+                        if blk.x0 >= c:
+                            col_idx += 1
+                    col_anchors[col_idx].append((blk.top, blk.markdown))
+            else:
+                cx = (blk.x0 + blk.x1) * 0.5
+                col_idx = 0
+                for c in cuts:
+                    if cx >= c:
+                        col_idx += 1
+                col_anchors[col_idx].append((blk.top, blk.markdown))
+
+        section_chunks: list[str] = []
+        for bucket_lines, bucket_anchors in [
+            (header_lines, header_anchors),
+            *zip(col_lines, col_anchors),
+            (footer_lines, footer_anchors),
+        ]:
+            sec = _interleave_lines_and_anchors(bucket_lines, bucket_anchors)
+            if sec:
+                section_chunks.append(sec)
+        return "\n\n".join(section_chunks)
+
+    lines = _filter_table_lines(_merge_same_baseline(raw_lines))
+    anchors: list[tuple[float, str]] = [
+        *((t.top, t.markdown) for t in tables),
+        *((img.top, img.markdown) for img in images_md),
+    ]
+    return _interleave_lines_and_anchors(lines, anchors)
 
 
 def _digital_pdf(
@@ -2171,9 +2318,27 @@ def _extract_pdf_core_locked(
             ).strip()
             return _valid_markdown(check, min_length=minimum)[0]
 
+        # Pre-identify per-page missing-ToUnicode/CMap-corrupted pages before the
+        # document-wide readability gate so localized bad pages (e.g. RN id=56 pp.20-31)
+        # route to selective per-page OCR instead of forcing full-document OCR.
+        cmap_bad_pages = {
+            pa.page_index for pa in analyses if _page_has_cmap_gibberish(pa.text_raw)
+        }
+
         # Early exit for unreadable or full-scan PDFs BEFORE digital table/image work.
         if check_readable:
-            doc_readable = readable_text(plain_full, strict_ocr_layer=scanned)
+            if len(cmap_bad_pages) == page_count:
+                return _ExtractionResult(markdown=None)
+            readable_sample = (
+                "\n\n".join(
+                    pa.text_raw
+                    for pa in analyses
+                    if pa.page_index not in cmap_bad_pages
+                )
+                if cmap_bad_pages
+                else plain_full
+            )
+            doc_readable = readable_text(readable_sample, strict_ocr_layer=scanned)
             if not doc_readable:
                 return _ExtractionResult(markdown=None)
 
@@ -2218,7 +2383,7 @@ def _extract_pdf_core_locked(
         for pa in analyses:
             if pa.bpp1_unocrd_coverage >= 0.25:
                 bad_pages.append(pa.page_index)
-            elif _page_has_cmap_gibberish(pa.text_raw):
+            elif pa.page_index in cmap_bad_pages:
                 bad_pages.append(pa.page_index)
             elif pa.img_coverage >= 0.80 and (
                 pa.text_len < 50 or (pa.text_len < 180 and pa.invis_text_ratio == 0.0)

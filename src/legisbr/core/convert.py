@@ -62,6 +62,7 @@ _DISCLAIMER_RE = re.compile(
     re.IGNORECASE,
 )
 _BOILERPLATE_TAGS = frozenset({"p", "span", "div"})
+_BOILERPLATE_OPERATIVE_RE = re.compile(r"\b(?:art\.?|artigo)\s*\d", re.IGNORECASE)
 _CLEAN_NORM_EMPTY_TAGS = ["h1", "h2", "h3", "h4", "h5", "h6", "div", "span", "b"]
 _CLEAN_NORM_EMPTY_TAGS_SET = frozenset(_CLEAN_NORM_EMPTY_TAGS)
 _MAIN_STRING_TYPES = Tag.MAIN_CONTENT_STRING_TYPES
@@ -335,26 +336,38 @@ def _strip_boilerplate(
     matching_nodes = [node for node in soup.strings if "substitui" in node.lower()]
     if not matching_nodes:
         return
-    candidates: list[Tag] = []
+    candidates_with_depth: list[tuple[int, int, Tag]] = []
     seen: set[int] = set()
+    order = 0
     for node in matching_nodes:
         ancestors: list[Tag] = []
         cur = node.parent
         while cur is not None and cur is not soup:
-            if isinstance(cur, Tag) and cur.name in _BOILERPLATE_TAGS:
+            if isinstance(cur, Tag):
                 ancestors.append(cur)
             cur = cur.parent
-        # Check outermost first so outer containers decompose before inner ones.
-        for ancestor in reversed(ancestors):
-            key = id(ancestor)
-            if key not in seen:
-                seen.add(key)
-                candidates.append(ancestor)
-    for tag in candidates:
+        total_depth = len(ancestors)
+        # Collect innermost-first so inner disclaimer tags decompose before any
+        # enclosing norm container is checked.
+        for idx, ancestor in enumerate(ancestors):
+            if ancestor.name in _BOILERPLATE_TAGS:
+                key = id(ancestor)
+                if key not in seen:
+                    seen.add(key)
+                    candidates_with_depth.append((total_depth - idx, order, ancestor))
+                    order += 1
+    candidates_with_depth.sort(key=lambda item: (-item[0], item[1]))
+    for _, _, tag in candidates_with_depth:
         if tag.decomposed:
             continue
         txt = _bounded_text(tag, 300)
-        if txt is not None and _DISCLAIMER_RE.search(txt):
+        if txt is None:
+            continue
+        if _OPERATIVE_CLAUSE_START_RE.match(txt) or _BOILERPLATE_OPERATIVE_RE.search(
+            txt
+        ):
+            continue
+        if _DISCLAIMER_RE.search(txt):
             tag.decompose()
 
 
@@ -719,6 +732,66 @@ async def html_to_markdown(
     )
 
 
+_MAX_DOCX_ENTRIES = 2048
+_MAX_DOCX_UNCOMPRESSED_BYTES = 64 * 1024 * 1024
+
+
+def _validate_docx_archive(
+    data: bytes,
+    *,
+    max_entries: int | None = None,
+    max_uncompressed_bytes: int | None = None,
+) -> None:
+    """Reject oversized, zip-bomb, or corrupt DOCX archives before mammoth reads them."""
+    entry_limit = _MAX_DOCX_ENTRIES if max_entries is None else max_entries
+    byte_limit = (
+        _MAX_DOCX_UNCOMPRESSED_BYTES
+        if max_uncompressed_bytes is None
+        else max_uncompressed_bytes
+    )
+    try:
+        with zipfile.ZipFile(io.BytesIO(data), "r") as archive:
+            infos = archive.infolist()
+            if len(infos) > entry_limit:
+                raise ValueError(
+                    f"DOCX archive exceeds maximum entry count ({len(infos)} > {entry_limit})"
+                )
+            declared_total = sum(max(0, info.file_size) for info in infos)
+            if declared_total > byte_limit:
+                raise ValueError(
+                    f"DOCX archive uncompressed size ({declared_total} bytes) exceeds limit ({byte_limit} bytes)"
+                )
+            total_read = 0
+            for info in infos:
+                if info.is_dir():
+                    continue
+                with archive.open(info, "r") as fp:
+                    while chunk := fp.read(65_536):
+                        total_read += len(chunk)
+                        if total_read > byte_limit:
+                            raise ValueError(
+                                f"DOCX archive decompressed size exceeds limit ({byte_limit} bytes)"
+                            )
+    except ValueError:
+        raise
+    except (
+        zipfile.BadZipFile,
+        zipfile.LargeZipFile,
+        RuntimeError,
+        NotImplementedError,
+        EOFError,
+        zlib.error,
+    ) as exc:
+        raise ValueError(f"Invalid or corrupt DOCX archive: {exc}") from exc
+
+
+def _docx_to_html_sync(data: bytes) -> str:
+    import mammoth
+
+    _validate_docx_archive(data)
+    return mammoth.convert_to_html(io.BytesIO(data)).value
+
+
 async def bytes_to_markdown(
     data: bytes,
     content_type: str,
@@ -753,10 +826,8 @@ async def bytes_to_markdown(
     image_cache = getattr(http, "image_cache", None)
     sniffed = sniff_extension(data)
     if sniffed == ".docx":
-        import mammoth
-
-        result = await asyncio.to_thread(mammoth.convert_to_html, io.BytesIO(data))
-        return await html_to_markdown(result.value, url, fetch_image, cache=image_cache)
+        html = await asyncio.to_thread(_docx_to_html_sync, data)
+        return await html_to_markdown(html, url, fetch_image, cache=image_cache)
     if sniffed == ".doc":
         # OLE2 binary Word 97 (.doc) is opt-in via doc_bytes_to_markdown(); fail explicitly here.
         raise ValueError(f"Legacy Word/Office (OLE2) file is not supported: {url}")
@@ -796,6 +867,60 @@ def _strip_word_fields(text: str) -> str:
         elif not stack or all(stack):
             out.append(ch)
     return "".join(out)
+
+
+def _infer_row1_ttp(parts: list[str], pos: int, first_empty: int, last_idx: int) -> int:
+    """Resolve Row-1 TTP index when Row 1 has empty cells (trailing or middle)."""
+    if first_empty + 1 < last_idx and parts[first_empty + 1] == "":
+        run_end = first_empty + 1
+        while run_end < last_idx and parts[run_end] == "":
+            run_end += 1
+        if run_end >= last_idx or "\n" in parts[run_end]:
+            return run_end - 1
+        next_empty = -1
+        scan_limit = min(last_idx, run_end + 64)
+        for j in range(run_end, scan_limit):
+            if parts[j] == "":
+                next_empty = j
+                break
+            if "\n" in parts[j]:
+                break
+        if next_empty != -1:
+            next_run_end = next_empty + 1
+            while next_run_end < last_idx and parts[next_run_end] == "":
+                next_run_end += 1
+            for cand_next in range(next_empty, next_run_end):
+                total = pos + cand_next - 1
+                if total % 2 == 0:
+                    cand_ttp = total // 2
+                    if first_empty <= cand_ttp < run_end:
+                        return cand_ttp
+        return first_empty
+
+    c0 = first_empty - pos
+    if c0 >= 2:
+        r2_ttp = first_empty + 1 + c0
+        if r2_ttp < last_idx and parts[r2_ttp] == "":
+            return first_empty
+    scan_limit = min(last_idx, pos + 64)
+    for j in range(first_empty + 1, scan_limit):
+        if "\n" in parts[j]:
+            break
+        if parts[j] == "":
+            cand_cols = j - pos
+            r2_start = j + 1
+            r2_ttp = r2_start + cand_cols
+            if (
+                cand_cols >= 2
+                and r2_ttp < last_idx
+                and parts[r2_ttp] == ""
+                and all(
+                    parts[m] != "" and "\n" not in parts[m]
+                    for m in range(r2_start, r2_ttp)
+                )
+            ):
+                return j
+    return first_empty
 
 
 def _doc_reconstruct_tables(text: str) -> str:
@@ -861,6 +986,8 @@ def _doc_reconstruct_tables(text: str) -> str:
                 if parts[j] == "":
                     ttp_idx = j
                     break
+            if ttp_idx != -1 and not table_rows:
+                ttp_idx = _infer_row1_ttp(parts, pos, ttp_idx, last_idx)
             if ttp_idx != -1:
                 candidate = [first, *parts[pos + 1 : ttp_idx]]
                 # Guard against a stray \x07 in prose bridging across blank lines or
@@ -893,7 +1020,7 @@ def _doc_reconstruct_tables(text: str) -> str:
             pos = last_idx + 1
             break
 
-        if not table_rows:
+        if not table_rows or len(row) > expected_cols:
             expected_cols = len(row)
         table_rows.append(row)
         pos = next_pos
@@ -1206,9 +1333,10 @@ def doc_bytes_to_markdown(data: bytes) -> str:
 
     text = _strip_word_fields("".join(parts))
     text = text.replace("\r\n", "\n").replace("\r", "\n")
-    text = text.replace("\x0b", "\n").replace("\x0c", "\n\n").replace("\x1e", "-")
+    text = text.replace("\x0c", "\n\n").replace("\x1e", "-")
     text = _DOC_CONTROL_RE.sub("", text)
     text = _doc_reconstruct_tables(text)
+    text = text.replace("\x0b", "\n")
     text = "\n".join(line.rstrip() for line in text.split("\n"))
     text = _DOC_MULTI_BLANK_RE.sub("\n\n", text)
     return clean_markdown(text)

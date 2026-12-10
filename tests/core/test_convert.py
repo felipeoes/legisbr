@@ -666,3 +666,223 @@ async def test_bytes_to_markdown_bounds_html_image_fetches_with_max_bytes():
     http.request.assert_awaited_once_with(
         "https://example.org/img.png", max_bytes=DEFAULT_MAX_IMAGE_BYTES
     )
+
+
+def test_strip_boilerplate_preserves_short_norms_inside_div_containers():
+    from bs4 import BeautifulSoup
+
+    from legisbr.core.convert import clean_norm_soup
+
+    # 1. Short (<300 char) norm with Art. 1º wrapped in a <div> alongside a disclaimer <p>.
+    short_with_art = (
+        '<html><body><div class="norm-body">'
+        "<p>LEI Nº 123/2024. Art. 1º Fica revogada a Lei nº 100/2020. "
+        "Art. 2º Esta Lei entra em vigor na data de sua publicação.</p>"
+        "<p>Este texto não substitui o publicado no Diário Oficial do Estado.</p>"
+        "</div></body></html>"
+    )
+    soup1 = clean_norm_soup(BeautifulSoup(short_with_art, "lxml"))
+    text1 = soup1.get_text(" ", strip=True)
+    assert "LEI Nº 123/2024" in text1
+    assert "Art. 1º Fica revogada" in text1
+    assert "não substitui" not in text1
+
+    # 2. Short (<300 char) norm WITHOUT Art. (e.g. exoneration decree) inside a <div> + disclaimer <p>.
+    short_no_art = (
+        '<div class="norm-body">'
+        "<p>DECRETO Nº 50/2024. Exonera Fulano de Tal do cargo de Diretor.</p>"
+        "<p>Este texto não substitui o publicado no DOE.</p>"
+        "</div>"
+    )
+    soup2 = clean_norm_soup(BeautifulSoup(short_no_art, "lxml"))
+    text2 = soup2.get_text(" ", strip=True)
+    assert "Exonera Fulano de Tal" in text2
+    assert "não substitui" not in text2
+
+    # 3. Short norm with unwrapped disclaimer text node inside <div> must NOT destroy operative text.
+    unwrapped = (
+        '<div class="norm-body">'
+        "Art. 1º Fica revogada a Portaria nº 9/2021.<br/>"
+        "Este texto não substitui o publicado no Diário Oficial."
+        "</div>"
+    )
+    soup3 = clean_norm_soup(BeautifulSoup(unwrapped, "lxml"))
+    assert "Art. 1º Fica revogada" in soup3.get_text(" ", strip=True)
+
+    # 4. Standalone disclaimer container without operative text is still removed.
+    standalone = (
+        "<div>"
+        "<p>Art. 1º Norma preservada.</p>"
+        '<div class="rodape"><span>Este texto não substitui</span><span> o publicado.</span></div>'
+        "</div>"
+    )
+    soup4 = clean_norm_soup(BeautifulSoup(standalone, "lxml"))
+    text4 = soup4.get_text(" ", strip=True)
+    assert "Art. 1º Norma preservada." in text4
+    assert "não substitui" not in text4
+
+
+async def test_bytes_to_markdown_blocks_docx_zip_bombs_and_forged_headers(monkeypatch):
+    import io
+    import tracemalloc
+    import zipfile
+
+    import legisbr.core.convert as convert_mod
+
+    def _make_docx_zip(
+        document_body: str,
+        *,
+        extra_files: dict[str, bytes] | None = None,
+        compression: int = zipfile.ZIP_DEFLATED,
+    ) -> bytes:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=compression) as zf:
+            zf.writestr(
+                "[Content_Types].xml",
+                '<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                '<Default Extension="xml" ContentType="application/xml"/>'
+                '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>',
+            )
+            zf.writestr(
+                "_rels/.rels",
+                '<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>',
+            )
+            zf.writestr(
+                "word/document.xml",
+                '<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                f"<w:body><w:p><w:r><w:t>{document_body}</w:t></w:r></w:p></w:body></w:document>",
+            )
+            for name, payload in (extra_files or {}).items():
+                zf.writestr(name, payload)
+        return buf.getvalue()
+
+    # 1. Declared uncompressed size exceeding default 64 MiB limit is rejected with tiny RAM.
+    bomb_70m = _make_docx_zip(
+        "A" * 100, extra_files={"word/media/pad.bin": b"\x00" * (70 * 1024 * 1024)}
+    )
+    assert len(bomb_70m) < 200_000
+    tracemalloc.start()
+    try:
+        with pytest.raises(ValueError, match="uncompressed size"):
+            await bytes_to_markdown(
+                bomb_70m,
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                "https://example.org/bomb.docx",
+                None,  # type: ignore[arg-type]
+            )
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 8 * 1024 * 1024
+
+    # 2. Forged ZIP header claiming small file_size while deflate stream is 2 MiB is rejected
+    #    before mammoth runs (either by the cumulative read cap or BadZipFile CRC check).
+    monkeypatch.setattr(convert_mod, "_MAX_DOCX_UNCOMPRESSED_BYTES", 512 * 1024)
+    forged_raw = bytearray(
+        _make_docx_zip(
+            "Art. 1o", extra_files={"word/media/bomb.bin": b"\x00" * (2 * 1024 * 1024)}
+        )
+    )
+    name_bytes = b"word/media/bomb.bin"
+    lfh_name_pos = forged_raw.find(name_bytes)
+    assert lfh_name_pos > 30
+    lfh_pos = lfh_name_pos - 30
+    assert forged_raw[lfh_pos : lfh_pos + 4] == b"PK\x03\x04"
+    struct.pack_into("<I", forged_raw, lfh_pos + 22, 16)
+    cdh_name_pos = forged_raw.find(name_bytes, lfh_name_pos + len(name_bytes))
+    assert cdh_name_pos > 46
+    cdh_pos = cdh_name_pos - 46
+    assert forged_raw[cdh_pos : cdh_pos + 4] == b"PK\x01\x02"
+    struct.pack_into("<I", forged_raw, cdh_pos + 24, 16)
+
+    with pytest.raises(
+        ValueError, match=r"decompressed size exceeds limit|Invalid or corrupt DOCX"
+    ):
+        await bytes_to_markdown(
+            bytes(forged_raw),
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "https://example.org/forged.docx",
+            None,  # type: ignore[arg-type]
+        )
+
+    # 3. Direct cumulative decompressed-read cap enforcement (independent of stdlib ZipExtFile).
+    class _LyingZipFile:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def infolist(self):
+            info = zipfile.ZipInfo("word/document.xml")
+            info.file_size = 16  # Lies about uncompressed size
+            return [info]
+
+        def open(self, info, mode="r"):
+            return io.BytesIO(b"A" * (1024 * 1024))  # Actually streams 1 MiB
+
+    with monkeypatch.context() as mp:
+        mp.setattr(convert_mod.zipfile, "ZipFile", _LyingZipFile)
+        with pytest.raises(ValueError, match="decompressed size exceeds limit"):
+            convert_mod._validate_docx_archive(
+                b"PK\x03\x04fake", max_uncompressed_bytes=128 * 1024
+            )
+
+    # 4. Excessive entry count is rejected before decompression.
+    monkeypatch.setattr(convert_mod, "_MAX_DOCX_ENTRIES", 5)
+    many_entries = _make_docx_zip(
+        "Art. 1o", extra_files={f"word/extra_{i}.xml": b"<x/>" for i in range(6)}
+    )
+    with pytest.raises(ValueError, match="entry count"):
+        await bytes_to_markdown(
+            many_entries,
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "https://example.org/many.docx",
+            None,  # type: ignore[arg-type]
+        )
+
+
+def test_doc_bytes_to_markdown_soft_break_col1_empty_row1_and_merged_title_row():
+    # 1. Shift+Enter (\x0b) inside Column 1 stays in the cell instead of splitting the table,
+    #    while prose \x0b outside tables still turns into a newline.
+    col1_soft_break = (
+        "Art. 1º Linha A\x0bLinha B.\r"
+        "Cargo\x07Valor\x07\x07"
+        "Analista\x0bNível I\x07R$ 5.000,00\x07\x07"
+    )
+    md1 = doc_bytes_to_markdown(_simple_word_doc([(col1_soft_break, False)]))
+    assert "Art. 1º Linha A\nLinha B." in md1
+    assert "| Cargo | Valor |\n| --- | --- |\n| Analista Nível I | R$ 5.000,00 |" in md1
+
+    # 2. Empty trailing cell on Row 1 does not shift Row 2 columns right.
+    row1_trailing_empty = "Col1\x07Col2\x07\x07\x07A\x07B\x07C\x07\x07"
+    md2 = doc_bytes_to_markdown(_simple_word_doc([(row1_trailing_empty, True)]))
+    assert "| Col1 | Col2 |  |\n| --- | --- | --- |\n| A | B | C |" in md2
+
+    # 3. Empty middle cell on Row 1 keeps Row 1 aligned with Row 2.
+    row1_middle_empty = "Grupo\x07\x07Total\x07\x07Sul\x07A\x07100\x07\x07"
+    md3 = doc_bytes_to_markdown(_simple_word_doc([(row1_middle_empty, True)]))
+    assert "| Grupo |  | Total |\n| --- | --- | --- |\n| Sul | A | 100 |" in md3
+
+    # 4. Merged 1-cell title row allows expected_cols to grow so later empty middle cells stay aligned.
+    merged_title = "TABELA I\x07\x07Col1\x07Col2\x07Col3\x07\x07A\x07\x07C\x07\x07"
+    md4 = doc_bytes_to_markdown(_simple_word_doc([(merged_title, True)]))
+    assert (
+        "| TABELA I |  |  |\n| --- | --- | --- |\n| Col1 | Col2 | Col3 |\n| A |  | C |"
+    ) in md4
+
+
+def test_clean_md_tag_and_clean_markdown_strip_whitespace_padded_fences():
+    from legisbr.core._markdown import clean_markdown_core, clean_md_tag
+    from legisbr.core.convert import clean_markdown
+
+    padded_md = "\n  ```markdown\nArt. 1º Norma estadual.\n```\n  "
+    padded_short = "\n```md\nArt. 2º Disposição final.\n```\n"
+    assert clean_md_tag(padded_md) == "Art. 1º Norma estadual."
+    assert clean_markdown_core(padded_md) == "Art. 1º Norma estadual."
+    assert clean_markdown(padded_short) == "Art. 2º Disposição final."

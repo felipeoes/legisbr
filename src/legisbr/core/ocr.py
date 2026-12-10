@@ -40,7 +40,21 @@ usage_scope: ContextVar[str] = ContextVar("ocr_usage_scope", default="global")
 _INSTALL_HINT = (
     'Install OCR support with: uv add "legisbr[ocr]" (or: pip install "legisbr[ocr]")'
 )
-_PNG_COMPATIBLE_MODES = frozenset({"1", "L", "LA", "RGB", "RGBA"})
+_SUPPORTED_IMAGE_MIMES = frozenset(
+    {
+        "image/png",
+        "image/jpeg",
+        "image/gif",
+        "image/webp",
+        "image/bmp",
+        "image/tiff",
+    }
+)
+_PASSTHROUGH_IMAGE_MIMES = frozenset(
+    {"image/png", "image/jpeg", "image/gif", "image/webp"}
+)
+_MAX_IMAGE_FRAMES = 100
+_IMAGE_JPEG_QUALITY = 85
 _RETRYABLE_STATUS_CODES = frozenset({408, 429})
 _NON_RETRYABLE_EXC_NAMES = (
     "ModelRequestRejectedError",
@@ -255,60 +269,136 @@ class OCR:
         }
 
     @staticmethod
-    def _transcode_to_png(data: bytes) -> list[bytes]:
+    def _to_rgb_for_jpeg(img: Any) -> Any:
+        from PIL import Image
+
+        if img.mode in ("RGB", "L"):
+            return img
+        if img.mode in ("RGBA", "LA") or (
+            img.mode == "P" and "transparency" in img.info
+        ):
+            rgba = img.convert("RGBA")
+            try:
+                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                bg.paste(rgba, mask=rgba.getchannel("A"))
+                return bg
+            finally:
+                rgba.close()
+        return img.convert("RGB")
+
+    @classmethod
+    def _encode_frame_jpeg(cls, frame: Any) -> bytes:
+        from PIL import Image
+
+        w, h = frame.size
+        if w <= 0 or h <= 0 or w * h > _pdf._MAX_RENDER_PIXELS:
+            raise ValueError(
+                f"Image frame dimensions ({w}x{h}) exceed pixel limit ({_pdf._MAX_RENDER_PIXELS})"
+            )
+        max_edge = _pdf._MAX_OCR_LONGEST_EDGE
+        rgb = cls._to_rgb_for_jpeg(frame)
+        resized = None
+        try:
+            target = rgb
+            if max(w, h) > max_edge:
+                scale = max_edge / max(w, h)
+                new_w = max(1, round(w * scale))
+                new_h = max(1, round(h * scale))
+                resized = rgb.resize((new_w, new_h), Image.Resampling.LANCZOS)
+                target = resized
+            buf = io.BytesIO()
+            target.save(buf, format="JPEG", quality=_IMAGE_JPEG_QUALITY)
+            return buf.getvalue()
+        finally:
+            if resized is not None:
+                resized.close()
+            if rgb is not frame:
+                rgb.close()
+
+    @classmethod
+    def _prepare_image_bytes(cls, data: bytes) -> list[tuple[bytes, str]]:
         from PIL import Image, ImageSequence
 
-        frames: list[bytes] = []
+        mime = _detect_image_mime(data)
+        if mime not in _SUPPORTED_IMAGE_MIMES:
+            raise ValueError(
+                f"Unsupported or unrecognized image format: {mime or 'unknown'}"
+            )
         with Image.open(io.BytesIO(data)) as img:
-            for frame in ImageSequence.Iterator(img):
-                converted = (
-                    frame
-                    if frame.mode in _PNG_COMPATIBLE_MODES
-                    else frame.convert("RGB")
+            n_frames = getattr(img, "n_frames", 1)
+            if n_frames > _MAX_IMAGE_FRAMES:
+                raise ValueError(
+                    f"Image frame count ({n_frames}) exceeds limit ({_MAX_IMAGE_FRAMES})"
                 )
-                try:
-                    buf = io.BytesIO()
-                    converted.save(buf, format="PNG")
-                    frames.append(buf.getvalue())
-                finally:
-                    if converted is not frame:
-                        converted.close()
-        return frames
+            w, h = img.size
+            if w <= 0 or h <= 0 or w * h > _pdf._MAX_RENDER_PIXELS:
+                raise ValueError(
+                    f"Image dimensions ({w}x{h}) exceed pixel limit ({_pdf._MAX_RENDER_PIXELS})"
+                )
+            if (
+                mime in _PASSTHROUGH_IMAGE_MIMES
+                and n_frames <= 1
+                and max(w, h) <= _pdf._MAX_OCR_LONGEST_EDGE
+            ):
+                return [(data, mime)]
+            frames: list[tuple[bytes, str]] = []
+            for idx, frame in enumerate(ImageSequence.Iterator(img)):
+                if idx >= _MAX_IMAGE_FRAMES:
+                    raise ValueError(
+                        f"Image frame count exceeds limit ({_MAX_IMAGE_FRAMES})"
+                    )
+                frames.append((cls._encode_frame_jpeg(frame), "image/jpeg"))
+            return frames
 
     async def _prepare_image_parts(self, raw: bytes) -> list[BinaryContent]:
-        mime = _detect_image_mime(raw)
-        if mime in {"image/png", "image/jpeg", "image/gif", "image/webp"}:
-            return [self._binary_content(data=raw, media_type=mime)]
-        if mime in {"image/bmp", "image/tiff"}:
-            png_frames = await asyncio.to_thread(self._transcode_to_png, raw)
-            return [
-                self._binary_content(data=png_bytes, media_type="image/png")
-                for png_bytes in png_frames
-            ]
-        raise ValueError(
-            f"Unsupported or unrecognized image format: {mime or 'unknown'}"
-        )
+        async with self._render_sem:
+            prepared = await asyncio.to_thread(self._prepare_image_bytes, raw)
+        return [
+            self._binary_content(data=img_bytes, media_type=media_type)
+            for img_bytes, media_type in prepared
+        ]
 
     async def images(self, pngs: Sequence[bytes]) -> str:
         self._active_docs += 1
+        pending: list[BinaryContent] = []
         try:
-            all_parts: list[BinaryContent] = []
-            for raw in pngs:
-                all_parts.extend(await self._prepare_image_parts(raw))
-            if not all_parts:
-                return ""
             doc_sem = self._doc_semaphore()
-
-            async def run_batch(batch_parts: list[BinaryContent]) -> str:
-                async with doc_sem:
-                    async with self.sem:
-                        return await self._run(batch_parts)
-
             tasks: list[asyncio.Task[str]] = []
+
             async with asyncio.TaskGroup() as group:
-                for offset in range(0, len(all_parts), self.batch_size):
-                    batch_parts = all_parts[offset : offset + self.batch_size]
-                    tasks.append(group.create_task(run_batch(batch_parts)))
+
+                async def dispatch(batch_parts: list[BinaryContent]) -> None:
+                    await doc_sem.__aenter__()
+                    try:
+
+                        async def run_batch() -> str:
+                            try:
+                                async with self.sem:
+                                    return await self._run(batch_parts)
+                            finally:
+                                batch_parts.clear()
+                                await doc_sem.__aexit__(None, None, None)
+
+                        tasks.append(group.create_task(run_batch()))
+                    except BaseException:
+                        batch_parts.clear()
+                        await doc_sem.__aexit__(None, None, None)
+                        raise
+
+                for raw in pngs:
+                    prepared = await self._prepare_image_parts(raw)
+                    pending.extend(prepared)
+                    prepared.clear()
+                    while len(pending) >= self.batch_size:
+                        batch_parts = pending[: self.batch_size]
+                        del pending[: self.batch_size]
+                        await dispatch(batch_parts)
+                if pending:
+                    batch_parts = pending
+                    pending = []
+                    await dispatch(batch_parts)
+            if not tasks:
+                return ""
             return "\n\n".join(task.result() for task in tasks)
         except ExceptionGroup as exc:
             cause = exc.exceptions[0] if len(exc.exceptions) == 1 else exc
@@ -316,6 +406,7 @@ class OCR:
         except Exception as exc:
             raise OCRError("Image OCR failed") from exc
         finally:
+            pending.clear()
             self._active_docs -= 1
             if self._active_docs <= 1:
                 self._notify_doc_waiters()

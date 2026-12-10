@@ -45,6 +45,7 @@ def _from_cp1252(match: re.Match[str]) -> str:
 
 def clean_md_tag(md_content: str) -> str:
     """Strip surrounding ```markdown / ```md code fences."""
+    md_content = md_content.strip()
     stripped_open = False
     if md_content.startswith("```markdown"):
         md_content = md_content.removeprefix("```markdown").strip()

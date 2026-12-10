@@ -358,8 +358,8 @@ async def test_ocr_images_sniffs_mime_types_and_transcodes_bmp_and_tiff() -> Non
         ("JPEG", "image/jpeg", encode("JPEG")),
         ("GIF", "image/gif", encode("GIF")),
         ("WEBP", "image/webp", encode("WEBP")),
-        ("BMP", "image/png", encode("BMP")),
-        ("TIFF", "image/png", encode("TIFF")),
+        ("BMP", "image/jpeg", encode("BMP")),
+        ("TIFF", "image/jpeg", encode("TIFF")),
     ]
     seen_parts: list[BinaryContent] = []
 
@@ -379,9 +379,9 @@ async def test_ocr_images_sniffs_mime_types_and_transcodes_bmp_and_tiff() -> Non
 
     assert result == "ok"
     assert [p.media_type for p in seen_parts] == [exp for _, exp, _ in samples]
-    # BMP and TIFF were re-encoded to valid PNG bytes.
-    assert seen_parts[4].data.startswith(b"\x89PNG\r\n\x1a\n")
-    assert seen_parts[5].data.startswith(b"\x89PNG\r\n\x1a\n")
+    # BMP and TIFF were re-encoded to valid JPEG bytes.
+    assert seen_parts[4].data.startswith(b"\xff\xd8\xff")
+    assert seen_parts[5].data.startswith(b"\xff\xd8\xff")
 
     # Non-image payload raises OCRError.
     with ocr.agent.override(model=FunctionModel(respond)):
@@ -734,8 +734,8 @@ async def test_ocr_images_handles_cmyk_and_multipage_tiffs() -> None:
     # Total 4 frames (1 CMYK + 3 multi-page TIFF frames), batched into 2 + 2.
     assert [len(b) for b in batches_seen] == [2, 2]
     all_parts = [p for b in batches_seen for p in b]
-    assert all(p.media_type == "image/png" for p in all_parts)
-    assert all(p.data.startswith(b"\x89PNG\r\n\x1a\n") for p in all_parts)
+    assert all(p.media_type == "image/jpeg" for p in all_parts)
+    assert all(p.data.startswith(b"\xff\xd8\xff") for p in all_parts)
 
 
 async def test_ocr_pdf_page_count_uses_render_sem_and_pdf_input_bypasses_slice(
@@ -1030,3 +1030,125 @@ async def test_ocr_retry_skips_quota_exceeded_and_content_filter_errors() -> Non
         with pytest.raises(OCRError):
             await ocr.pdf(_pdf_with_pages(1))
     assert attempts == 1
+
+
+async def test_ocr_images_enforces_render_sem_pixel_edge_frame_caps_and_clears_batches(
+    monkeypatch,
+) -> None:
+    import legisbr.core.ocr as ocr_mod
+    from legisbr.core import pdf as pdf_mod
+
+    # 1. Oversized PNG (2000x3000 = 6 MP <= 16 MP, longest edge > 1568) is downscaled to 1568px JPEG,
+    #    and RGBA alpha is composited onto white when transcoded.
+    big_buf = io.BytesIO()
+    Image.new("RGBA", (2000, 3000), (0, 0, 0, 0)).save(big_buf, format="PNG")
+    big_png = big_buf.getvalue()
+
+    seen_parts: list[BinaryContent] = []
+    sem_held_during_prep: list[bool] = []
+    captured_batch_lists: list[list[BinaryContent]] = []
+
+    ocr = OCR("test", batch_size=1, concurrency=2)
+    initial_render_sem = ocr._render_sem._value
+    real_prep = OCR._prepare_image_bytes
+
+    def spy_prep(data: bytes) -> list[tuple[bytes, str]]:
+        sem_held_during_prep.append(ocr._render_sem._value < initial_render_sem)
+        return real_prep(data)
+
+    real_run = ocr._run
+
+    async def spy_run(parts):
+        captured_batch_lists.append(parts)
+        return await real_run(parts)
+
+    async def respond(messages, info):
+        for msg in messages:
+            for part in getattr(msg, "parts", ()):
+                content = getattr(part, "content", None)
+                if isinstance(content, list):
+                    for item in content:
+                        if isinstance(item, BinaryContent):
+                            seen_parts.append(item)
+        return ModelResponse(parts=[TextPart("ok")])
+
+    monkeypatch.setattr(ocr, "_prepare_image_bytes", spy_prep)
+    monkeypatch.setattr(ocr, "_run", spy_run)
+    with ocr.agent.override(model=FunctionModel(respond)):
+        out = await ocr.images([big_png])
+    assert out == "ok"
+    assert sem_held_during_prep == [True]
+    assert len(seen_parts) == 1
+    assert seen_parts[0].media_type == "image/jpeg"
+    with Image.open(io.BytesIO(seen_parts[0].data)) as decoded:
+        assert decoded.format == "JPEG"
+        assert max(decoded.size) == pdf_mod._MAX_OCR_LONGEST_EDGE
+        # Transparent black pixels were composited onto white, not black.
+        assert decoded.getpixel((0, 0)) == (255, 255, 255)
+    # Batch list passed to _run was cleared in finally.
+    assert captured_batch_lists and all(len(b) == 0 for b in captured_batch_lists)
+
+    # 2. Pixel-bomb image (> _MAX_RENDER_PIXELS) is rejected before decoding pixels.
+    bomb_buf = io.BytesIO()
+    Image.new("L", (5000, 4000), 255).save(bomb_buf, format="PNG")
+    bomb_png = bomb_buf.getvalue()
+    ocr_plain = OCR("test", batch_size=1, concurrency=1)
+    with ocr_plain.agent.override(model=FunctionModel(respond)):
+        with pytest.raises(OCRError) as exc_info:
+            await ocr_plain.images([bomb_png])
+    assert isinstance(exc_info.value.__cause__, ValueError)
+    assert "pixel limit" in str(exc_info.value.__cause__)
+
+    # 3. Multi-frame TIFF / animated GIF exceeding _MAX_IMAGE_FRAMES is rejected.
+    monkeypatch.setattr(ocr_mod, "_MAX_IMAGE_FRAMES", 3)
+    tiff_frames = [Image.new("RGB", (8, 8), (i * 40, 0, 0)) for i in range(4)]
+    tiff_buf = io.BytesIO()
+    tiff_frames[0].save(
+        tiff_buf, format="TIFF", save_all=True, append_images=tiff_frames[1:]
+    )
+    gif_buf = io.BytesIO()
+    tiff_frames[0].save(
+        gif_buf, format="GIF", save_all=True, append_images=tiff_frames[1:]
+    )
+    with ocr_plain.agent.override(model=FunctionModel(respond)):
+        for payload in (tiff_buf.getvalue(), gif_buf.getvalue()):
+            with pytest.raises(OCRError) as exc_info:
+                await ocr_plain.images([payload])
+            assert isinstance(exc_info.value.__cause__, ValueError)
+            assert "frame count" in str(exc_info.value.__cause__)
+
+
+async def test_ocr_images_and_pdf_cancellation_restores_active_docs_and_waiters() -> (
+    None
+):
+    ocr = OCR("test", batch_size=1, concurrency=1)
+    started = asyncio.Event()
+
+    async def stall(messages, info):
+        started.set()
+        await asyncio.sleep(10)
+        return ModelResponse(parts=[TextPart("never")])
+
+    img_buf = io.BytesIO()
+    Image.new("RGB", (8, 8), (10, 20, 30)).save(img_buf, format="PNG")
+    raw_png = img_buf.getvalue()
+
+    with ocr.agent.override(model=FunctionModel(stall)):
+        # 1. Cancel OCR.pdf() mid-flight: CancelledError propagates unwrapped and cleans state.
+        task_pdf = asyncio.create_task(ocr.pdf(_pdf_with_pages(2)))
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        task_pdf.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task_pdf
+        assert ocr._active_docs == 0
+        assert ocr._doc_waiters == set()
+
+        # 2. Cancel OCR.images() mid-flight: CancelledError propagates unwrapped and cleans state.
+        started.clear()
+        task_img = asyncio.create_task(ocr.images([raw_png, raw_png]))
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        task_img.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task_img
+        assert ocr._active_docs == 0
+        assert ocr._doc_waiters == set()
