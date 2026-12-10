@@ -1,16 +1,28 @@
 from __future__ import annotations
+
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import aclosing
+from contextvars import Token
 from typing import Any
 from urllib.parse import urlencode, urljoin
 
 from bs4 import BeautifulSoup, Tag
 
 from legisbr.core.convert import calc_pages
-from legisbr.core.document import Document
-from legisbr.core.query import SearchCapabilities
-from legisbr.core.scraper import DEFAULT_VALID_SITUATION, BaseScraper
+from legisbr.core.document import DocRef, Document, clean_title
+from legisbr.core.query import (
+    Query,
+    SearchCapabilities,
+    UnsupportedQueryError,
+    match_type_entry,
+    matches_query,
+)
+from legisbr.core.scraper import (
+    DEFAULT_VALID_SITUATION,
+    BaseScraper,
+    _search_error_handler,
+)
 
 TYPES = {
     "Lei Ordinária": 1,
@@ -20,7 +32,7 @@ TYPES = {
     "Decreto Legislativo": 10,
 }
 _PAGE_SIZE = 20
-_TOTAL_RE = re.compile(r"(\d+)\s+itens encontrados")
+_TOTAL_RE = re.compile(r"(\d[\d.]*)\s+ite(?:m|ns)\s+encontrados?", re.IGNORECASE)
 _DATE_RE = re.compile(r"\d{2}[/.]\d{2}[/.](\d{4}|\d{2})\b")
 
 
@@ -46,7 +58,7 @@ class AmapaAlapScraper(BaseScraper):
     name = "AMAPA"
     types = TYPES
     base_url = "https://elegis.al.ap.leg.br"
-    capabilities = SearchCapabilities(native_year=True, native_type=True)
+    capabilities = SearchCapabilities(native_year=False, native_type=True)
 
     def _listing_url(self, year: int, type_id: int, page: int) -> str:
         query = urlencode({"ano": year, "tipo_proposicao_id": type_id, "page": page})
@@ -89,10 +101,95 @@ class AmapaAlapScraper(BaseScraper):
         counter = _TOTAL_RE.search(soup.get_text(" ", strip=True))
         if counter is None:
             raise ValueError("eLegis listing has no result counter")
+        total = int(counter[1].replace(".", ""))
         rows = soup.select("table.ls-table > tbody > tr")
-        if int(counter[1]) and not rows:
+        if total and not rows:
             raise ValueError("eLegis listing reports results but has no rows")
-        return int(counter[1]), [self._parse_row(row, year, name) for row in rows]
+        return total, [self._parse_row(row, year, name) for row in rows]
+
+    async def search_refs(
+        self,
+        query: Query,
+        *,
+        strict_native: bool = False,
+        on_error: Callable[[DocRef, Exception], Awaitable[None] | None] | None = None,
+    ) -> AsyncIterator[DocRef]:
+        """Scan originating bill years <= target enactment year so post-bill-year norms are findable."""
+        if strict_native and not self.capabilities.supports_query(query):
+            raise UnsupportedQueryError(
+                f"{self.name} does not natively support {query!r} "
+                f"(capabilities={self.capabilities!r})"
+            )
+        if query.limit == 0:
+            return
+        if query.type is not None:
+            matched = match_type_entry(self.types, query.type)
+            if matched is None:
+                return
+            selected_types = [matched]
+        else:
+            selected_types = list(self.types.items())
+
+        if query.years is None:
+            bill_years = list(reversed(self.years))
+        else:
+            target_years = query.year_range(self.years)
+            bill_years = [y for y in reversed(self.years) if y < target_years.stop]
+            if not bill_years:
+                bill_years = list(reversed(target_years))
+
+        async def _on_search_error(err_ref: DocRef, exc: Exception) -> None:
+            await self._report_search_error(err_ref, exc, on_error)
+
+        yielded = 0
+        seen_urls: set[str] = set()
+        token: Token[Callable[[DocRef, Exception], Awaitable[None]] | None] | None = (
+            None
+        )
+        try:
+            for bill_year in bill_years:
+                for type_name, type_value in selected_types:
+                    try:
+                        token = _search_error_handler.set(_on_search_error)
+                        async with aclosing(
+                            self.list_type(bill_year, type_name, type_value)
+                        ) as refs:
+                            async for raw_ref in refs:
+                                _search_error_handler.reset(token)
+                                token = None
+                                ref = dict(raw_ref)
+                                ref.setdefault("year", bill_year)
+                                if isinstance(ref.get("title"), str):
+                                    ref["title"] = clean_title(ref["title"])
+                                doc_url = str(ref.get("document_url") or "")
+                                if doc_url and doc_url in seen_urls:
+                                    token = _search_error_handler.set(_on_search_error)
+                                    continue
+                                if matches_query(ref, query):
+                                    if doc_url:
+                                        seen_urls.add(doc_url)
+                                    yield ref
+                                    yielded += 1
+                                    if (
+                                        query.limit is not None
+                                        and yielded >= query.limit
+                                    ):
+                                        return
+                                token = _search_error_handler.set(_on_search_error)
+                    except Exception as exc:
+                        if token is not None:
+                            _search_error_handler.reset(token)
+                            token = None
+                        await self._report_search_error(
+                            {"year": bill_year, "type": type_name}, exc, on_error
+                        )
+                    finally:
+                        if token is not None:
+                            _search_error_handler.reset(token)
+                            token = None
+        finally:
+            if token is not None:
+                _search_error_handler.reset(token)
 
     async def list_type(
         self, year: int | None, name: str, value: Any

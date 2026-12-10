@@ -449,7 +449,7 @@ class TestFetchHtmlNorm:
 
         scraper.http.request = AsyncMock(side_effect=fake_request)
         refs = [r async for r in scraper.list_documents(2024)]
-        norm_refs = [r for r in refs if not r.get("constitution")]
+        norm_refs = [r for r in refs if not r.get("_constitution")]
         assert len(norm_refs) == 2
 
         list_calls = [(u, kw) for u, kw in calls if "M0100017.asp" in u]
@@ -531,7 +531,7 @@ class TestFetchHtmlNorm:
             return_value=make_mock_response(single_page_html)
         )
         refs = [r async for r in scraper.list_documents(2024)]
-        norm_refs = [r for r in refs if not r.get("constitution")]
+        norm_refs = [r for r in refs if not r.get("_constitution")]
         assert len(norm_refs) == 1
         scraper.http.request.assert_awaited_once()
         requested_url = scraper.http.request.await_args.args[0]
@@ -562,7 +562,7 @@ class TestFetchHtmlNorm:
             ]
         )
         refs2 = [r async for r in scraper2.list_documents(2024)]
-        norm_refs2 = [r for r in refs2 if not r.get("constitution")]
+        norm_refs2 = [r for r in refs2 if not r.get("_constitution")]
         assert len(norm_refs2) == 2
         assert scraper2.http.request.await_count == 2
         assert (
@@ -620,7 +620,7 @@ class TestFetchHtmlNorm:
 
         scraper.http.request = AsyncMock(side_effect=fake_direct_200)
         refs = [r async for r in scraper.list_documents(2024)]
-        norm_refs = [r for r in refs if not r.get("constitution")]
+        norm_refs = [r for r in refs if not r.get("_constitution")]
         assert len(norm_refs) == 2
         assert len(calls) == 2
         assert "txtPage=2" in calls[1][0]
@@ -662,6 +662,36 @@ class TestFetchHtmlNorm:
 
         scraper2.http.request = AsyncMock(side_effect=fake_redirect_merge)
         refs2 = [r async for r in scraper2.list_documents(2024)]
-        assert len([r for r in refs2 if not r.get("constitution")]) == 2
+        assert len([r for r in refs2 if not r.get("_constitution")]) == 2
         assert calls2[1][1]["headers"] == {"Cookie": "A=1"}
         assert calls2[2][1]["headers"] == {"Cookie": "A=1; B=2"}
+
+    async def test_constitution_ref_uses_internal_flag_and_does_not_leak_to_document(
+        self,
+    ):
+        from unittest.mock import AsyncMock, patch
+
+        scraper = _make_scraper(years=range(1989, 1990))
+        empty_table = '<html><body><table class="TableResultado"></table></body></html>'
+        scraper.http.request = AsyncMock(return_value=make_mock_response(empty_table))
+        refs = [r async for r in scraper.list_documents(1989)]
+        assert len(refs) == 1
+        const_ref = refs[0]
+        assert const_ref.get("_constitution") is True
+        assert "constitution" not in const_ref
+
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_response(
+                b"%PDF-1.4 fake", content_type="application/pdf"
+            )
+        )
+        with patch(
+            "legisbr.core.scraper.bytes_to_markdown",
+            new=AsyncMock(
+                return_value="Art. 1º Constituição do Estado do Rio Grande do Sul texto completo."
+            ),
+        ):
+            doc = await scraper.fetch(const_ref)
+        dumped = doc.model_dump()
+        assert "constitution" not in dumped
+        assert "_constitution" not in dumped

@@ -19,7 +19,7 @@ TYPES = {
 class ParaibaAlpbScraper(SAPLBaseScraper):
     """Webscraper for Paraíba state legislation website (https://sapl3.al.pb.leg.br/)
 
-    Year start (earliest on source): 1991
+    Year start (earliest on source): 1924
 
     Example search request: https://sapl3.al.pb.leg.br/api/norma/normajuridica/?page=1&ano=2025
     """

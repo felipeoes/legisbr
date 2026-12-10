@@ -21,7 +21,11 @@ from legisbr.core.convert import (
     valid_markdown,
 )
 from legisbr.core.document import Document
-from legisbr.core.images import _get_image_source
+from legisbr.core.images import (
+    DEFAULT_MAX_IMAGE_BYTES,
+    _detect_image_mime,
+    _get_image_source,
+)
 from legisbr.core.query import SearchCapabilities
 from legisbr.core.scraper import DEFAULT_VALID_SITUATION, BaseScraper
 
@@ -142,14 +146,16 @@ class CearaAleceScraper(BaseScraper):
         if soup is None:
             soup = (await self.http.request(url, timeout=60)).soup()
         if not soup:
-            return []
+            raise ValueError(f"Malformed Ceará listing page {url}: empty HTML")
         docs = []
         empty_tag = soup.find("p", class_="mt-5")
         if empty_tag and "nenhum dado localizado" in empty_tag.text.lower():
             return []
         tables = soup.find_all("table")
         if not tables:
-            return []
+            raise ValueError(
+                f"Malformed Ceará listing page {url}: missing results table"
+            )
         table = tables[0] if len(tables) < 2 else tables[1]
         items = table.find_all("tr")
         for item in items:
@@ -175,7 +181,7 @@ class CearaAleceScraper(BaseScraper):
                     "year": year,
                     "norm_number": norm_number,
                     "summary": summary,
-                    "document_url": document_url.strip(),
+                    "document_url": urljoin(self.base_url, document_url.strip()),
                 }
             )
         return docs
@@ -217,10 +223,14 @@ class CearaAleceScraper(BaseScraper):
         url = f"https://www2.al.ce.gov.br/legislativo/{norm_type_id}"
         soup = (await self.http.request(url)).soup()
         if not soup:
-            return []
+            raise ValueError(
+                f"Malformed Ceará Lei Ordinária year index {url}: empty HTML"
+            )
         table = soup.find("table", {"class": "MsoNormalTable"})
         if not table:
-            return []
+            raise ValueError(
+                f"Malformed Ceará Lei Ordinária year index {url}: missing MsoNormalTable"
+            )
         rows = table.find_all("tr")
         years = []
         for row in rows[1:]:
@@ -230,6 +240,10 @@ class CearaAleceScraper(BaseScraper):
                     text = a.get_text(strip=True)
                     if text.isdigit():
                         years.append(int(text))
+        if not years:
+            raise ValueError(
+                f"Malformed Ceará Lei Ordinária year index {url}: no year links found"
+            )
         years.sort()
         return years
 
@@ -241,11 +255,13 @@ class CearaAleceScraper(BaseScraper):
         """
         soup = (await self.http.request(url)).soup()
         if not soup:
-            return []
+            raise ValueError(f"Malformed Ceará static listing {url}: empty HTML")
         docs = []
         tables = soup.find_all("table")
         if not tables:
-            return []
+            raise ValueError(
+                f"Malformed Ceará static listing {url}: missing results table"
+            )
         table = tables[1] if len(tables) > 1 else tables[0]
         items = table.find_all("tr")
         for item in items[1:]:
@@ -551,13 +567,18 @@ class CearaAleceScraper(BaseScraper):
                     continue
                 full_url = urljoin(base_url, src)
                 try:
-                    data = (await self.http.request(full_url)).content
+                    data = (
+                        await self.http.request(
+                            full_url, max_bytes=DEFAULT_MAX_IMAGE_BYTES
+                        )
+                    ).content
                 except Exception as exc:
                     logger.debug(
                         f"CEARA | Image fetch failed for '{full_url[:80]}': {exc}"
                     )
                     continue
-                if len(data) >= 100:
+                mime = _detect_image_mime(data)
+                if mime is not None and mime != "image/svg+xml" and len(data) >= 100:
                     images.append(data)
         if not images:
             return None

@@ -343,3 +343,72 @@ class TestFetchDominoCleaning:
         )
         assert doc.document_url == url
         assert "política estadual" in doc.text_markdown
+
+    @pytest.mark.asyncio
+    async def test_remove_summary_element_preserves_outer_table_containing_norm_body(
+        self,
+    ):
+        scraper = _make_scraper()
+        summary = "Dispõe sobre a política estadual de gestão documental."
+        html = (
+            "<html><body><ul>"
+            "<table><tr><td>"
+            "<p>LEI Nº 4.200, DE 10 DE MAIO DE 2012.</p>"
+            f"<p><i>{summary}</i></p>"
+            "<p>Art. 1º Fica instituída a política estadual de gestão documental "
+            "no âmbito do Estado de Mato Grosso do Sul.</p>"
+            "</td></tr></table>"
+            "</ul></body></html>"
+        )
+        url = "https://aacpdappls.net.ms.gov.br/appls/legislacao/secoge/govato.nsf/0/xyz?OpenDocument"
+        scraper.http.request = AsyncMock(return_value=make_mock_response(html))
+        doc = await scraper.fetch(
+            {
+                "year": 2012,
+                "type": "Lei Ordinária",
+                "title": "LEI Nº 4.200, DE 10 DE MAIO DE 2012.",
+                "summary": summary,
+                "situation": "Não consta",
+                "_html_link": url,
+            }
+        )
+        assert doc is not None
+        assert "LEI Nº 4.200" in doc.text_markdown
+        assert "Art. 1º Fica instituída" in doc.text_markdown
+        assert summary not in doc.text_markdown
+
+    @pytest.mark.parametrize(
+        ("note_html", "expected"),
+        [
+            ("<p>Revogada pela Lei nº 4.300/2013.</p>", True),
+            ("<p>Revogado pelo Decreto nº 14.000/2014.</p>", True),
+            ("<p>Art. 2º revogado pela Lei nº 4.300/2013.</p>", False),
+            ("<p>§ 1º revogado pela Lei nº 4.300/2013.</p>", False),
+            ("<p>Parágrafo único revogado pela Lei nº 4.300/2013.</p>", False),
+            ("<p>Inciso II revogado pela Lei nº 4.300/2013.</p>", False),
+            ('<p>Alínea "a" revogada pela Lei nº 4.300/2013.</p>', False),
+            ("<p>Item 3 revogado pela Lei nº 4.300/2013.</p>", False),
+            ("<p>Anexo I revogado pela Lei nº 4.300/2013.</p>", False),
+        ],
+    )
+    def test_has_revogada_note_distinguishes_whole_norm_from_partial_provision(
+        self, note_html: str, expected: bool
+    ):
+        from bs4 import BeautifulSoup
+
+        soup = BeautifulSoup(f"<html><body><ul>{note_html}</ul></body></html>", "lxml")
+        assert MSAlemsScraper._has_revogada_note(soup.body) is expected
+
+    @pytest.mark.asyncio
+    async def test_non_viewentries_xml_raises_and_is_not_cached(self):
+        scraper = _make_scraper()
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_response("<error>maintenance</error>")
+        )
+        with pytest.raises(ValueError, match="Unexpected Domino XML root tag"):
+            await scraper._load_type_year_index("Lei Ordinária", "Lei+Ordinária")
+        assert "Lei Ordinária" not in scraper._type_year_index
+
+        scraper._type_year_index["Lei Ordinária"] = {2024: ("1", 5)}
+        with pytest.raises(ValueError, match="Unexpected Domino XML root tag"):
+            await scraper._get_type_year_docs("Lei Ordinária", "Lei+Ordinária", 2024)

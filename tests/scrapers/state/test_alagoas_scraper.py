@@ -672,3 +672,80 @@ class TestAlagoasSearchRefs:
         )
         with pytest.raises(ValueError, match="Malformed Alagoas listing response"):
             await scraper._fetch_page_norms(2, scraper._build_params(2020))
+
+    async def test_iter_year_refs_narrows_types_natively_via_especie_legislativa(self):
+        scraper = _make_scraper()
+        row = _sample_row(
+            numeroDocumento=107,
+            tipoDocumento={"descricao": "Decreto"},
+            dataPublicacao="2024-03-10",
+        )
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_json_response(
+                {"registrosTotais": 1, "registrosPorPagina": 10, "documentos": [row]}
+            )
+        )
+        refs = [r async for r in scraper._iter_year_refs(2024, ["Decreto"])]
+        assert len(refs) == 1
+        assert refs[0]["type"] == "Decreto"
+        sent = scraper.http.request.await_args.kwargs["json"]
+        assert sent["especieLegislativa"] == "TIP002"
+
+        # Unknown type makes zero HTTP requests.
+        scraper.http.request.reset_mock()
+        assert [
+            r async for r in scraper._iter_year_refs(2024, ["TipoInexistente"])
+        ] == []
+        scraper.http.request.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        ("title", "expected"),
+        [
+            ("DECRETO Nº 1.234/2020", "Decreto"),
+            ("Decreto Autônomo nº 10/2020", "Decreto Autônomo"),
+            ("Lei Complementar nº 45/2019", "Lei Complementar"),
+            ("Lei Delegada nº 10/2018", "Lei Delegada"),
+            ("Lei Ordinária nº 8.000/2020", "Lei Ordinária"),
+            ("Lei nº 8.001/2020", "Lei Ordinária"),
+            ("Emenda Constitucional nº 12/2021", "Emenda Constitucional"),
+            ("Constituição Estadual de 1989", "Constituição Estadual"),
+            ("Ementário de 2020", "Ementário"),
+            ("Documento sem prefixo conhecido", ""),
+        ],
+    )
+    def test_infer_type_from_title(self, title: str, expected: str):
+        assert AlagoasSefazScraper._infer_type_from_title(title) == expected
+
+    async def test_fetch_infers_type_when_desconhecido_guards_year_zero_and_passes_doc_link(
+        self, monkeypatch
+    ):
+        from legisbr.scrapers.states import al as al_mod
+
+        fake_b2m = AsyncMock(
+            return_value="Art. 1º " + "Texto da norma alagoana válido. " * 4
+        )
+        monkeypatch.setattr(al_mod, "bytes_to_markdown", fake_b2m)
+        ocr = AsyncMock()
+        ocr.pdf = AsyncMock(
+            side_effect=AssertionError("ocr.pdf must not run for year=0")
+        )
+
+        scraper = _make_scraper(ocr=ocr)
+        payload = {
+            "arquivo": {
+                "base64": base64.b64encode(b"%PDF-1.4 fake").decode(),
+                "nomeArquivo": "decreto_2022.pdf",
+            }
+        }
+        scraper.http.request = AsyncMock(return_value=make_mock_json_response(payload))
+        row = _sample_row(tipoDocumento=None, dataPublicacao="")
+        ref = scraper._row_to_ref(row, 0)
+        assert ref is not None
+        assert ref["type"] == "Desconhecido"
+
+        doc = await scraper.fetch(ref)
+        assert doc is not None
+        assert doc.type == "Decreto"
+        ocr.pdf.assert_not_awaited()
+        assert fake_b2m.await_args.args[2] == ref["document_url"]
+        assert fake_b2m.await_args.args[2] != scraper.base_url

@@ -5,7 +5,7 @@ import re
 from collections.abc import AsyncIterator
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
-from bs4 import Tag
+from bs4 import BeautifulSoup, Tag
 
 from legisbr.core.convert import (
     bytes_to_markdown,
@@ -29,6 +29,14 @@ TYPES = {
 SITUATIONS = []
 _CONSTITUTION_YEAR = 1989
 _DECREE_STEM_RE = re.compile(r"^D(\d.*)$", re.IGNORECASE)
+_COTEL_ERROR_RE = re.compile(
+    r"server\s+error\s+in|runtime\s+error|502\s+bad\s+gateway|503\s+service\s+unavailable",
+    re.IGNORECASE,
+)
+_COTEL_EMPTY_RE = re.compile(
+    r"nenhum(?:a)?\s+(?:registro|documento|resultado|norma|lei|decreto)\s+(?:foi\s+)?encontrad[oa]",
+    re.IGNORECASE,
+)
 
 
 class RondoniaCotelScraper(BaseScraper):
@@ -49,15 +57,33 @@ class RondoniaCotelScraper(BaseScraper):
         """Format url for search request"""
         return f"{self.base_url}/Livros/list{norm_type_id}.aspx?ano={year}"
 
+    @staticmethod
+    def _is_valid_empty_page(soup: BeautifulSoup) -> bool:
+        """Return True when a page without ``DataList1`` is a valid empty COTEL response."""
+        page_text = soup.get_text(" ", strip=True)
+        if _COTEL_ERROR_RE.search(page_text):
+            return False
+        if _COTEL_EMPTY_RE.search(page_text):
+            return True
+        if soup.find("form") is not None and (
+            soup.find("input", attrs={"name": "__VIEWSTATE"}) is not None
+            or soup.find(id=re.compile(r"^ContentPlaceHolder1", re.IGNORECASE))
+            is not None
+        ):
+            return True
+        return False
+
     async def _get_docs_links(self, url: str) -> list:
         """Get document links from search request."""
         soup = (await self.http.request(url)).soup()
         docs = []
         if not soup:
-            return []
+            raise ValueError(f"Malformed Rondônia COTEL listing page: {url}")
         table = soup.find("table", {"id": "ContentPlaceHolder1_DataList1"})
         if not table or not isinstance(table, Tag):
-            return []
+            if self._is_valid_empty_page(soup):
+                return []
+            raise ValueError(f"Malformed Rondônia COTEL listing page: {url}")
         tbody = table.find("tbody")
         if tbody and isinstance(tbody, Tag):
             rows = tbody.find_all("tr")
@@ -125,15 +151,14 @@ class RondoniaCotelScraper(BaseScraper):
         if not stem:
             return []
         decree_match = _DECREE_STEM_RE.match(stem)
-        sidecar_stem = f"DEC{decree_match.group(1)}" if decree_match else stem
+        stems = [f"DEC{decree_match.group(1)}", stem] if decree_match else [stem]
         prefix = f"{dir_path}{sep}"
         return [
             urlunsplit(
-                (parts.scheme, parts.netloc, f"{prefix}{sidecar_stem}.docx", "", "")
-            ),
-            urlunsplit(
-                (parts.scheme, parts.netloc, f"{prefix}{sidecar_stem}.doc", "", "")
-            ),
+                (parts.scheme, parts.netloc, f"{prefix}{candidate_stem}{ext}", "", "")
+            )
+            for candidate_stem in stems
+            for ext in (".docx", ".doc")
         ]
 
     async def _try_word_sidecar(self, doc_info: dict, pdf_url: str) -> Document | None:
@@ -223,7 +248,6 @@ class RondoniaCotelScraper(BaseScraper):
             yield {
                 "year": year,
                 "type": norm_type,
-                "situation": DEFAULT_VALID_SITUATION,
                 **ref,
                 "document_url": ref["_pdf_link"],
             }

@@ -509,6 +509,43 @@ class TestSearchRefs:
         assert len(refs) == 2
         assert "/acts?" in scraper.http.request.await_args.args[0]
 
+    async def test_search_refs_early_break_cancels_in_flight_paginate_tasks(self):
+        import asyncio
+        from contextlib import aclosing
+
+        from legisbr.core.query import Query
+
+        scraper = make_scraper(SergipeLegsonScraper, workers=4)
+        page2_started = asyncio.Event()
+        page2_cancelled = False
+
+        async def fake_request(url: str, **_kwargs: object) -> Response:
+            nonlocal page2_cancelled
+            page = int(parse_qs(urlsplit(url).query)["Page"][0])
+            if page == 1:
+                return _listing_page(1, 5)
+            if page == 2:
+                page2_started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                if page == 2:
+                    page2_cancelled = True
+                raise
+
+        scraper.http.request = AsyncMock(side_effect=fake_request)
+        async with aclosing(
+            scraper.search_refs(
+                Query(years=2012, type="Lei Ordinária", limit=None),
+                strict_native=True,
+            )
+        ) as stream:
+            first = await anext(stream)
+            assert first["year"] == 2012
+            await asyncio.wait_for(page2_started.wait(), timeout=2.0)
+
+        assert page2_cancelled is True
+
 
 class TestCleanLegisonMarkdown:
     def test_removes_portal_footer_and_disclaimer(self):

@@ -107,3 +107,56 @@ class TestGetDocsLinks:
         assert doc["type"] == scraper._resolve_type_name(10)
         assert doc["_pdf_link"] == "https://sapl.al.pi.leg.br/media/lei.pdf"
         assert doc["subject"] == ["Constituição"]
+
+
+class TestPiauiExtraDocTruncation:
+    @pytest.mark.parametrize(
+        "appended_header",
+        [
+            "GOVERNO DO ESTADO DO PIAUÍ",
+            "Secretaria de Governo do Estado do Piauí",
+            "SETOR DE PROTOCOLO ALEPI",
+            "Expediente nº 123/2025",
+            "Ofício Pres. SGM nº 45/2025",
+            "Oficio Pres. SGM nº 46/2025",
+            "Proposição nº 78/2025",
+            "Proposicao nº 79/2025",
+        ],
+    )
+    def test_truncates_appended_documents_after_closing_formula(
+        self, appended_header: str
+    ):
+        scraper = _make_scraper()
+        raw_md = (
+            "LEI Nº 8.100, DE 10 DE JANEIRO DE 2025.\n\n"
+            "Art. 1º Fica instituído o programa estadual do Piauí.\n"
+            "Art. 2º Esta Lei entra em vigor na data de sua publicação.\n\n"
+            "PALÁCIO DE KARNAK, em Teresina (PI), 10 de janeiro de 2025.\n"
+            "Governador do Estado\n\n"
+            f"{appended_header}\n"
+            "Mensagem governamental ou protocolo anexado após o fechamento.\n"
+        )
+        cleaned = scraper._clean_sapl_pdf_markdown(
+            raw_md, expected_title="Lei 8100/2025"
+        )
+        assert "Art. 1º Fica instituído" in cleaned
+        assert "PALÁCIO DE KARNAK" in cleaned
+        assert "Mensagem governamental" not in cleaned
+        assert appended_header not in cleaned
+
+    def test_preserves_matching_phrases_before_closing_formula(self):
+        scraper = _make_scraper()
+        raw_md = (
+            "LEI Nº 8.101, DE 12 DE JANEIRO DE 2025.\n\n"
+            "Art. 1º Compete ao órgão abaixo:\n"
+            "Secretaria de Governo do Estado do Piauí executar o convênio.\n"
+            "Art. 2º Esta Lei entra em vigor na data de sua publicação.\n\n"
+            "PALÁCIO DE KARNAK, em Teresina (PI), 12 de janeiro de 2025.\n"
+        )
+        cleaned = scraper._clean_sapl_pdf_markdown(
+            raw_md, expected_title="Lei 8101/2025"
+        )
+        assert (
+            "Secretaria de Governo do Estado do Piauí executar o convênio." in cleaned
+        )
+        assert "Art. 2º Esta Lei entra em vigor" in cleaned

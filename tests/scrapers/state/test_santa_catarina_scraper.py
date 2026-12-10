@@ -310,10 +310,13 @@ class TestFetch:
         ref = {
             **self._ref(title),
             "type": "Constituição Estadual",
-            "constitution": True,
+            "_constitution": True,
         }
         doc = await scraper.fetch(ref)
         assert doc.type == "Constituição Estadual"
+        dumped = doc.model_dump()
+        assert "constitution" not in dumped
+        assert "_constitution" not in dumped
 
     async def test_populates_summary_and_situation_from_executivo_meta_tags(self):
         scraper = _make_scraper()
@@ -550,3 +553,60 @@ class TestFetch:
         ]
         assert len(limited) == 1
         assert _search_error_handler.get() is None
+
+    async def test_list_type_infers_real_norm_types_and_iter_year_refs_narrows_branches(
+        self,
+    ):
+        scraper = _make_scraper(years=range(1946, 2026))
+        leg_cards = _card(
+            "/ato-normativo/legislativo/1", "LEI Nº 15.805, de 13 de abril de 2024"
+        ) + _card(
+            "/ato-normativo/legislativo/2",
+            "LEI COMPLEMENTAR Nº 582, de 30 de novembro de 2024",
+        )
+        scraper.http.request.side_effect = [
+            make_mock_response(_listing(leg_cards)),
+            make_mock_response(_listing()),
+        ]
+        leg_refs = [
+            ref async for ref in scraper.list_type(2024, "Legislativo", "legislativo")
+        ]
+        assert [r["type"] for r in leg_refs] == ["Lei", "Lei Complementar"]
+
+        # _iter_year_refs narrows to /legislativo and filters to "Lei" only.
+        scraper.http.request.reset_mock()
+        scraper.http.request.side_effect = [
+            make_mock_response(_listing(leg_cards)),
+            make_mock_response(_listing()),
+        ]
+        only_leis = [r async for r in scraper._iter_year_refs(2024, ["Lei"])]
+        assert [r["type"] for r in only_leis] == ["Lei"]
+        assert all(
+            "/legislativo?ano=2024" in call.args[0]
+            for call in scraper.http.request.await_args_list
+        )
+
+        # Branch-wide filter ("Legislativo") yields all legislative norm types.
+        scraper.http.request.reset_mock()
+        scraper.http.request.side_effect = [
+            make_mock_response(_listing(leg_cards)),
+            make_mock_response(_listing()),
+        ]
+        branch_refs = [r async for r in scraper._iter_year_refs(2024, ["Legislativo"])]
+        assert [r["type"] for r in branch_refs] == ["Lei", "Lei Complementar"]
+
+        # Executive real norm type ("Decreto") queries only /executivo and emits real type.
+        scraper.http.request.reset_mock()
+        exec_cards = _card(
+            "/ato-normativo/executivo/10", "DEC-000952 08/05/2024"
+        ) + _card("/ato-normativo/executivo/11", "PRT-001365 21/08/2024")
+        scraper.http.request.side_effect = [
+            make_mock_response(_listing(exec_cards)),
+            make_mock_response(_listing()),
+        ]
+        decretos = [r async for r in scraper._iter_year_refs(2024, ["Decreto"])]
+        assert [r["type"] for r in decretos] == ["Decreto"]
+        assert all(
+            "/executivo?ano=2024" in call.args[0]
+            for call in scraper.http.request.await_args_list
+        )

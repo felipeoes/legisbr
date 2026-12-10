@@ -233,6 +233,10 @@ async def test_live_2012_listing_has_every_page():
     ("title", "state"),
     [
         ("Lei Ord. nº 9.687, de 17/12/2012", True),
+        ("Lei Ord. n. 9.687, de 17/12/2012", True),
+        ("Lei Ordinária12.029,de 30.12.2024", True),
+        ("Lei Comp12,de 2024", True),
+        ("Lei Ordinária 42/2022", True),
         ("Lei Comp. nº 470, de 29/03/2012", True),
         ("Emenda Constitucional nº 08, de 20/11/2012", True),
         ("Resolução nº 12, de 01/02/2012", True),
@@ -240,9 +244,11 @@ async def test_live_2012_listing_has_every_page():
         ("Constituição Federal", False),
         ("Emendas da Constituição Federal", False),
         ("Lei Federal nº 10.257 - Estatuto da Cidade", False),
+        ("Lei Federal 10.257/2001", False),
         ("Código Civil Brasileiro", False),
         ("CLT - Consolidação das Leis de Trabalho", False),
         ("Índice Temático da Constituição Estadual", False),
+        ("Decreto Estadual s/n", False),
     ],
 )
 def test_listing_keeps_only_state_norms(title, state):

@@ -73,9 +73,11 @@ class RNAlrnScraper(BaseScraper):
         """State acts are numbered; federal acts and reference books are not."""
         if cls._infer_norm_type(title) == "Constituição Estadual":
             return True
-        return "federal" not in title.casefold() and bool(
-            re.search("\\bn[º°o]\\.?\\s*\\d", title, re.IGNORECASE)
-        )
+        if "federal" in title.casefold():
+            return False
+        if re.search(r"\bn(?:[º°o]\.?|\.)\s*\d", title, re.IGNORECASE):
+            return True
+        return cls._infer_norm_type(title) != "Outro" and bool(re.search(r"\d", title))
 
     @staticmethod
     def _total_pages(soup: BeautifulSoup) -> int:

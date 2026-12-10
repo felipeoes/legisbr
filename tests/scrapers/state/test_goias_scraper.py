@@ -433,3 +433,57 @@ class TestGoiasRegressions:
         )
         with pytest.raises(ValueError, match="Malformed Goiás listing response"):
             await scraper._fetch_search_page(2020, 2)
+
+    @pytest.mark.asyncio
+    async def test_explicit_none_ano_and_numero_fall_back_cleanly(self):
+        scraper = _make_scraper()
+        detail = _make_doc_detail(doc_id=77, numero="001", ano=2020)
+        detail["numero"] = None
+        detail["ano"] = None
+        detail["data_legislacao"] = None
+        info = scraper._build_doc_info(
+            {"id": 77, "numero": "999", "ano": 2021},
+            detail,
+            norm_type="Lei Ordinária",
+            situation="Vigente",
+        )
+        assert info["norm_number"] == "999"
+        assert info["year"] == 2021
+        assert info["date"] == ""
+        assert info["title"] == "Lei Ordinária 999 de 2021"
+        assert "None" not in info["title"]
+
+        # When both detail and search row have explicit None numero/ano, fall back to listing year and empty string.
+        info_both_none = scraper._build_doc_info(
+            {"id": 78, "numero": None, "ano": None, "year": 2022},
+            {**detail, "id": 78},
+            norm_type="Lei Ordinária",
+            situation="Vigente",
+        )
+        assert info_both_none["norm_number"] == ""
+        assert info_both_none["year"] == 2022
+        assert "None" not in info_both_none["title"]
+
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_json_response(
+                {
+                    "total_resultados": 1,
+                    "resultados": [
+                        {
+                            "id": 79,
+                            "numero": None,
+                            "ano": None,
+                            "tipo_legislacao": {"id": 2, "nome": "Lei Ordinária"},
+                            "ementa": "Ementa teste.",
+                            "estado_legislacao": None,
+                        }
+                    ],
+                }
+            )
+        )
+        refs = [r async for r in scraper.list_documents(2023)]
+        assert len(refs) == 1
+        assert refs[0]["year"] == 2023
+        assert "None" not in refs[0]["title"]
+        assert "None" not in refs[0]["document_url"]
+        assert refs[0]["title"] == "Lei Ordinária de 2023"

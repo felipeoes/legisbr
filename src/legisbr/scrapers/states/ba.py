@@ -11,13 +11,16 @@ from bs4 import BeautifulSoup, Tag
 
 from legisbr.core.convert import (
     clean_norm_soup,
+    html_to_markdown,
     normalize_type,
     remove_summary_from_markdown,
     wrap_html,
 )
 from legisbr.core.document import Document
 from legisbr.core.http import Response
+from legisbr.core.images import DEFAULT_MAX_IMAGE_BYTES
 from legisbr.core.scraper import DEFAULT_VALID_SITUATION, BaseScraper
+from legisbr.scrapers.states._html import unwrap_single_row_layout_tables
 
 TYPES = {
     "Constituição Estadual Atual 1989": 11,
@@ -117,56 +120,29 @@ class BahiaLegislaScraper(BaseScraper):
         async with self._inflight:
             return await self.http.request(url, **kwargs)
 
+    async def markdown(self, *, html: str, base_url: str | None = None) -> str:
+        async def fetch_image(url: str) -> bytes:
+            return (await self._request(url, max_bytes=DEFAULT_MAX_IMAGE_BYTES)).content
+
+        return await html_to_markdown(
+            html, base_url or self.base_url, fetch_image, cache=self.image_cache
+        )
+
     def _normalize_type(self, raw_type: str) -> str:
         return normalize_type(raw_type, aliases=_TYPE_LABELS, known_types=self.types)
-
-    @staticmethod
-    def _direct_rows(table: Tag) -> list[Tag]:
-        rows: list[Tag] = []
-        for child in table.children:
-            if not isinstance(child, Tag):
-                continue
-            if child.name == "tr":
-                rows.append(child)
-            elif child.name in ("tbody", "thead", "tfoot"):
-                rows.extend(
-                    tr
-                    for tr in child.children
-                    if isinstance(tr, Tag) and tr.name == "tr"
-                )
-        return rows
 
     def _clean_layout_tables(self, soup: Tag) -> None:
         """Remove empty EMPTYCELLSTYLE spacers and unwrap single-cell/1-row layout tables."""
         for p in list(soup.find_all("p", class_="EMPTYCELLSTYLE")):
             if not p.decomposed and not p.get_text(strip=True) and not p.find("img"):
                 p.decompose()
-        for table in list(soup.find_all("table")):
-            if table.decomposed:
-                continue
-            rows = self._direct_rows(table)
-            if len(rows) != 1:
-                continue
-            cells = [
-                c
-                for c in rows[0].children
-                if isinstance(c, Tag) and c.name in ("td", "th")
-            ]
-            non_empty_cells = [
-                c for c in cells if c.get_text(strip=True) or c.find("img")
-            ]
-            if len(non_empty_cells) > 1:
-                continue
-            for cell in cells:
-                if cell in non_empty_cells:
-                    cell.name = "div"
-                else:
-                    cell.decompose()
-            rows[0].name = "div"
-            for child in list(table.children):
-                if isinstance(child, Tag) and child.name in ("tbody", "thead", "tfoot"):
-                    child.name = "div"
-            table.name = "div"
+        unwrap_single_row_layout_tables(
+            soup,
+            is_layout=lambda _table, cells: (
+                sum(1 for c in cells if c.get_text(strip=True) or c.find("img")) <= 1
+            ),
+            rename_wrappers_to_div=True,
+        )
 
     @classmethod
     def _is_before_first_article(cls, node: Tag, root: Tag) -> bool:
@@ -211,7 +187,7 @@ class BahiaLegislaScraper(BaseScraper):
             if m and int(m.group(1)) <= 10:
                 return True
         style = str(img.get("style") or "")
-        m_style = re.search(r"height\s*:\s*(\d+)\s*px", style, re.IGNORECASE)
+        m_style = re.search(r"(?:^|[;\s])height\s*:\s*(\d+)\s*px", style, re.IGNORECASE)
         if m_style and int(m_style.group(1)) <= 10:
             return True
         return False

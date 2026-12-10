@@ -8,13 +8,17 @@ from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup, Tag
 
-from legisbr.core.convert import clean_norm_soup, wrap_html
+from legisbr.core.convert import clean_norm_soup, remove_summary_element, wrap_html
 from legisbr.core.document import Document
 from legisbr.core.query import SearchCapabilities
 from legisbr.core.scraper import (
     DEFAULT_INVALID_SITUATION,
     DEFAULT_VALID_SITUATION,
     BaseScraper,
+)
+from legisbr.scrapers.states._html import (
+    direct_table_rows,
+    unwrap_single_row_layout_tables,
 )
 
 TYPES = {
@@ -38,9 +42,15 @@ SITUATIONS = {
 _NSF_BASE = "/appls/legislacao/secoge/govato.nsf"
 _YEAR_FIELD_NAMES = ("wano", "$246")
 _SUMMARY_FIELD_NAMES = ("wementa", "Ato_Ementa", "$246")
-_SUMMARY_NORMALIZE_RE = re.compile("[^\\w]", re.UNICODE)
 _RE_REVOKED_NOTE = re.compile(
     "\\bRevogad[ao]\\b\\s+(?:pela|pelo|por)\\b", re.IGNORECASE
+)
+_RE_PROVISION_REF = re.compile(
+    r"(?:§|\b(?:art(?:igo)?\.?|par[aá]grafo|inciso|al[ií]nea|item|anexo|caput|dispositivo)\b)",
+    re.IGNORECASE,
+)
+_RE_CLAUSE_SPLIT = re.compile(
+    r"[;\n]|(?<!\bart)(?<!\binc)(?<!\bpar)(?<!\bn)\.\s+", re.IGNORECASE
 )
 _GLUED_NUMERO_RE = re.compile(r"(?<=[A-Za-zÀ-ÿ])(n[º°])", re.IGNORECASE)
 _DISCLAIMER_RE = re.compile(
@@ -159,10 +169,6 @@ class MSAlemsScraper(BaseScraper):
         notes_cell = notes_label.find_parent("td")
         return notes_cell if isinstance(notes_cell, Tag) else None
 
-    @staticmethod
-    def _normalize_for_compare(text: str) -> str:
-        return _SUMMARY_NORMALIZE_RE.sub("", text).casefold()
-
     @classmethod
     def _remove_summary_element(cls, body: Tag, summary: str) -> None:
         if not summary:
@@ -170,47 +176,20 @@ class MSAlemsScraper(BaseScraper):
         notes_root = cls._notes_container(body)
         if not isinstance(notes_root, Tag):
             return
-        normalized_summary = cls._normalize_for_compare(summary)
-        if not normalized_summary:
-            return
-        tag_priority = {
-            "table": 0,
-            "td": 1,
-            "div": 2,
-            "p": 3,
-            "i": 4,
-            "span": 5,
-            "font": 6,
-        }
-        candidates: list[tuple[int, int, int, Tag]] = []
-        for tag in notes_root.find_all(
-            ["table", "td", "div", "p", "i", "span", "font"]
-        ):
-            tag_text = tag.get_text(" ", strip=True)
-            normalized_tag = cls._normalize_for_compare(tag_text)
-            if not normalized_tag or normalized_summary not in normalized_tag:
-                continue
-            if "notas" in tag_text.casefold():
-                continue
-            candidates.append(
-                (
-                    0 if normalized_tag == normalized_summary else 1,
-                    tag_priority.get(tag.name, 99),
-                    len(normalized_tag),
-                    tag,
-                )
-            )
-        if not candidates:
-            return
-        _, _, _, best_tag = min(candidates, key=lambda item: item[:3])
-        best_tag.decompose()
+        remove_summary_element(notes_root, summary)
 
     @classmethod
     def _has_revogada_note(cls, body: Tag) -> bool:
         notes_root = cls._notes_container(body)
         if not isinstance(notes_root, Tag):
             return False
-        return bool(_RE_REVOKED_NOTE.search(notes_root.get_text(" ", strip=True)))
+        raw_text = notes_root.get_text("\n", strip=True)
+        for clause in _RE_CLAUSE_SPLIT.split(raw_text):
+            for match in _RE_REVOKED_NOTE.finditer(clause):
+                prefix = clause[: match.start()]
+                if not _RE_PROVISION_REF.search(prefix):
+                    return True
+        return False
 
     async def _load_type_year_index(
         self, type_name: str, type_path: str
@@ -220,6 +199,10 @@ class MSAlemsScraper(BaseScraper):
             return cached
         cat_url = self._view_entries_url(type_path, start=1, count=200)
         cat_root = ET.fromstring((await self.http.request(cat_url)).text)
+        if cat_root.tag != "viewentries":
+            raise ValueError(
+                f"Unexpected Domino XML root tag {cat_root.tag!r} at {cat_url}"
+            )
         year_index = self._build_type_year_index(cat_root)
         self._type_year_index[type_name] = year_index
         return year_index
@@ -239,6 +222,10 @@ class MSAlemsScraper(BaseScraper):
             type_path, start=expand_pos, count=doc_count + 1, expand=expand_pos
         )
         docs_root = ET.fromstring((await self.http.request(docs_url)).text)
+        if docs_root.tag != "viewentries":
+            raise ValueError(
+                f"Unexpected Domino XML root tag {docs_root.tag!r} at {docs_url}"
+            )
         prefix = f"{expand_pos}."
         docs: list[dict] = []
         for entry in docs_root.findall("viewentry"):
@@ -262,26 +249,10 @@ class MSAlemsScraper(BaseScraper):
         """Insert missing space before glued `nº` / `n°` (e.g. `MSnº` -> `MS nº`)."""
         return _GLUED_NUMERO_RE.sub(r" \1", title).strip()
 
-    @staticmethod
-    def _direct_rows(table: Tag) -> list[Tag]:
-        rows: list[Tag] = []
-        for child in table.children:
-            if not isinstance(child, Tag):
-                continue
-            if child.name == "tr":
-                rows.append(child)
-            elif child.name in ("tbody", "thead", "tfoot"):
-                rows.extend(
-                    tr
-                    for tr in child.children
-                    if isinstance(tr, Tag) and tr.name == "tr"
-                )
-        return rows
-
     @classmethod
     def _is_domino_toolbar(cls, table: Tag) -> bool:
         """Identify Domino's 1-row top action toolbar (`Sair Editar Excluir Novo Anexo`)."""
-        rows = cls._direct_rows(table)
+        rows = direct_table_rows(table)
         if len(rows) != 1:
             return False
         text = " ".join(table.get_text(" ", strip=True).split()).casefold()
@@ -368,19 +339,10 @@ class MSAlemsScraper(BaseScraper):
     @classmethod
     def _unwrap_layout_tables(cls, body: Tag) -> None:
         """Unwrap Domino's 1-row `border="0"` layout wrapper tables while preserving real data tables."""
-        for table in list(body.find_all("table")):
-            if table.decomposed:
-                continue
-            rows = cls._direct_rows(table)
-            if len(rows) != 1:
-                continue
+
+        def _is_domino_layout(table: Tag, cells: list[Tag]) -> bool:
             border = str(table.get("border") or "").strip()
-            cells = [
-                c
-                for c in rows[0].children
-                if isinstance(c, Tag) and c.name in ("td", "th")
-            ]
-            is_layout = (
+            return (
                 border == "0"
                 or len(cells) <= 1
                 or (
@@ -390,21 +352,8 @@ class MSAlemsScraper(BaseScraper):
                     )
                 )
             )
-            if not is_layout:
-                continue
-            for tr in rows:
-                for cell in list(tr.children):
-                    if not isinstance(cell, Tag) or cell.name not in ("td", "th"):
-                        continue
-                    if not cell.get_text(strip=True) and not cell.find("img"):
-                        cell.decompose()
-                    else:
-                        cell.name = "div"
-                tr.unwrap()
-            for child in list(table.children):
-                if isinstance(child, Tag) and child.name in ("tbody", "thead", "tfoot"):
-                    child.unwrap()
-            table.unwrap()
+
+        unwrap_single_row_layout_tables(body, is_layout=_is_domino_layout)
 
         # Domino uses nested `<ul>` without `<li>` solely for left indentation around headers.
         for ul in list(body.find_all("ul")):

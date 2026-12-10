@@ -304,6 +304,23 @@ class TestPortalParsing:
         assert TocantinsScraper._extract_total_count(soup) is None
         assert scraper._parse_total_pages(soup, first_page_size=20) == 5
 
+    def test_parse_total_pages_prefers_explicit_page_info_over_first_page_size_division(
+        self,
+    ):
+        scraper = _make_scraper()
+        html = _make_listing_html(
+            count_banner="138 resultados",
+            nav_html=(
+                '<nav aria-label="Paginação" class="paginacao">'
+                '<p class="paginacao-info">Mostrando 1–20 de 138 resultados (página 1 de 7)</p>'
+                "</nav>"
+            ),
+        )
+        soup = BeautifulSoup(html, "lxml")
+        # Even if 1 card on page 1 was malformed/skipped (19 instead of 20),
+        # explicit "página 1 de 7" must win over calc_pages(138, 19) == 8.
+        assert scraper._parse_total_pages(soup, first_page_size=19) == 7
+
     @pytest.mark.asyncio
     async def test_fetch_falls_back_to_document_url_does_not_mutate_ref_and_sniffs_pdf(
         self,

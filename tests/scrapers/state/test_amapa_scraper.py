@@ -188,6 +188,81 @@ async def test_fetch_passes_imprimir_url_as_base_url_for_inlining_images():
     assert doc.document_url == f"{PORTAL}/legislacao/1660"
 
 
+async def test_total_counter_handles_singular_item_and_thousands_separator():
+    scraper = make_scraper(AmapaAlapScraper)
+    singular = _html(
+        "listing.html",
+        **{
+            "<strong>131</strong> itens encontrados": "<strong>1</strong> item encontrado"
+        },
+    )
+    scraper.http.request = AsyncMock(return_value=singular)
+    refs = await _list(scraper)
+    assert len(refs) == 4
+    scraper.http.request.assert_awaited_once()
+
+    # Dot-formatted total (e.g. 1.050 itens encontrados -> 53 pages).
+    from legisbr.scrapers.states.ap import _TOTAL_RE
+
+    match = _TOTAL_RE.search("Exibindo 1 - 20 de 1.050 itens encontrados")
+    assert match is not None
+    assert int(match.group(1).replace(".", "")) == 1050
+
+
+async def test_capabilities_native_year_false_and_search_refs_scans_prior_bill_years():
+    from legisbr.core.query import Query, SearchCapabilities, UnsupportedQueryError
+
+    assert AmapaAlapScraper.capabilities == SearchCapabilities(
+        native_year=False, native_type=True
+    )
+
+    scraper = make_scraper(AmapaAlapScraper, years=range(2010, 2018))
+    with pytest.raises(UnsupportedQueryError):
+        [
+            ref
+            async for ref in scraper.search_refs(
+                Query(years=2015, type="Lei Ordinária"), strict_native=True
+            )
+        ]
+
+    # strict_native=True permits type-only queries without year.
+    scraper.http.request = AsyncMock(return_value=_html("listing_empty.html"))
+    assert [
+        ref
+        async for ref in scraper.search_refs(
+            Query(type="Lei Ordinária"), strict_native=True
+        )
+    ] == []
+
+    # Lei 1890/2015 originates from a 2012 bill (?ano=2012).
+    # Searching years=2015 must scan backwards from 2015 (skipping 2016-2017), find it at 2012, and stop on limit=1.
+    listing_2012 = _html(
+        "listing.html", **{"<strong>131</strong>": "<strong>4</strong>"}
+    )
+    queried_years: list[int] = []
+
+    async def fake_request(url: str, **_kwargs):
+        q = {k: v[0] for k, v in parse_qs(urlsplit(url).query).items()}
+        yr = int(q["ano"])
+        queried_years.append(yr)
+        if yr == 2012:
+            return listing_2012
+        return _html("listing_empty.html")
+
+    scraper.http.request = AsyncMock(side_effect=fake_request)
+    refs = [
+        ref
+        async for ref in scraper.search_refs(
+            Query(years=2015, number=1890, type="Lei Ordinária", limit=1),
+            strict_native=False,
+        )
+    ]
+    assert len(refs) == 1
+    assert refs[0]["year"] == 2015
+    assert "1890" in refs[0]["title"]
+    assert queried_years == [2015, 2014, 2013, 2012]
+
+
 @pytest.mark.integration
 async def test_live_2012_complementary_laws(integration_scraper_factory):
     async with integration_scraper_factory(AmapaAlapScraper, year=2012) as scraper:

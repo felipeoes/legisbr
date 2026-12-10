@@ -279,6 +279,118 @@ class TestFetch:
         with pytest.raises(ValueError, match="no text"):
             await scraper.fetch(ref)
 
+    async def test_fetch_routes_binary_containers_and_images_through_bytes_to_markdown(
+        self,
+    ):
+        import io
+        import zipfile
+        from unittest.mock import patch
+
+        png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+        zip_buf = io.BytesIO()
+        with zipfile.ZipFile(zip_buf, "w") as zf:
+            zf.writestr("anexo.txt", "conteudo")
+        zip_bytes = zip_buf.getvalue()
+        odt_buf = io.BytesIO()
+        with zipfile.ZipFile(odt_buf, "w") as zf:
+            zf.writestr("mimetype", "application/vnd.oasis.opendocument.text")
+            zf.writestr("content.xml", "<office:document-content/>")
+            zf.writestr("META-INF/manifest.xml", "<manifest:manifest/>")
+        odt_bytes = odt_buf.getvalue()
+        markdown = "Texto convertido de anexo paulista com conteúdo suficiente. " * 2
+
+        # Raster image bytes must go through bytes_to_markdown rather than HTML decoding.
+        scraper = make_scraper(SaoPauloAlespScraper)
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_response(png_bytes, content_type="image/png")
+        )
+        with patch(
+            "legisbr.scrapers.states.sp.bytes_to_markdown",
+            new=AsyncMock(return_value=markdown),
+        ) as mock_b2m:
+            doc = await scraper.fetch(
+                _ref(
+                    type="Decreto",
+                    text_url="https://www.al.sp.gov.br/repositorio/anexo.png",
+                )
+            )
+        mock_b2m.assert_awaited_once()
+        assert doc.text_markdown == markdown.strip()
+        assert doc.raw == png_bytes
+
+        # Generic ZIP and ODT archives must route through bytes_to_markdown and fail visibly.
+        for payload, ext_name in ((zip_bytes, "anexo.zip"), (odt_bytes, "anexo.odt")):
+            scraper_bin = make_scraper(SaoPauloAlespScraper)
+            scraper_bin.http.request = AsyncMock(
+                return_value=make_mock_response(
+                    payload, content_type="application/octet-stream"
+                )
+            )
+            with pytest.raises(ValueError, match="Unsupported Office/ZIP format"):
+                await scraper_bin.fetch(
+                    _ref(
+                        type="Decreto",
+                        text_url=f"https://www.al.sp.gov.br/repositorio/{ext_name}",
+                    )
+                )
+
+    async def test_list_documents_early_break_cancels_in_flight_paginate_tasks(self):
+        import asyncio
+        from contextlib import aclosing
+
+        scraper = make_scraper(SaoPauloAlespScraper, workers=4)
+        page2_started = asyncio.Event()
+        page2_cancelled = False
+
+        async def fake_request(url: str, **_kwargs):
+            nonlocal page2_cancelled
+            page = int(_query(url)["page"])
+            if page == 0:
+                return make_mock_json_response(
+                    {
+                        **LISTING,
+                        "content": [LISTING["content"][0]],
+                        "totalElements": 3000,
+                    }
+                )
+            if page == 1:
+                page2_started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                if page == 1:
+                    page2_cancelled = True
+                raise
+
+        scraper.http.request = AsyncMock(side_effect=fake_request)
+        async with aclosing(scraper.list_documents(2012)) as stream:
+            first = await anext(stream)
+            assert first["year"] == 2012
+            await asyncio.wait_for(page2_started.wait(), timeout=2.0)
+
+        assert page2_cancelled is True
+
+    async def test_iter_year_refs_narrows_types_natively_via_id_tipo_norma(self):
+        scraper = make_scraper(SaoPauloAlespScraper)
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_json_response(
+                {**LISTING, "content": [LISTING["content"][0]], "totalElements": 1}
+            )
+        )
+        refs = [r async for r in scraper._iter_year_refs(2012, ["Lei"])]
+        assert len(refs) == len(SITUATIONS)
+        assert all(
+            _query(call.args[0]).get("idTipoNorma") == str(TYPES["Lei"])
+            for call in scraper.http.request.await_args_list
+        )
+
+        # Unknown type makes zero HTTP requests.
+        scraper.http.request.reset_mock()
+        assert [
+            r async for r in scraper._iter_year_refs(2012, ["TipoInexistente"])
+        ] == []
+        scraper.http.request.assert_not_awaited()
+
 
 class TestSearchRefs:
     async def test_normalizes_number_and_handles_situation_aliases_substrings_and_unknowns(
@@ -367,6 +479,31 @@ class TestSearchRefs:
             row, year=None, situation="Sem revogação expressa"
         )
         assert parsed["year"] == 2012
+
+    async def test_search_refs_reports_malformed_row_via_on_error_and_continues(self):
+        from legisbr.core.query import Query
+
+        good_row = LISTING["content"][0]
+        bad_row = {"tipo": "Lei", "nomeNorma": "Broken row without idNorma"}
+        errors: list[tuple[dict, Exception]] = []
+        scraper = make_scraper(SaoPauloAlespScraper)
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_json_response(
+                {**LISTING, "content": [bad_row, good_row], "totalElements": 2}
+            )
+        )
+        refs = [
+            ref
+            async for ref in scraper.search_refs(
+                Query(years=2012, situation="Sem revogação expressa"),
+                strict_native=True,
+                on_error=lambda err_ref, exc: errors.append((err_ref, exc)),
+            )
+        ]
+        assert len(refs) == 1
+        assert refs[0]["document_url"].endswith(f"/norma/{good_row['idNorma']}")
+        assert len(errors) == 1
+        assert isinstance(errors[0][1], KeyError)
 
 
 @pytest.mark.integration

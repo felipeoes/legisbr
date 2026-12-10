@@ -7,6 +7,7 @@ from urllib.parse import urlencode, urljoin
 
 from bs4 import BeautifulSoup, Tag
 
+from legisbr.core._markdown import _C1_RE, _from_cp1252
 from legisbr.core.convert import (
     calc_pages,
     clean_norm_soup,
@@ -16,6 +17,7 @@ from legisbr.core.convert import (
 )
 from legisbr.core.document import Document
 from legisbr.core.scraper import DEFAULT_VALID_SITUATION, BaseScraper
+from legisbr.scrapers.states._html import unwrap_single_row_layout_tables
 
 logger = logging.getLogger(__name__)
 
@@ -40,7 +42,6 @@ _PDF_STUB_MIN_BODY_LEN = 150
 _TYPE_ID_TO_SUFFIX = {v["id"]: v["url_suffix"] for v in TYPES.values()}
 _SPECIAL_RE = re.compile("[^a-zA-ZÀ-ÿ0-9\\s]")
 _SPACE_RE = re.compile("\\s+")
-_C1_RE = re.compile(r"[\x80-\x9f]")
 _EPIGRAFE_RE = re.compile(
     r"\b(?:LEI|DECRETO|EMENDA|PORTARIA|RESOLU[ÇC][ÃA]O|CONSTITUI[ÇC][ÃA]O)\b",
     re.IGNORECASE,
@@ -61,10 +62,7 @@ _CONCAT_HTML_SPLIT_RE = re.compile(
 
 def _decode_cp1252_c1(text: str) -> str:
     """Decode raw CP1252 C1 control bytes (`0x80`–`0x9F`) left by Latin-1 decoding."""
-    return _C1_RE.sub(
-        lambda m: bytes([ord(m.group())]).decode("cp1252", errors="ignore"),
-        text,
-    )
+    return _C1_RE.sub(_from_cp1252, text)
 
 
 class LegislaGoias(BaseScraper):
@@ -152,62 +150,20 @@ class LegislaGoias(BaseScraper):
         return pdf_link
 
     @staticmethod
-    def _direct_rows(table: Tag) -> list[Tag]:
-        """Return direct `<tr>` children of *table* (looking through direct `<tbody>`)."""
-        rows: list[Tag] = []
-        for child in table.children:
-            if not isinstance(child, Tag):
-                continue
-            if child.name == "tr":
-                rows.append(child)
-            elif child.name in ("tbody", "thead", "tfoot"):
-                rows.extend(
-                    tr
-                    for tr in child.children
-                    if isinstance(tr, Tag) and tr.name == "tr"
-                )
-        return rows
-
-    @classmethod
-    def _is_layout_table(cls, table: Tag) -> bool:
+    def _is_layout_cells(_table: Tag, cells: list[Tag]) -> bool:
         """Identify Goiás's 1-row outer layout wrapper tables without touching annex tables."""
-        rows = cls._direct_rows(table)
-        if len(rows) != 1:
-            return False
-        cells = [
-            c for c in rows[0].children if isinstance(c, Tag) and c.name in ("td", "th")
-        ]
-        if not cells:
-            return True
-        if len(cells) == 1:
+        if len(cells) <= 1:
             return True
         if len(cells) == 2:
-            empties = [
+            return any(
                 not cell.get_text(strip=True) and not cell.find("img") for cell in cells
-            ]
-            return any(empties)
+            )
         return False
 
     @classmethod
     def _unwrap_layout_tables(cls, root: Tag) -> None:
         """Unwrap Goiás's 1-row layout wrapper tables while preserving real data tables."""
-        for table in list(root.find_all("table")):
-            if table.decomposed or not cls._is_layout_table(table):
-                continue
-            rows = cls._direct_rows(table)
-            for tr in rows:
-                for cell in list(tr.children):
-                    if not isinstance(cell, Tag) or cell.name not in ("td", "th"):
-                        continue
-                    if not cell.get_text(strip=True) and not cell.find("img"):
-                        cell.decompose()
-                    else:
-                        cell.name = "div"
-                tr.unwrap()
-            for child in list(table.children):
-                if isinstance(child, Tag) and child.name in ("tbody", "thead", "tfoot"):
-                    child.unwrap()
-            table.unwrap()
+        unwrap_single_row_layout_tables(root, is_layout=cls._is_layout_cells)
 
     @classmethod
     def _strip_header_table(cls, root: Tag) -> None:
@@ -347,17 +303,25 @@ class LegislaGoias(BaseScraper):
         self, doc: dict, doc_detail: dict, *, norm_type: str, situation: str
     ) -> dict:
         """Build the normalized document metadata dict."""
-        title_type = norm_type or (doc_detail.get("tipo_legislacao") or {}).get(
-            "nome", "Norma"
+        title_type = (
+            norm_type
+            or (doc_detail.get("tipo_legislacao") or {}).get("nome")
+            or "Norma"
         )
+        numero = doc_detail.get("numero") or doc.get("numero") or ""
+        year = doc_detail.get("ano") or doc.get("ano") or doc.get("year") or ""
+        title_head = " ".join(
+            part for part in (title_type, str(numero).strip()) if part
+        )
+        title = f"{title_head} de {year}".strip() if year else title_head
         return {
             "id": doc_detail["id"],
-            "norm_number": doc_detail.get("numero", ""),
-            "year": doc_detail.get("ano", doc.get("ano", "")),
+            "norm_number": numero,
+            "year": year,
             "type": norm_type,
             "situation": situation,
-            "date": doc_detail.get("data_legislacao", ""),
-            "title": f"{title_type} {doc_detail.get('numero', '')} de {doc_detail.get('ano', doc.get('ano', ''))}".strip(),
+            "date": doc_detail.get("data_legislacao") or "",
+            "title": title,
             "summary": _decode_cp1252_c1((doc_detail.get("ementa") or "").strip()),
         }
 
@@ -397,7 +361,7 @@ class LegislaGoias(BaseScraper):
     async def fetch(self, doc: dict) -> Document | None:
         """Get document info from the detail API and choose HTML or PDF content."""
         doc_id = doc["id"]
-        numero = doc.get("numero", "")
+        numero = doc.get("numero") or ""
         tipo_legislacao = doc.get("tipo_legislacao") or {}
         tipo_id = tipo_legislacao.get("id")
         html_link = self._build_document_url(doc_id, tipo_id, numero)
@@ -449,7 +413,7 @@ class LegislaGoias(BaseScraper):
             )
         error_msg = "doesn't work properly without JavaScript enabled"
         if error_msg.lower() in doc_info["text_markdown"].lower():
-            logger.warning(f"Invalid doc ID: {doc_id}. Year: {doc_detail['ano']}")
+            logger.warning(f"Invalid doc ID: {doc_id}. Year: {doc_detail.get('ano')}")
             raise ValueError("Document contains JavaScript error message")
         return Document(**doc_info)
 
@@ -482,18 +446,27 @@ class LegislaGoias(BaseScraper):
         async with aclosing(self.paginate(fetch_page, pages)) as refs:
             async for ref in refs:
                 norm_type = ref.get("tipo_legislacao") or {}
+                norm_name = norm_type.get("nome") or ""
+                ref_numero = ref.get("numero") or ""
+                ref_year = ref.get("ano") or year
                 row_situation = (
                     (ref.get("estado_legislacao") or {}).get("nome") or ""
                 ).strip()
                 row_summary = _decode_cp1252_c1((ref.get("ementa") or "").strip())
+                title_head = " ".join(
+                    part for part in (norm_name, str(ref_numero).strip()) if part
+                )
+                title = (
+                    f"{title_head} de {ref_year}".strip() if ref_year else title_head
+                )
                 yield {
                     **ref,
                     "year": year,
-                    "type": norm_type.get("nome", ""),
-                    "title": f"{norm_type.get('nome', '')} {ref.get('numero', '')} de {ref.get('ano', year)}".strip(),
+                    "type": norm_name,
+                    "title": title,
                     "summary": row_summary,
                     "document_url": self._build_document_url(
-                        ref["id"], norm_type.get("id"), ref.get("numero", "")
+                        ref["id"], norm_type.get("id"), str(ref_numero)
                     ),
                     "situation": row_situation or DEFAULT_VALID_SITUATION,
                 }

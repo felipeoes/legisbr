@@ -30,7 +30,6 @@ class AcreLegisScraper(BaseScraper):
 
     name = "ACRE"
     yearless = True
-    year_regex = re.compile(r"\b((?:19|20)\d{2})\b")
     types = TYPES
     situations = SITUATIONS
     base_url = "https://legis.ac.gov.br/principal"

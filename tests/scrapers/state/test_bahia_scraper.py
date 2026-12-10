@@ -549,3 +549,78 @@ class TestFetch:
         assert result.errors == 0
         assert max_active_listing == 2
         assert max_active_total == 4
+
+    @pytest.mark.asyncio
+    async def test_fetch_caps_embedded_image_downloads_at_inflight_semaphore(self):
+        import asyncio
+
+        from legisbr.core.images import DEFAULT_MAX_IMAGE_BYTES
+
+        png_bytes = (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+            b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01"
+            b"\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+        imgs = "".join(
+            f'<img src="/sites/default/files/img_{i}.png"/>' for i in range(8)
+        )
+        html = (
+            '<html><body><div class="field--name-body">'
+            "<p>Art. 1º Norma baiana com múltiplas imagens em anexo para teste de concorrência.</p>"
+            f"{imgs}</div></body></html>"
+        )
+        scraper = _make_scraper(workers=8)
+        active = 0
+        max_active = 0
+        img_max_bytes: list[int | None] = []
+
+        async def fake_request(url: str, **kwargs):
+            nonlocal active, max_active
+            active += 1
+            max_active = max(max_active, active)
+            try:
+                await asyncio.sleep(0.015)
+                if url.endswith(".png"):
+                    img_max_bytes.append(kwargs.get("max_bytes"))
+                    return make_mock_response(png_bytes, content_type="image/png")
+                return make_mock_response(html)
+            finally:
+                active -= 1
+
+        scraper.http.request = AsyncMock(side_effect=fake_request)
+        doc = await scraper.fetch(
+            {
+                "title": "LEI Nº 10",
+                "type": "Lei Ordinária",
+                "year": 2024,
+                "situation": "Não consta revogação expressa",
+                "_html_link": "/documentos/lei-10",
+            }
+        )
+        assert doc is not None
+        assert len(img_max_bytes) == 8
+        assert all(mb == DEFAULT_MAX_IMAGE_BYTES for mb in img_max_bytes)
+        assert max_active <= 4
+
+    def test_decorative_divider_img_anchors_height_css_property(self):
+        soup = BeautifulSoup(
+            '<img id="a" src="/a.png" style="min-height: 10px; width: 200px"/>'
+            '<img id="b" src="/b.png" style="line-height: 8px; width: 200px"/>'
+            '<img id="c" src="/c.png" style="max-height: 6px"/>'
+            '<img id="d" src="/d.png" style="height: 6px"/>'
+            '<img id="e" src="/e.png" style="width: 100px; height: 8px"/>'
+            '<img id="f" src="/f.png" style="width:100px;height:10px"/>',
+            "lxml",
+        )
+        assert (
+            BahiaLegislaScraper._is_decorative_divider_img(soup.find(id="a")) is False
+        )
+        assert (
+            BahiaLegislaScraper._is_decorative_divider_img(soup.find(id="b")) is False
+        )
+        assert (
+            BahiaLegislaScraper._is_decorative_divider_img(soup.find(id="c")) is False
+        )
+        assert BahiaLegislaScraper._is_decorative_divider_img(soup.find(id="d")) is True
+        assert BahiaLegislaScraper._is_decorative_divider_img(soup.find(id="e")) is True
+        assert BahiaLegislaScraper._is_decorative_divider_img(soup.find(id="f")) is True

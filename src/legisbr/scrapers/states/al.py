@@ -4,7 +4,7 @@ import asyncio
 import base64
 import logging
 import re
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import aclosing
 from typing import Any
 from urllib.parse import quote
@@ -25,8 +25,13 @@ from legisbr.core.query import (
     match_type_entry,
     matches_query,
     normalize_number,
+    normalize_search_text,
 )
-from legisbr.core.scraper import DEFAULT_VALID_SITUATION, BaseScraper
+from legisbr.core.scraper import (
+    DEFAULT_VALID_SITUATION,
+    BaseScraper,
+    _search_error_handler,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -137,17 +142,17 @@ class AlagoasSefazScraper(BaseScraper):
             or doc_info.get("type")
             or ""
         ).strip()
+        if norm_type.casefold() == "desconhecido":
+            norm_type = ""
         number = (
             doc_info["numeroDocumento"]
             if doc_info.get("numeroDocumento") is not None
             else doc_info.get("number", "")
         )
         year = int(doc_info.get("year") or doc_info.get("_year") or 0)
-        title = f"{norm_type} {number} de {year}".strip()
         if not norm_type:
-            norm_type = self._infer_type_from_title(title)
-            if norm_type:
-                title = f"{norm_type} {number} de {year}".strip()
+            norm_type = self._infer_type_from_title(str(doc_info.get("title") or ""))
+        title = f"{norm_type} {number} de {year}".strip()
         ext = ".pdf"
         pdf_bytes = b""
         try:
@@ -168,7 +173,7 @@ class AlagoasSefazScraper(BaseScraper):
                 norm_type = self._infer_type_from_title(full_filename.replace("_", " "))
                 if norm_type:
                     title = f"{norm_type} {number} de {year}".strip()
-            if year < 2000 and ext == ".pdf":
+            if 0 < year < 2000 and ext == ".pdf":
                 if self.ocr:
                     text_markdown = await self.ocr.pdf(pdf_bytes)
                 else:
@@ -178,7 +183,7 @@ class AlagoasSefazScraper(BaseScraper):
                     text_markdown = await bytes_to_markdown(
                         pdf_bytes,
                         "",
-                        self.base_url,
+                        doc_link,
                         self.http,
                         self.ocr,
                         pdf_executor=self.pdf_executor,
@@ -188,7 +193,7 @@ class AlagoasSefazScraper(BaseScraper):
                 text_markdown = await bytes_to_markdown(
                     pdf_bytes,
                     "",
-                    self.base_url,
+                    doc_link,
                     self.http,
                     self.ocr,
                     pdf_executor=self.pdf_executor,
@@ -255,12 +260,17 @@ class AlagoasSefazScraper(BaseScraper):
             "situation": DEFAULT_VALID_SITUATION,
         }
 
-    async def list_documents(self, year: int) -> AsyncIterator[dict]:
-        params = self._build_params(year)
+    async def _list_params(
+        self, year: int, params: dict[str, Any]
+    ) -> AsyncIterator[DocRef]:
         data = (
             await self.http.request(self._build_url(), method="POST", json=params)
         ).json()
-        if not isinstance(data, dict):
+        if (
+            not isinstance(data, dict)
+            or not isinstance(data.get("registrosTotais"), int)
+            or isinstance(data.get("registrosTotais"), bool)
+        ):
             raise ValueError("Malformed Alagoas listing response on page 1")
         pages = calc_pages(
             data["registrosTotais"], data.get("registrosPorPagina") or 10
@@ -312,6 +322,44 @@ class AlagoasSefazScraper(BaseScraper):
                         continue
                     seen_urls.add(url)
                     yield ref
+
+    async def list_documents(self, year: int) -> AsyncIterator[dict]:
+        async with aclosing(self._list_params(year, self._build_params(year))) as refs:
+            async for ref in refs:
+                yield ref
+
+    async def _iter_year_refs(
+        self, year: int | None, types: Sequence[str] | None
+    ) -> AsyncIterator[DocRef]:
+        """Honor native ``--types`` narrowing via ``especieLegislativa``."""
+        if year is None:
+            return
+        if types is None:
+            async with aclosing(self.list_documents(year)) as refs:
+                async for ref in refs:
+                    yield ref
+            return
+        wanted = {normalize_search_text(t) for t in types}
+        if not wanted:
+            return
+        selected = [
+            (name, code)
+            for name, code in TYPES.items()
+            if normalize_search_text(name) in wanted
+        ]
+        for type_name, type_code in selected:
+            params = self._build_params(year, type_code=type_code)
+            try:
+                async with aclosing(self._list_params(year, params)) as refs:
+                    async for ref in refs:
+                        yield ref
+            except Exception as exc:
+                error_ref: DocRef = {"year": year, "type": type_name}
+                search_handler = _search_error_handler.get()
+                if search_handler is not None:
+                    await search_handler(error_ref, exc)
+                else:
+                    await self.error(error_ref, exc)
 
     async def search_refs(
         self,

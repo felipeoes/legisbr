@@ -11,7 +11,7 @@ Document: GET ``/ato-normativo/{path}/{id}`` returns full HTML content.
 from __future__ import annotations
 
 import re
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import aclosing
 from contextvars import Token
 from dataclasses import replace
@@ -121,6 +121,13 @@ class SantaCatarinaScraper(BaseScraper):
         raw_type = prefix_match.group(1).strip() if prefix_match else title
         return cls._title_case_type(raw_type) if raw_type.isupper() else raw_type
 
+    @classmethod
+    def _infer_listing_type(cls, title: str, fallback: str) -> str:
+        try:
+            return cls._infer_type(" ".join(title.split()))
+        except ValueError:
+            return fallback
+
     @staticmethod
     def _find_meta_content(soup: BeautifulSoup, name: str) -> str:
         target = name.casefold()
@@ -163,7 +170,7 @@ class SantaCatarinaScraper(BaseScraper):
     async def fetch(self, doc_info: dict) -> Document:
         """Fetch the server-rendered document HTML and convert to markdown."""
         doc_info = dict(doc_info)
-        if not doc_info.get("constitution"):
+        if not doc_info.get("_constitution"):
             doc_info["type"] = self._infer_type(" ".join(doc_info["title"].split()))
         document_url = doc_info["document_url"]
         response = await self.http.request(document_url)
@@ -226,7 +233,7 @@ class SantaCatarinaScraper(BaseScraper):
                     "title": "Constituição do Estado de Santa Catarina",
                     "document_url": f"{self.base_url}{path}",
                     "situation": DEFAULT_VALID_SITUATION,
-                    "constitution": True,
+                    "_constitution": True,
                 }
             return
 
@@ -241,7 +248,7 @@ class SantaCatarinaScraper(BaseScraper):
             emitted += 1
             yield {
                 "year": year,
-                "type": norm_type,
+                "type": self._infer_listing_type(title, norm_type),
                 "title": title,
                 "document_url": urljoin(self.base_url, href),
                 "situation": DEFAULT_VALID_SITUATION,
@@ -262,7 +269,7 @@ class SantaCatarinaScraper(BaseScraper):
                 return [
                     {
                         "year": year,
-                        "type": norm_type,
+                        "type": self._infer_listing_type(title, norm_type),
                         "title": title,
                         "document_url": urljoin(self.base_url, href),
                         "situation": DEFAULT_VALID_SITUATION,
@@ -297,12 +304,57 @@ class SantaCatarinaScraper(BaseScraper):
             for href, title in new_links:
                 yield {
                     "year": year,
-                    "type": norm_type,
+                    "type": self._infer_listing_type(title, norm_type),
                     "title": title,
                     "document_url": urljoin(self.base_url, href),
                     "situation": DEFAULT_VALID_SITUATION,
                 }
             page += 1
+
+    async def _iter_year_refs(
+        self, year: int | None, types: Sequence[str] | None
+    ) -> AsyncIterator[DocRef]:
+        if types is None or year is None:
+            async with aclosing(super()._iter_year_refs(year, types)) as refs:
+                async for ref in refs:
+                    yield ref
+            return
+        selected: dict[str, set[str] | None] = {}
+        for requested in types:
+            branch_match = match_type_entry(TYPES, requested)
+            if branch_match is not None:
+                selected[branch_match[0]] = None
+                continue
+            norm_key = normalize_search_text(requested)
+            branch_names = _NORM_TYPE_BRANCHES.get(norm_key)
+            if branch_names is None:
+                continue
+            for branch_name in branch_names:
+                existing = selected.get(branch_name)
+                if branch_name in selected and existing is None:
+                    continue
+                if existing is None:
+                    selected[branch_name] = {norm_key}
+                else:
+                    existing.add(norm_key)
+        for branch_name, wanted_norm_types in selected.items():
+            try:
+                async with aclosing(
+                    self.list_type(year, branch_name, TYPES[branch_name])
+                ) as refs:
+                    async for ref in refs:
+                        if wanted_norm_types is None or (
+                            normalize_search_text(str(ref.get("type") or ""))
+                            in wanted_norm_types
+                        ):
+                            yield ref
+            except Exception as exc:
+                error_ref: DocRef = {"year": year, "type": branch_name}
+                search_handler = _search_error_handler.get()
+                if search_handler is not None:
+                    await search_handler(error_ref, exc)
+                else:
+                    await self.error(error_ref, exc)
 
     async def search_refs(
         self,
@@ -360,7 +412,7 @@ class SantaCatarinaScraper(BaseScraper):
                                 ref.setdefault("year", year)
                                 if isinstance(ref.get("title"), str):
                                     ref["title"] = clean_title(ref["title"])
-                                    if not ref.get("constitution"):
+                                    if not ref.get("_constitution"):
                                         try:
                                             ref["type"] = self._infer_type(ref["title"])
                                         except ValueError:

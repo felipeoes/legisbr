@@ -781,11 +781,20 @@ class TestCearaRegressions:
 
     async def test_guards_empty_tables_malformed_rows_and_none_year(self):
         scraper = _make_scraper()
-        assert (
+        with pytest.raises(ValueError, match="Malformed Ceará"):
             await scraper._get_docs_links(
                 "Ato Normativo",
                 "https://example.org",
                 soup=BeautifulSoup("<html><body></body></html>", "lxml"),
+            )
+        assert (
+            await scraper._get_docs_links(
+                "Ato Normativo",
+                "https://example.org",
+                soup=BeautifulSoup(
+                    '<html><body><p class="mt-5">Nenhum dado localizado.</p></body></html>',
+                    "lxml",
+                ),
             )
             == []
         )
@@ -803,16 +812,31 @@ class TestCearaRegressions:
             == []
         )
 
+        # Relative href in paginated listing is resolved against base_url.
+        rel_paginated = BeautifulSoup(
+            "<html><body><table>"
+            "<tr><td>0001/2024</td><td>2024-01-01</td><td>Ementa</td>"
+            '<td>Ok</td><td>Ok</td><td><a href="/legislativo/doc/1">Ver</a></td></tr>'
+            "</table></body></html>",
+            "lxml",
+        )
+        rel_docs = await scraper._get_docs_links(
+            "Ato Normativo", "https://example.org", soup=rel_paginated
+        )
+        assert len(rel_docs) == 1
+        assert (
+            rel_docs[0]["document_url"] == "https://www.al.ce.gov.br/legislativo/doc/1"
+        )
+
         scraper.http.request = AsyncMock(
             return_value=make_mock_response("<html><body></body></html>")
         )
-        assert await scraper._fetch_lei_ordinaria_years() == []
-        assert (
+        with pytest.raises(ValueError, match="Malformed Ceará"):
+            await scraper._fetch_lei_ordinaria_years()
+        with pytest.raises(ValueError, match="Malformed Ceará"):
             await scraper._get_laws_constitution_amendments_docs_links(
                 "https://example.org", "Lei Ordinária"
             )
-            == []
-        )
         scraper.http.request = AsyncMock(
             return_value=make_mock_response(
                 "<html><body><table><tr><th>T</th><th>E</th></tr><tr><td>only1</td></tr></table></body></html>"
@@ -826,6 +850,62 @@ class TestCearaRegressions:
         )
         with pytest.raises(ValueError, match="Year"):
             scraper.construct_url("Lei Ordinária", "lei1.htm", None)
+
+    async def test_malformed_static_and_lei_ordinaria_pages_are_not_cached(self):
+        scraper = make_scraper(CearaAleceScraper, years=range(2024, 2025))
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_response("<html><body>maintenance</body></html>")
+        )
+
+        with pytest.raises(ValueError, match="Malformed Ceará"):
+            await scraper._ensure_lei_ordinaria_years()
+        assert scraper._lei_ordinaria_years is None
+
+        with pytest.raises(ValueError, match="Malformed Ceará"):
+            await scraper._ensure_static_category(
+                "Lei Complementar", "ementario/lc.htm"
+            )
+        assert "Lei Complementar" not in scraper._loaded_categories
+
+    async def test_ocr_embedded_images_enforces_max_bytes_and_skips_non_raster(self):
+        from legisbr.core.images import DEFAULT_MAX_IMAGE_BYTES
+
+        png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 128
+        svg_bytes = b'<svg xmlns="http://www.w3.org/2000/svg">' + b" " * 128 + b"</svg>"
+        html_bytes = b"<html><body>" + b"Not Found " * 20 + b"</body></html>"
+
+        ocr = AsyncMock()
+        ocr.images = AsyncMock(
+            return_value="Art. 1º Texto extraído via OCR de imagem cearense válida."
+        )
+        scraper = make_scraper(CearaAleceScraper, ocr=ocr)
+        calls: list[tuple[str, dict]] = []
+
+        async def fake_request(url: str, **kwargs):
+            calls.append((url, kwargs))
+            if url.endswith("soft404.png"):
+                return make_mock_response(html_bytes, content_type="text/html")
+            if url.endswith("vector.svg"):
+                return make_mock_response(svg_bytes, content_type="image/svg+xml")
+            return make_mock_response(png_bytes, content_type="image/png")
+
+        scraper.http.request = AsyncMock(side_effect=fake_request)
+        soup = BeautifulSoup(
+            "<html><body>"
+            '<img src="soft404.png"/>'
+            '<img src="vector.svg"/>'
+            '<img src="page1.png"/>'
+            "</body></html>",
+            "lxml",
+        )
+        md = await scraper._ocr_embedded_images(
+            soup, "https://www2.al.ce.gov.br/legislativo/lei1.htm"
+        )
+        assert md is not None
+        assert md.startswith("Art. 1º")
+        assert len(calls) == 3
+        assert all(kw.get("max_bytes") == DEFAULT_MAX_IMAGE_BYTES for _, kw in calls)
+        ocr.images.assert_awaited_once_with([png_bytes])
 
     async def test_ensure_paginated_category_is_atomic_on_partial_page_failure(self):
         from legisbr.core.http import HttpError

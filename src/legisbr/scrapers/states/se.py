@@ -136,10 +136,13 @@ class SergipeLegsonScraper(BaseScraper):
     ) -> AsyncIterator[DocRef]:
         """Use ``/act/details`` for direct number lookups; fall back to ``/acts`` otherwise."""
         if query.number is None:
-            async for ref in super().search_refs(
-                query, strict_native=strict_native, on_error=on_error
-            ):
-                yield ref
+            async with aclosing(
+                super().search_refs(
+                    query, strict_native=strict_native, on_error=on_error
+                )
+            ) as refs:
+                async for ref in refs:
+                    yield ref
             return
 
         if strict_native and not self.capabilities.supports_query(query):

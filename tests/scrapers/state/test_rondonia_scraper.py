@@ -350,3 +350,131 @@ class TestWordSidecarFallback:
         with pytest.raises(HttpError) as exc_404:
             await scraper_404.fetch(ref)
         assert exc_404.value is orig_404
+
+    async def test_decree_falls_back_to_original_d_stem_when_dec_sidecars_404(
+        self, monkeypatch
+    ):
+        from unittest.mock import AsyncMock
+
+        from legisbr.core.http import HttpError
+        from legisbr.scrapers.states import ro as ro_mod
+
+        pdf_url = "https://ditel.casacivil.ro.gov.br/COTEL/Livros/Files/D16691.pdf"
+        orig_doc_url = "https://ditel.casacivil.ro.gov.br/COTEL/Livros/Files/D16691.doc"
+        monkeypatch.setattr(ro_mod, "doc_bytes_to_markdown", lambda _data: _VALID_MD)
+
+        scraper = _make_scraper()
+        scraper.fetch_pdf = AsyncMock(side_effect=HttpError(pdf_url, 404, "Not Found"))
+        requested: list[str] = []
+
+        async def fake_req(url: str, **_kw):
+            requested.append(url)
+            if url == orig_doc_url:
+                return make_mock_response(
+                    _OLE2_DOC_BYTES, status=200, content_type="application/msword"
+                )
+            return make_mock_response(b"", status=404)
+
+        scraper.http.request = AsyncMock(side_effect=fake_req)
+        doc = await scraper.fetch(
+            {
+                "year": 2012,
+                "type": "Decreto Numerado",
+                "title": "Decreto 16691/2012",
+                "situation": "Não consta",
+                "document_url": pdf_url,
+                "_pdf_link": pdf_url,
+            }
+        )
+        assert doc is not None
+        assert doc.document_url == orig_doc_url
+        assert doc.raw_ext == ".doc"
+        assert requested == [
+            "https://ditel.casacivil.ro.gov.br/COTEL/Livros/Files/DEC16691.docx",
+            "https://ditel.casacivil.ro.gov.br/COTEL/Livros/Files/DEC16691.doc",
+            "https://ditel.casacivil.ro.gov.br/COTEL/Livros/Files/D16691.docx",
+            orig_doc_url,
+        ]
+
+    async def test_sidecar_docx_error_falls_through_to_doc_and_invalid_doc_reraises_original(
+        self, monkeypatch
+    ):
+        from unittest.mock import AsyncMock
+
+        import pytest
+
+        from legisbr.core.http import HttpError
+        from legisbr.scrapers.states import ro as ro_mod
+
+        pdf_url = "https://ditel.casacivil.ro.gov.br/COTEL/Livros/Files/L2741.pdf"
+        docx_url = "https://ditel.casacivil.ro.gov.br/COTEL/Livros/Files/L2741.docx"
+        doc_url = "https://ditel.casacivil.ro.gov.br/COTEL/Livros/Files/L2741.doc"
+        docx_bytes = _make_minimal_docx_bytes()
+        ref = {
+            "year": 2012,
+            "type": "Lei Ordinária",
+            "title": "Lei Ordinária 2741/2012",
+            "situation": "Não consta",
+            "document_url": pdf_url,
+            "_pdf_link": pdf_url,
+        }
+
+        # (a) Corrupt .docx falls through to working .doc.
+        monkeypatch.setattr(
+            ro_mod,
+            "bytes_to_markdown",
+            AsyncMock(side_effect=ValueError("corrupt docx")),
+        )
+        monkeypatch.setattr(ro_mod, "doc_bytes_to_markdown", lambda _data: _VALID_MD)
+        scraper = _make_scraper()
+        scraper.fetch_pdf = AsyncMock(side_effect=HttpError(pdf_url, 404, "Not Found"))
+
+        async def fake_both(url: str, **_kw):
+            if url == docx_url:
+                return make_mock_response(docx_bytes, status=200)
+            if url == doc_url:
+                return make_mock_response(_OLE2_DOC_BYTES, status=200)
+            return make_mock_response(b"", status=404)
+
+        scraper.http.request = AsyncMock(side_effect=fake_both)
+        doc = await scraper.fetch(ref)
+        assert doc.document_url == doc_url
+        assert doc.raw_ext == ".doc"
+
+        # (b) Too-short markdown or doc_bytes_to_markdown failure re-raises original PDF error.
+        for bad_doc in (
+            lambda _d: "curto",
+            lambda _d: (_ for _ in ()).throw(ValueError("bad ole2")),
+        ):
+            monkeypatch.setattr(ro_mod, "doc_bytes_to_markdown", bad_doc)
+            scraper_bad = _make_scraper()
+            orig_exc = HttpError(pdf_url, 404, "Not Found")
+            scraper_bad.fetch_pdf = AsyncMock(side_effect=orig_exc)
+            scraper_bad.http.request = AsyncMock(side_effect=fake_both)
+            with pytest.raises(HttpError) as exc_info:
+                await scraper_bad.fetch(ref)
+            assert exc_info.value is orig_exc
+
+    async def test_listing_rejects_malformed_or_error_html_and_accepts_valid_empty_cotel(
+        self,
+    ):
+        import pytest
+
+        url = "https://ditel.casacivil.ro.gov.br/COTEL/Livros/listleiord.aspx?ano=2024"
+        for bad_html in (
+            "<html><body><h1>Server Error in '/COTEL' Application.</h1></body></html>",
+            "<html><body><p>Unexpected gateway page</p></body></html>",
+        ):
+            scraper = _make_scraper()
+            scraper.http.request.side_effect = [make_mock_response(bad_html)]
+            with pytest.raises(ValueError, match="Malformed Rondônia COTEL"):
+                await scraper._get_docs_links(url)
+
+        valid_empty = (
+            '<html><body><form method="post" action="listleiord.aspx">'
+            '<input type="hidden" name="__VIEWSTATE" value="abc" />'
+            "</form></body></html>"
+        )
+        scraper_ok = _make_scraper()
+        scraper_ok.http.request.side_effect = [make_mock_response(valid_empty)]
+        assert await scraper_ok._get_docs_links(url) == []

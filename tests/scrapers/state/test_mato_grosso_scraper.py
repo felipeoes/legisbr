@@ -682,3 +682,21 @@ class TestChallengeAndMalformedListingValidation:
         scraper.http.request = AsyncMock(return_value=challenge_resp)
         with pytest.raises(ValueError, match="Cloudflare Turnstile"):
             await scraper.fetch(_make_doc_info())
+
+    async def test_positive_total_with_zero_parsed_items_raises_on_page1_and_page2(
+        self,
+    ):
+        broken_html = (
+            "<html><body><p>Total de registros: 45</p>"
+            "<div class='redesigned-cards'>no matching ul/li rows</div></body></html>"
+        )
+        scraper = _make_scraper()
+        scraper.http.request = AsyncMock(return_value=make_mock_response(broken_html))
+
+        with pytest.raises(ValueError, match="reported 45 records but parsed 0 items"):
+            _ = [r async for r in scraper.list_documents(2024)]
+
+        with pytest.raises(ValueError, match="reported 45 records but parsed 0 items"):
+            await scraper._get_docs_links(
+                "https://www.al.mt.gov.br/norma-juridica?page=2"
+            )

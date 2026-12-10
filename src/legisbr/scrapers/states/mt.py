@@ -146,14 +146,10 @@ class MTAlmtScraper(BaseScraper):
                 )
             raise ValueError(f"ALMT response blocked by anti-bot challenge{detail}")
 
-    async def _set_token(self, *, historic: bool = False) -> None:
-        """Get token for search request (optional — field was removed from the form)."""
-        if historic:
-            url = f"{self.base_url}/norma-juridica/pesquisa-historica"
-            field_name = "almt_form_norma_juridica_pesquisa_historica[_token]"
-        else:
-            url = f"{self.base_url}/norma-juridica"
-            field_name = "almt_form_norma_juridica_ato_busca_avancada[_token]"
+    async def _set_token(self) -> None:
+        """Fetch optional CSRF token for the historic search form."""
+        url = f"{self.base_url}/norma-juridica/pesquisa-historica"
+        field_name = "almt_form_norma_juridica_pesquisa_historica[_token]"
         response = await self.http.request(url)
         soup = response.soup()
         self._raise_if_challenge(soup, url=response.url)
@@ -162,10 +158,7 @@ class MTAlmtScraper(BaseScraper):
             token_element = soup.find("input", {"name": field_name})
             if token_element and token_element.get("value"):
                 token = str(token_element["value"])
-        if historic:
-            self.historic_token = token
-        else:
-            self.token = token
+        self.historic_token = token
 
     def _build_search_url(
         self, norm_type_id: str, year: int, page: int, is_historic: bool = False
@@ -289,7 +282,11 @@ class MTAlmtScraper(BaseScraper):
             raise ValueError(f"Malformed ALMT listing response for {url}: empty HTML")
         docs = self._extract_docs_from_soup(soup, is_historic)
         if not docs:
-            self._get_total_norms(soup, url=response.url)
+            total = self._get_total_norms(soup, url=response.url)
+            if total > 0:
+                raise ValueError(
+                    f"Malformed ALMT listing response for {url}: reported {total} records but parsed 0 items"
+                )
         return docs
 
     @staticmethod
@@ -389,16 +386,21 @@ class MTAlmtScraper(BaseScraper):
     async def list_documents(self, year: int) -> AsyncIterator[dict]:
         historic = year <= self.max_year_historic
         if historic and self.historic_token is None:
-            await self._set_token(historic=True)
+            await self._set_token()
         response = await self.http.request(
             self._build_search_url("", year, 1, historic)
         )
         soup = response.soup()
         total = self._get_total_norms(soup, url=response.url)
+        first_docs = self._extract_docs_from_soup(soup, historic)
+        if total > 0 and not first_docs:
+            raise ValueError(
+                f"Malformed ALMT listing response for year={year}: reported {total} records but parsed 0 items"
+            )
 
         async def fetch_page(page: int) -> list[dict]:
             return (
-                self._extract_docs_from_soup(soup, historic)
+                first_docs
                 if page == 1
                 else await self._get_docs_links(
                     self._build_search_url("", year, page, historic), historic

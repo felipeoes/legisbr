@@ -76,17 +76,6 @@ class RSAlrsScraper(BaseScraper):
         return f"{self.base_url}/legis/M010/M0100008.asp?{urlencode(params)}"
 
     @staticmethod
-    def _get_header(headers: Any, name: str) -> str | None:
-        value = headers.get(name)
-        if value is not None:
-            return str(value)
-        target = name.lower()
-        for key, val in headers.items():
-            if key.lower() == target:
-                return str(val)
-        return None
-
-    @staticmethod
     def _extract_cookies(headers: Any) -> dict[str, str]:
         raw_values: list[str] = []
         if hasattr(headers, "getall"):
@@ -105,12 +94,6 @@ class RSAlrsScraper(BaseScraper):
             if sep and name.strip():
                 cookies[name.strip()] = value.strip()
         return cookies
-
-    @classmethod
-    def _extract_cookie_header(cls, headers: Any) -> str:
-        return "; ".join(
-            f"{name}={value}" for name, value in cls._extract_cookies(headers).items()
-        )
 
     async def _get_docs_links(
         self,
@@ -195,7 +178,7 @@ class RSAlrsScraper(BaseScraper):
 
     async def fetch(self, doc_info: dict) -> Document | None:
         """Get document data from given document dict."""
-        if doc_info.get("constitution"):
+        if doc_info.get("_constitution"):
             return await self.fetch_pdf(doc_info)
         doc_info = dict(doc_info)
         detail_url = doc_info.pop("_html_link", None) or doc_info.get("document_url")
@@ -275,7 +258,7 @@ class RSAlrsScraper(BaseScraper):
                 "title": "Constituição do Estado do Rio Grande do Sul",
                 "document_url": "https://ww2.al.rs.gov.br/dal/LinkClick.aspx?fileticket=9p-X_3esaNg%3d&tabid=3683&mid=5358",
                 "situation": DEFAULT_VALID_SITUATION,
-                "constitution": True,
+                "_constitution": True,
             }
         async with self._asp_lock:
             url = self._build_search_url(year, 1)
@@ -286,7 +269,7 @@ class RSAlrsScraper(BaseScraper):
             )
             cookies = self._extract_cookies(response.headers)
             if response.status in _REDIRECT_STATUSES:
-                location = self._get_header(response.headers, "location")
+                location = response._get_header("location")
                 if location:
                     page1_url = urljoin(response.url, location)
                     req_kwargs: dict[str, Any] = (

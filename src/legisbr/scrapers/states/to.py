@@ -179,13 +179,11 @@ class TocantinsScraper(BaseScraper):
         total_count = self._extract_total_count(soup)
         if total_count == 0:
             return 0
-        if total_count is not None and total_count > 0:
-            if first_page_size == 0:
-                raise ValueError(
-                    f"Tocantins listing reported {total_count} results but parsed 0 items"
-                )
-            return max(1, calc_pages(total_count, first_page_size))
-        if first_page_size == 0:
+        if total_count is not None and total_count > 0 and first_page_size == 0:
+            raise ValueError(
+                f"Tocantins listing reported {total_count} results but parsed 0 items"
+            )
+        if total_count is None and first_page_size == 0:
             if self._is_empty_results(soup) or not soup.get_text(strip=True):
                 return 0
             raise ValueError(
@@ -194,13 +192,17 @@ class TocantinsScraper(BaseScraper):
         nav = soup.find("nav", class_="paginacao") or soup.find(
             "nav", {"aria-label": re.compile(r"pagina", re.IGNORECASE)}
         )
-        if not nav or not isinstance(nav, Tag):
-            return 1
-        pag_info = nav.find(class_="paginacao-info")
+        pag_info = (
+            nav.find(class_="paginacao-info") if isinstance(nav, Tag) else None
+        ) or soup.find(class_="paginacao-info")
         if isinstance(pag_info, Tag):
             m = _PAGE_INFO_TOTAL_PAGES_RE.search(pag_info.get_text(" ", strip=True))
             if m:
                 return max(1, int(m.group(1)))
+        if total_count is not None and total_count > 0:
+            return max(1, calc_pages(total_count, first_page_size))
+        if not isinstance(nav, Tag):
+            return 1
         max_page = 1
         for link in nav.find_all("a", class_="page-link"):
             if not isinstance(link, Tag):
@@ -256,7 +258,6 @@ class TocantinsScraper(BaseScraper):
                 yield {
                     "year": year,
                     "type": norm_type,
-                    "situation": DEFAULT_VALID_SITUATION,
                     **ref,
                     "document_url": ref["_pdf_link"],
                 }

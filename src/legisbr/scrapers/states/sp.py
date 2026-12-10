@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import re
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import aclosing
 from dataclasses import replace
 from typing import Any
 from urllib.parse import urlencode, urlsplit
 
 from legisbr.core.convert import (
+    _is_image_bytes,
     bytes_to_markdown,
     calc_pages,
     detect_extension,
@@ -24,7 +25,11 @@ from legisbr.core.query import (
     normalize_number,
     normalize_search_text,
 )
-from legisbr.core.scraper import DEFAULT_VALID_SITUATION, BaseScraper
+from legisbr.core.scraper import (
+    DEFAULT_VALID_SITUATION,
+    BaseScraper,
+    _search_error_handler,
+)
 
 API_URL = "https://baleg-api-prd.al.sp.gov.br"
 SITE_URL = "https://www.al.sp.gov.br"
@@ -86,26 +91,79 @@ class SaoPauloAlespScraper(BaseScraper):
         # Listing rows lack the situation; filtering by it avoids a detail request per norm.
         for situation, situation_id in SITUATIONS.items():
             try:
-                async for ref in self._list_situation(year, situation, situation_id):
-                    yield ref
+                async with aclosing(
+                    self._list_situation(year, situation, situation_id)
+                ) as refs:
+                    async for ref in refs:
+                        yield ref
             except Exception as exc:
                 await self.error({"year": year, "situation": situation}, exc)
 
-    async def _search(self, year: int, situation_id: int, page: int) -> dict[str, Any]:
-        query = urlencode(
-            {
-                "ano": year,
-                "idsSituacao": situation_id,
-                "page": page,
-                "size": PAGE_SIZE,
-                "sort": "desc",
-            }
-        )
+    async def _iter_year_refs(
+        self, year: int | None, types: Sequence[str] | None
+    ) -> AsyncIterator[DocRef]:
+        """Honor native ``--types`` narrowing via ``idTipoNorma`` without losing full-year bulk speed."""
+        if year is None:
+            return
+        if types is None:
+            async with aclosing(self.list_documents(year)) as refs:
+                async for ref in refs:
+                    yield ref
+            return
+        wanted = {normalize_search_text(t) for t in types}
+        if not wanted:
+            return
+        selected = [
+            (name, type_id)
+            for name, type_id in TYPES.items()
+            if normalize_search_text(name) in wanted
+        ]
+        for type_name, type_id in selected:
+            for situation, situation_id in SITUATIONS.items():
+                try:
+                    async with aclosing(
+                        self._list_situation(
+                            year, situation, situation_id, type_id=type_id
+                        )
+                    ) as refs:
+                        async for ref in refs:
+                            yield ref
+                except Exception as exc:
+                    error_ref: DocRef = {
+                        "year": year,
+                        "type": type_name,
+                        "situation": situation,
+                    }
+                    search_handler = _search_error_handler.get()
+                    if search_handler is not None:
+                        await search_handler(error_ref, exc)
+                    else:
+                        await self.error(error_ref, exc)
+
+    async def _search(
+        self,
+        year: int,
+        situation_id: int,
+        page: int,
+        *,
+        type_id: int | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "ano": year,
+            "idsSituacao": situation_id,
+            "page": page,
+            "size": PAGE_SIZE,
+            "sort": "desc",
+        }
+        if type_id is not None:
+            params["idTipoNorma"] = type_id
+        query = urlencode(params)
         data = (await self.http.request(f"{API_URL}/normas?{query}")).json()
         if not (
             isinstance(data, dict)
             and isinstance(data.get("content"), list)
             and isinstance(data.get("totalElements"), int)
+            and not isinstance(data.get("totalElements"), bool)
         ):
             raise ValueError(
                 f"Malformed ALESP listing: year {year}, situation {situation_id}, page {page}"
@@ -157,12 +215,21 @@ class SaoPauloAlespScraper(BaseScraper):
         }
 
     async def _list_situation(
-        self, year: int, situation: str, situation_id: int
+        self,
+        year: int,
+        situation: str,
+        situation_id: int,
+        *,
+        type_id: int | None = None,
     ) -> AsyncIterator[dict]:
-        first = await self._search(year, situation_id, 0)
+        first = await self._search(year, situation_id, 0, type_id=type_id)
 
         async def fetch_page(page: int) -> list[dict]:
-            data = first if page == 0 else await self._search(year, situation_id, page)
+            data = (
+                first
+                if page == 0
+                else await self._search(year, situation_id, page, type_id=type_id)
+            )
             return data["content"]
 
         pages = calc_pages(first["totalElements"], PAGE_SIZE)
@@ -263,12 +330,22 @@ class SaoPauloAlespScraper(BaseScraper):
                     if not data["content"]:
                         break
                     for row in data["content"]:
-                        ref = self._row_to_ref(
-                            row,
-                            year=year,
-                            situation=row.get("situacao") or situation_label,
-                        )
-                        ref["title"] = clean_title(ref["title"])
+                        try:
+                            if not isinstance(row, dict):
+                                raise TypeError(
+                                    f"Malformed ALESP search row: expected dict, got {type(row).__name__}"
+                                )
+                            ref = self._row_to_ref(
+                                row,
+                                year=year,
+                                situation=row.get("situacao") or situation_label,
+                            )
+                            ref["title"] = clean_title(ref["title"])
+                        except Exception as exc:
+                            await self._report_search_error(
+                                {"year": year, "document_url": url}, exc, on_error
+                            )
+                            continue
                         if not matches_query(ref, check_query):
                             continue
                         yield ref
@@ -301,7 +378,9 @@ class SaoPauloAlespScraper(BaseScraper):
                 pdf_workers=self.pdf_workers,
             )
             raw, ext = response.content, ".pdf"
-        elif sniffed in {".docx", ".doc"}:
+        elif sniffed in {".docx", ".doc", ".odt", ".xlsx", ".zip"} or _is_image_bytes(
+            response.content
+        ):
             markdown = await bytes_to_markdown(
                 response.content,
                 response.headers.get("Content-Type", response.content_type),
