@@ -160,9 +160,7 @@ class TestICMBioParseDsrRows:
             ],
             value_dicts={"D0": ["revogado", "em vigência"]},
         )
-        rows = ICMBioScraper._parse_dsr_rows(
-            ds, accumulated_dicts={"D0": ["revogado", "em vigência"]}
-        )
+        rows = ICMBioScraper._parse_dsr_rows(ds)
         assert rows[1]["condicao"] == "em vigência"
 
     def test_value_dict_out_of_bounds_returns_empty(self):
@@ -181,9 +179,10 @@ class TestICMBioParseDsrRows:
                         "Fauna",
                     ]
                 },
-            ]
+            ],
+            value_dicts={"D0": ["revogado"]},
         )
-        rows = ICMBioScraper._parse_dsr_rows(ds, accumulated_dicts={"D0": ["revogado"]})
+        rows = ICMBioScraper._parse_dsr_rows(ds)
         assert rows[1]["condicao"] == ""
 
     def test_none_value_becomes_empty_string(self):
@@ -192,7 +191,7 @@ class TestICMBioParseDsrRows:
         assert rows[0]["publicacao"] == ""
         assert rows[0]["link_dou"] == ""
 
-    def test_empty_accumulated_dicts_falls_back_to_page_value_dicts(self):
+    def test_uses_page_local_value_dicts(self):
         schema_row = self._schema_row({0: "D0"})
         ds = self._make_ds(
             [
@@ -201,21 +200,116 @@ class TestICMBioParseDsrRows:
             ],
             value_dicts={"D0": ["em vigência", "revogado"]},
         )
-        rows = ICMBioScraper._parse_dsr_rows(ds, accumulated_dicts={})
+        rows = ICMBioScraper._parse_dsr_rows(ds)
         assert rows[1]["condicao"] == "em vigência"
 
-    def test_cross_page_accumulated_dicts_take_priority(self):
-        schema_row = self._schema_row({0: "D0"})
-        ds = self._make_ds(
-            [
-                schema_row,
-                {"C": [1, 1609459200000, "", "", "https://in.gov.br/z", "IN 9", ""]},
-            ],
-            value_dicts={"D0": ["old_value"]},
+    async def test_multipage_iter_documents_uses_per_page_value_dicts(self):
+        """Page 2+ stateless PowerBI responses have fresh 0-based ValueDicts and must not resolve against page 1."""
+        scraper = make_scraper(ICMBioScraper, years=range(2024, 2025))
+        schema = [
+            {"N": "G0", "DN": "D0"},
+            {"N": "G1"},
+            {"N": "G2", "DN": "D1"},
+            {"N": "G3"},
+            {"N": "G4"},
+            {"N": "G5"},
+            {"N": "G6", "DN": "D2"},
+        ]
+        page1 = {
+            "results": [
+                {
+                    "result": {
+                        "data": {
+                            "dsr": {
+                                "DS": [
+                                    {
+                                        "ValueDicts": {
+                                            "D0": ["em vigência"],
+                                            "D1": ["DOU Seção 1"],
+                                            "D2": ["Tema A"],
+                                        },
+                                        "PH": [
+                                            {
+                                                "DM0": [
+                                                    {
+                                                        "S": schema,
+                                                        "C": [
+                                                            0,
+                                                            1704067200000,
+                                                            0,
+                                                            "Ementa 1",
+                                                            "https://www.in.gov.br/web/dou/-/p1",
+                                                            "Portaria nº 1/2024",
+                                                            0,
+                                                        ],
+                                                    }
+                                                ]
+                                            }
+                                        ],
+                                        "IC": False,
+                                        "RT": [["tok1"]],
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }
+            ]
+        }
+        page2 = {
+            "results": [
+                {
+                    "result": {
+                        "data": {
+                            "dsr": {
+                                "DS": [
+                                    {
+                                        "ValueDicts": {
+                                            "D0": ["revogado"],
+                                            "D1": ["DOU Extra"],
+                                            "D2": ["Tema B"],
+                                        },
+                                        "PH": [
+                                            {
+                                                "DM0": [
+                                                    {
+                                                        "S": schema,
+                                                        "C": [
+                                                            0,
+                                                            1704153600000,
+                                                            0,
+                                                            "Ementa 2",
+                                                            "https://www.in.gov.br/web/dou/-/p2",
+                                                            "Instrução Normativa nº 2/2024",
+                                                            0,
+                                                        ],
+                                                    }
+                                                ]
+                                            }
+                                        ],
+                                        "IC": True,
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }
+            ]
+        }
+        scraper.http.request = AsyncMock(
+            side_effect=[make_mock_json_response(page1), make_mock_json_response(page2)]
         )
-        accumulated = {"D0": ["revogado", "em vigência com alteração"]}
-        rows = ICMBioScraper._parse_dsr_rows(ds, accumulated_dicts=accumulated)
-        assert rows[1]["condicao"] == "em vigência com alteração"
+        scraper._get_govbr_archive = AsyncMock(return_value={})
+        refs = [ref async for ref in scraper._iter_documents(range(2024, 2025))]
+        assert len(refs) == 2
+        assert refs[0]["situation"] == "em vigência"
+        assert refs[0]["type"] == "Portaria"
+        assert refs[0]["publication_info"] == "DOU Seção 1"
+        assert refs[0]["subject"] == "Tema A"
+        assert refs[1]["situation"] == "revogado"
+        assert refs[1]["type"] == "Instrução Normativa"
+        assert refs[1]["publication_info"] == "DOU Extra"
+        assert refs[1]["subject"] == "Tema B"
 
     def test_null_bitmask_clears_previous_row_value(self):
         ds = self._make_ds(

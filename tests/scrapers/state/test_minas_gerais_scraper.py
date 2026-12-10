@@ -770,7 +770,8 @@ class TestMGCsvListingAndDirectFetch:
 
         refs = [r async for r in scraper.list_documents(2024)]
         scraper.http.request.assert_awaited_once_with(
-            "https://dadosabertos.almg.gov.br/arquivo/legislacao-mineira/download?ano=2024"
+            "https://dadosabertos.almg.gov.br/arquivo/legislacao-mineira/download?ano=2024",
+            ok_statuses=(404,),
         )
         # 8 valid rows; row with both LinkTextoOriginal & LinkTextoAtualizado empty skipped.
         assert len(refs) == 8
@@ -856,7 +857,7 @@ class TestMGCsvListingAndDirectFetch:
             }
         )
         # Exactly 1 HTTP request (no detail page fetch!).
-        scraper.http.request.assert_awaited_once_with(text_url)
+        scraper.http.request.assert_awaited_once_with(text_url, ok_statuses=(404,))
         assert doc is not None
         assert doc.document_url == text_url
         assert "Texto direto do CSV ALMG" in doc.text_markdown
@@ -899,7 +900,7 @@ class TestMGCsvListingAndDirectFetch:
                 "document_url": text_url,
             }
         )
-        scraper.http.request.assert_awaited_once_with(text_url)
+        scraper.http.request.assert_awaited_once_with(text_url, ok_statuses=(404,))
         assert doc is not None
         assert doc.document_url == text_url
         assert doc.situation == "Revogada"
@@ -984,3 +985,137 @@ class TestMGCsvListingAndDirectFetch:
             assert any(
                 "falling back to HTML listing" in rec.message for rec in caplog.records
             ), label
+
+    async def test_fetch_csv_falls_back_from_404_atualizado_to_original(self):
+        scraper = _make_scraper()
+        atualizado_url = (
+            "https://www.almg.gov.br/legislacao-mineira/texto/LEI/24678/2024/atualizado"
+        )
+        original_url = (
+            "https://www.almg.gov.br/legislacao-mineira/texto/LEI/24678/2024/original"
+        )
+        text_body = str(
+            _make_text_soup("Art. 1º Texto original recuperado após 404. " * 15)
+        ).encode()
+
+        async def route(url: str, **kwargs):
+            assert kwargs.get("ok_statuses") == (404,)
+            if url == atualizado_url:
+                return make_mock_response("Not Found", status=404)
+            assert url == original_url
+            return make_mock_response(text_body)
+
+        scraper.http.request = AsyncMock(side_effect=route)
+        doc = await scraper.fetch(
+            {
+                "year": 2024,
+                "type": "Lei",
+                "title": "Lei nº 24.678, de 15/01/2024",
+                "summary": "Ementa.",
+                "situation": DEFAULT_VALID_SITUATION,
+                "document_url": atualizado_url,
+                "_from_csv": True,
+                "_direct_text_url": atualizado_url,
+                "_fallback_text_url": original_url,
+            }
+        )
+        assert doc is not None
+        assert doc.document_url == original_url
+        assert "Texto original recuperado" in doc.text_markdown
+        assert scraper.http.request.await_count == 2
+
+    async def test_csv_404_with_valid_empty_html_returns_empty_and_malformed_raises(
+        self,
+    ):
+        import pytest
+
+        from legisbr.core.query import Query
+
+        # 1) CSV 404 + valid empty HTML ("0 artigos encontrados") -> clean []
+        scraper = _make_scraper()
+
+        async def route_empty(url: str, **kwargs):
+            if "dadosabertos.almg.gov.br" in url:
+                assert kwargs.get("ok_statuses") == (404,)
+                return make_mock_response("", status=404)
+            return make_mock_response(
+                "<html><body><p>0 artigos encontrados</p></body></html>"
+            )
+
+        scraper.http.request = AsyncMock(side_effect=route_empty)
+        assert [r async for r in scraper.list_documents(1831)] == []
+
+        # 2) CSV 404 + malformed HTML error page -> raises ValueError visibly
+        scraper_bad = _make_scraper()
+
+        async def route_malformed(url: str, **_kwargs):
+            if "dadosabertos.almg.gov.br" in url:
+                return make_mock_response("", status=404)
+            return make_mock_response(
+                "<html><body><h1>Serviço indisponível</h1></body></html>"
+            )
+
+        scraper_bad.http.request = AsyncMock(side_effect=route_malformed)
+        with pytest.raises(ValueError, match="Malformed ALMG listing page"):
+            _ = [r async for r in scraper_bad.list_documents(2024)]
+
+        # 3) search_refs on malformed HTML reports ValueError via on_error
+        scraper_search = _make_scraper()
+        scraper_search.http.request = AsyncMock(
+            return_value=make_mock_response(
+                "<html><body><h1>Manutenção</h1></body></html>"
+            )
+        )
+        errors: list[Exception] = []
+        refs = [
+            r
+            async for r in scraper_search.search_refs(
+                Query(years=2024, number="1"),
+                strict_native=True,
+                on_error=lambda _ref, exc: errors.append(exc),
+            )
+        ]
+        assert refs == []
+        assert len(errors) == 1
+        assert isinstance(errors[0], ValueError)
+
+    async def test_list_documents_html_fallback_closes_paginate_tasks_on_early_break(
+        self,
+    ):
+        import asyncio
+
+        scraper = _make_scraper(workers=2)
+        gate = asyncio.Event()
+        page1_html = str(
+            _make_listing_soup(
+                [
+                    (
+                        "/legislacao-mineira/LEI/101/2024/",
+                        "Lei nº 101, de 10/01/2024",
+                        "Ementa 101.",
+                    )
+                ],
+                count_text="100 artigos encontrados",
+            )
+        )
+        html_calls = 0
+
+        async def route(url: str, **_kwargs):
+            nonlocal html_calls
+            if "dadosabertos.almg.gov.br" in url:
+                return make_mock_response("", status=404)
+            html_calls += 1
+            if html_calls == 1:
+                return make_mock_response(page1_html)
+            await gate.wait()
+            return make_mock_response(page1_html)
+
+        scraper.http.request = AsyncMock(side_effect=route)
+        baseline = len(asyncio.all_tasks())
+        gen = scraper.list_documents(2024)
+        first = await anext(gen)
+        assert first["title"] == "Lei nº 101, de 10/01/2024"
+        await gen.aclose()
+        await asyncio.sleep(0)
+        assert len(asyncio.all_tasks()) == baseline
+        gate.set()

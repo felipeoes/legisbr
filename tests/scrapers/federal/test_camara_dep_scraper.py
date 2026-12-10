@@ -649,3 +649,73 @@ class TestCamaraRegressions:
         ]
         assert refs == []
         assert errors == []
+
+    @pytest.mark.asyncio
+    async def test_empty_banner_in_list_documents_and_date_bisection_returns_empty(
+        self,
+    ):
+        from datetime import date
+
+        empty_html = (
+            "<html><body>"
+            '<div class="busca-info__resultado busca-info__resultado--informado">'
+            "Nenhum documento encontrado</div>"
+            "</body></html>"
+        )
+        scraper = build_unit_scraper()
+        scraper.http.request = AsyncMock(return_value=make_mock_response(empty_html))
+
+        refs = [r async for r in scraper.list_documents(1808)]
+        assert refs == []
+
+        sub_docs = await scraper._collect_by_date_range(
+            2024, "Decreto", date(2024, 1, 1), date(2024, 1, 7)
+        )
+        assert sub_docs == []
+
+        # Truly malformed HTML without empty banner still raises ValueError.
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_response(
+                "<html><body><h1>Erro 500</h1></body></html>"
+            )
+        )
+        with pytest.raises(ValueError, match="result count"):
+            _ = [r async for r in scraper.list_documents(2024)]
+        with pytest.raises(ValueError, match="result count"):
+            await scraper._collect_by_date_range(
+                2024, "Decreto", date(2024, 1, 1), date(2024, 1, 7)
+            )
+
+    @pytest.mark.asyncio
+    async def test_iter_year_refs_narrows_natively_by_types(self):
+        from urllib.parse import parse_qs, urlsplit
+
+        page_html = """
+        <html><body>
+          <div class="busca-info__resultado busca-info__resultado--informado">Mostrando 1-1 de 1</div>
+          <ul>
+            <li class="busca-resultados__item">
+              <h3 class="busca-resultados__cabecalho">
+                <a href="https://www2.camara.leg.br/legin/fed/emecon/2024/emendaconstitucional-133.html">
+                  Emenda Constitucional nº 133, de 2024
+                </a>
+              </h3>
+            </li>
+          </ul>
+        </body></html>
+        """
+        scraper = build_unit_scraper()
+        scraper.http.request = AsyncMock(return_value=make_mock_response(page_html))
+
+        refs = [
+            r async for r in scraper._iter_year_refs(2024, ["Emenda Constitucional"])
+        ]
+        assert len(refs) == 1
+        assert refs[0]["type"] == "Emenda Constitucional"
+        assert scraper.http.request.await_count == 1
+        qs = parse_qs(
+            urlsplit(scraper.http.request.await_args.args[0]).query,
+            keep_blank_values=True,
+        )
+        assert qs["ano"] == ["2024"]
+        assert qs["tipo"] == ["Emenda Constitucional"]

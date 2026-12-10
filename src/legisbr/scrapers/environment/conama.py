@@ -105,7 +105,11 @@ class ConamaScraper(BaseScraper):
     _PDF_CLEANUP_PATTERNS: list[tuple[str, str, int]] = [
         ("\\x0c", "", 0),
         ("Ato \\d+ \\(\\d+\\)\\s+SEI \\S+ / pg\\. \\d+", "", 0),
-        ("Documento assinado eletronicamente por\\s+.+?de 2020\\s*\\.?", "", re.DOTALL),
+        (
+            r"Documento assinado eletronicamente por\s+(?:[^\n]|\n(?!\n)){1,500}?de\s+20\d{2}\s*\.?",
+            "",
+            0,
+        ),
         (
             "A autenticidade deste documento pode ser conferida no site\\s+.+?código CRC \\w+\\.?",
             "",
@@ -115,7 +119,7 @@ class ConamaScraper(BaseScraper):
         ("\\d{2}/\\d{2}/\\d{4},\\s*\\d{2}:\\d{2}\\s*\\n*", "", 0),
         ("^.+?- DOU - Imprensa Nacional\\s*\\n*", "", re.MULTILINE),
         ("DI.RIO OFICIAL DA UNI.O\\s*\\n*", "", 0),
-        ("Publicado em:.*?P.gina:.*?\\n*", "", re.DOTALL),
+        (r"Publicado em:[^\n]*P[áa]gina:[^\n]*\n*", "", 0),
         (".rg.o:.*?Meio Ambiente.*?\\n+", "", 0),
         ("https?://www\\.in\\.gov\\.br/\\S+", "", 0),
         ("\\n\\d+/\\d+\\s*$", "\n", re.MULTILINE),

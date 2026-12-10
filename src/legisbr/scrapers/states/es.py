@@ -478,6 +478,26 @@ class ESAlesScraper(BaseScraper):
             },
         )
 
+    @staticmethod
+    def _extract_page_signature(soup: BeautifulSoup) -> tuple[tuple[str, str], ...]:
+        """Build a raw page signature from unfiltered ``kt-widget5__item`` rows."""
+        container = soup.find("div", class_="kt-portlet__body")
+        if not container:
+            return ()
+        entries: list[tuple[str, str]] = []
+        for item in container.find_all("div", class_="kt-widget5__item"):
+            title_tag = item.find("a", class_="kt-widget5__title")
+            title = (
+                " ".join(title_tag.get_text(" ", strip=True).split())
+                if title_tag
+                else ""
+            )
+            link_tag = item.find("a", class_="btn-label-info")
+            href = str(link_tag.get("href") or "").strip() if link_tag else ""
+            if title or href:
+                entries.append((title, href))
+        return tuple(entries)
+
     async def _iter_ales_pages(
         self,
         url: str,
@@ -497,12 +517,12 @@ class ESAlesScraper(BaseScraper):
                 "ctl00$ContentPlaceHolder1$ddl_ItensExibidos",
                 items_per_page="100",
             )
-        seen_pages: set[tuple[str, ...]] = set()
+        seen_pages: set[tuple[tuple[str, str], ...]] = set()
         while True:
             if soup is None or not vs or not ev:
                 raise ValueError("Missing Espírito Santo result state")
             docs = self._parse_docs_from_soup(soup)
-            page_sig = tuple(ref["doc_link"] for ref in docs)
+            page_sig = self._extract_page_signature(soup)
             if page_sig in seen_pages:
                 raise ValueError("Pagination did not advance")
             seen_pages.add(page_sig)
@@ -921,6 +941,8 @@ class ESAlesScraper(BaseScraper):
                         doc_url = str(ref.get("document_url") or "")
                         if doc_url in seen_urls:
                             continue
+                        if not matches_query(ref, query):
+                            continue
                         type_norm = normalize_search_text(str(ref.get("type") or ""))
                         if type_norm in _CONSLEGIS_OVERLAP_TYPES:
                             norm_num = _extract_es_norm_number(
@@ -930,8 +952,6 @@ class ESAlesScraper(BaseScraper):
                                 seen_ales_overlap.add(
                                     (type_norm, int(ref.get("year") or 0), norm_num)
                                 )
-                        if not matches_query(ref, query):
-                            continue
                         seen_urls.add(doc_url)
                         yield ref
                         yielded += 1

@@ -99,13 +99,6 @@ class RJAlerjScraper(BaseScraper):
             self._year_map_locks[norm_type] = lock
         return lock
 
-    def _format_search_url(self, norm_type_id: dict[str, Any], start: int = 1) -> str:
-        """Format url for search request."""
-        inner_path = f"/contlei.nsf/{norm_type_id['view_name']}?OpenForm&Count={self.params['Count']}&Start={start}"
-        encoded_path = base64.b64encode(inner_path.encode("utf-8")).decode("ascii")
-        params = {"id": norm_type_id["page_id"], "url": encoded_path}
-        return f"{self.lotus_base_url}?{urllib.parse.urlencode(params)}"
-
     def _format_ano_index_url(self, spec: dict[str, Any], start: int = 1) -> str:
         """Format URL for a collapsed ``*AnoInt`` year-category index."""
         ano_view = spec.get("ano_view", spec["view_name"])
@@ -283,63 +276,6 @@ class RJAlerjScraper(BaseScraper):
                 }
             )
         return (docs, hit_next_category, raw_doc_rows)
-
-    def _parse_listing_page(
-        self, norm_type: str, page_id: int, soup: BeautifulSoup, year: int | None
-    ) -> tuple[list[dict[str, Any]], list[int], int]:
-        """Parse listing rows and return ``(docs, parsed_years, raw_candidate_rows)``."""
-        html_links = []
-        page_years = []
-        raw_row_count = 0
-        for tr in soup.find_all("tr"):
-            tds = tr.find_all("td")
-            if len(tds) not in {4, 6}:
-                continue
-            link_tag = tds[0].find("a", attrs={"data-role": True}) or tds[0].find("a")
-            year_text = tds[1].get_text(strip=True)
-            if link_tag or year_text.isdigit():
-                raw_row_count += 1
-            if not link_tag:
-                continue
-            try:
-                row_year = int(year_text)
-            except ValueError:
-                continue
-            page_years.append(row_year)
-            if year is not None and row_year != year:
-                continue
-            doc_data_role = link_tag.get("data-role") or link_tag.get("href")
-            if not doc_data_role:
-                continue
-            wrapped_url = self._build_wrapped_data_role_url(page_id, doc_data_role)
-            document_url = urllib.parse.urljoin(self.base_url, doc_data_role)
-            number = tds[0].get_text(strip=True)
-            if len(tds) == 6:
-                author = tds[5].get_text(strip=True)
-                summary = tds[4].get_text(strip=True)
-            else:
-                author = tds[2].get_text(strip=True)
-                summary = tds[3].get_text(strip=True)
-            html_links.append(
-                {
-                    "title": f"{norm_type} {number}/{row_year}",
-                    "date": str(row_year),
-                    "author": author,
-                    "summary": summary,
-                    "_html_link": wrapped_url,
-                    "document_url": document_url.replace("?OpenDocument", ""),
-                }
-            )
-        return (html_links, page_years, raw_row_count)
-
-    def _get_docs_html_links(
-        self, norm_type: str, page_id: int, soup: BeautifulSoup, year: int | None
-    ) -> tuple[list[dict[str, Any]], list[int]]:
-        """Get documents html links from soup object."""
-        html_links, page_years, _ = self._parse_listing_page(
-            norm_type, page_id, soup, year
-        )
-        return (html_links, page_years)
 
     _FOOTER_SECTION_LABELS = frozenset(
         {
@@ -740,7 +676,7 @@ class RJAlerjScraper(BaseScraper):
         return "\n".join(lines).strip()
 
     async def fetch(self, doc_info: dict) -> Document:
-        if doc_info.get("constitution"):
+        if doc_info.get("_constitution"):
             return await self.fetch_constitution(doc_info)
         year = doc_info["year"]
         doc_html_link = doc_info["_html_link"]
@@ -836,7 +772,7 @@ class RJAlerjScraper(BaseScraper):
                         "?id=73&url=L2NvbnN0ZXN0Lm5zZi9JbmRpY2VJbnQ/T3BlbkZvcm0mU3RhcnQ9MSZDb3VudD0zMDA="
                     ),
                     "situation": DEFAULT_VALID_SITUATION,
-                    "constitution": True,
+                    "_constitution": True,
                 }
             return
 

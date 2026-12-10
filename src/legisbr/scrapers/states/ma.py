@@ -61,6 +61,10 @@ class MaranhaoAlemaScraper(BaseScraper):
     base_url = "https://legislacao.al.ma.leg.br"
     capabilities = SearchCapabilities(native_year=True, native_type=True)
     _TOTAL_RESULTS_RE = re.compile(r"(\d[\d.]*)\s+registro\(s\)\s+encontrado\(s\)")
+    _EMPTY_RESULTS_RE = re.compile(
+        r"nenhum\s+(?:registro|documento|resultado)\s+encontrado|sem\s+resultados",
+        re.IGNORECASE,
+    )
     _USER_INPUT_FIELDS = {
         "in_tipo_doc_focus",
         "in_tipo_doc_input",
@@ -384,10 +388,13 @@ class MaranhaoAlemaScraper(BaseScraper):
             subtypes,
         )
 
-    def _get_total_docs(self, soup: BeautifulSoup) -> int:
+    def _extract_total_docs(self, soup: BeautifulSoup) -> int | None:
         text = soup.get_text(" ", strip=True)
         match = self._TOTAL_RESULTS_RE.search(text)
-        return int(match.group(1).replace(".", "")) if match else 0
+        return int(match.group(1).replace(".", "")) if match else None
+
+    def _get_total_docs(self, soup: BeautifulSoup) -> int:
+        return self._extract_total_docs(soup) or 0
 
     def _get_docs_links(
         self, source: str | BeautifulSoup, norm_type: str
@@ -534,7 +541,7 @@ class MaranhaoAlemaScraper(BaseScraper):
             "document_url": url,
             "_pdf_link": urljoin(self.base_url, pdf["data"]),
             "situation": DEFAULT_VALID_SITUATION,
-            "constitution": True,
+            "_constitution": True,
         }
 
     async def _fetch_jsf_refs(
@@ -556,9 +563,28 @@ class MaranhaoAlemaScraper(BaseScraper):
             if state is None or soup is None:
                 raise ValueError("Maranhão search did not return form state")
             effective_type = subtype or norm_type
-            pages = calc_pages(self._get_total_docs(soup), self._rows_per_page)
+            total_docs = self._extract_total_docs(soup)
+            first_page_docs = self._get_docs_links(soup, effective_type) or []
+            if total_docs is None:
+                has_results_table = soup.find(id="table_resultados") is not None
+                has_empty_marker = bool(
+                    self._EMPTY_RESULTS_RE.search(soup.get_text(" ", strip=True))
+                )
+                if (
+                    not first_page_docs
+                    and not has_results_table
+                    and not has_empty_marker
+                ):
+                    raise ValueError("Maranhão search returned malformed results page")
+                pages = 1 if first_page_docs else 0
+            else:
+                pages = calc_pages(total_docs, self._rows_per_page)
+                if pages == 0 and first_page_docs:
+                    pages = 1
             for page in range(1, pages + 1):
-                if page > 1:
+                if page == 1:
+                    page_docs = first_page_docs
+                else:
                     response = await self.http.request(
                         state.action_url,
                         method="POST",
@@ -576,7 +602,8 @@ class MaranhaoAlemaScraper(BaseScraper):
                     if "table_resultados" not in updates:
                         raise ValueError("Maranhão pagination is missing results")
                     soup = BeautifulSoup(updates["table_resultados"], "lxml")
-                for raw in self._get_docs_links(soup, effective_type) or []:
+                    page_docs = self._get_docs_links(soup, effective_type) or []
+                for raw in page_docs:
                     ref = {
                         **raw,
                         "year": year,

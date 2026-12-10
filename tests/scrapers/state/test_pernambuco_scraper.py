@@ -1074,3 +1074,102 @@ async def test_search_refs_uses_stateless_lista_aspx_fast_path_and_fallbacks():
         "pesquisaAvancada.aspx" in c.args[0]
         for c in scraper.http.request.await_args_list
     )
+
+
+async def test_iter_year_refs_narrows_via_lista_aspx_and_rejects_malformed_pages():
+    from legisbr.core.query import Query
+
+    scraper = _make_scraper(years=range(1835, 2026))
+    lista_html = (
+        "<html><body><table class='table'><tbody>"
+        + _make_results_row(
+            doc_id=900,
+            title="Lei Complementar nº 600",
+            summary="Norma filtrada.",
+        )
+        + "</tbody></table></body></html>"
+    )
+    scraper.http.request = AsyncMock(return_value=make_mock_response(lista_html))
+    refs = [r async for r in scraper._iter_year_refs(2024, ["Lei Complementar"])]
+    assert [r["title"] for r in refs] == ["Lei Complementar nº 600"]
+    scraper.http.request.assert_awaited_once_with(
+        "https://legis.alepe.pe.gov.br/lista.aspx?tiponorma=2&ano=2024", timeout=60
+    )
+
+    # Malformed HTTP 200 page in list_documents raises ValueError visibly
+    scraper_bad = _make_scraper()
+    scraper_bad.http.request = AsyncMock(
+        side_effect=[
+            make_mock_response(_make_initial_search_html()),
+            make_mock_response("<html><body><h1>Erro interno</h1></body></html>"),
+        ]
+    )
+    with pytest.raises(ValueError, match="Malformed Pernambuco listing page"):
+        _ = [r async for r in scraper_bad.list_documents(2024)]
+
+    # Malformed HTTP 200 page in search_refs reports ValueError via on_error
+    scraper_bad_search = _make_scraper()
+    scraper_bad_search.http.request = AsyncMock(
+        return_value=make_mock_response("<html><body><h1>Manutenção</h1></body></html>")
+    )
+    errors: list[Exception] = []
+    search_res = [
+        r
+        async for r in scraper_bad_search.search_refs(
+            Query(years=2024, type="Lei Complementar"),
+            strict_native=True,
+            on_error=lambda _ref, exc: errors.append(exc),
+        )
+    ]
+    assert search_res == []
+    assert len(errors) == 1
+    assert isinstance(errors[0], ValueError)
+
+    # Valid empty page ("Nenhuma norma encontrada") returns clean [] with zero errors
+    scraper_empty = _make_scraper()
+    scraper_empty.http.request = AsyncMock(
+        return_value=make_mock_response(
+            "<html><body><p>Nenhuma norma encontrada para os filtros informados.</p></body></html>"
+        )
+    )
+    errors.clear()
+    empty_res = [
+        r
+        async for r in scraper_empty.search_refs(
+            Query(years=2024, type="Lei Complementar"),
+            strict_native=True,
+            on_error=lambda _ref, exc: errors.append(exc),
+        )
+    ]
+    assert empty_res == []
+    assert errors == []
+
+
+async def test_fetch_passes_default_max_image_bytes():
+    from legisbr.core.images import DEFAULT_MAX_IMAGE_BYTES
+
+    scraper = _make_scraper()
+    body = _make_doc_html().replace(
+        b"<p>Disp", "<p>Art. 1º Texto da lei pernambucana. ".encode() * 5 + b"<p>Disp"
+    )
+    text_url = "https://legis.alepe.pe.gov.br/texto.aspx?id=1&tipo=TEXTOATUALIZADO"
+    img_calls: list[dict] = []
+
+    async def fake_request(url: str, **kwargs):
+        if url.endswith("foo.jpg"):
+            img_calls.append(kwargs)
+            return make_mock_response(b"", status=404)
+        return make_mock_response(body)
+
+    scraper.http.request = AsyncMock(side_effect=fake_request)
+    await scraper.fetch(
+        {
+            "year": 2020,
+            "type": "Lei Ordinária",
+            "title": "Lei Ordinária nº 1",
+            "document_url": text_url,
+            "situation": "Não consta revogação expressa",
+        }
+    )
+    assert len(img_calls) == 1
+    assert img_calls[0].get("max_bytes") == DEFAULT_MAX_IMAGE_BYTES

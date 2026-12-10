@@ -3,7 +3,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import aclosing
 from dataclasses import dataclass, replace
 from typing import Any
 from urllib.parse import urljoin
@@ -19,6 +20,7 @@ from legisbr.core.convert import (
     wrap_html,
 )
 from legisbr.core.document import DocRef, Document, clean_title
+from legisbr.core.images import DEFAULT_MAX_IMAGE_BYTES
 from legisbr.core.query import (
     Query,
     SearchCapabilities,
@@ -30,6 +32,7 @@ from legisbr.core.scraper import (
     DEFAULT_INVALID_SITUATION,
     DEFAULT_VALID_SITUATION,
     BaseScraper,
+    _search_error_handler,
 )
 
 logger = logging.getLogger(__name__)
@@ -74,6 +77,11 @@ _LISTA_TYPES: dict[str, tuple[int, str]] = {
 }
 _TEXT_VERSION_PRIORITY = ("TEXTOATUALIZADO", "TEXTOORIGINAL", "TEXTOANOTADO", "")
 _WORD_SECTION_CLASS_RE = re.compile(r"^WordSection\d*$")
+_EMPTY_RESULTS_RE = re.compile(
+    r"nenhum(?:a)?\s+(?:norma|registro|resultado|documento)\s+encontrad[oa]"
+    r"|n[aã]o\s+foram\s+encontrad[oa]s",
+    re.IGNORECASE,
+)
 _TEXT_REQUEST_TIMEOUT = 240
 _THREAD_OFFLOAD_BYTES = 65_536
 _GIANT_HTML_BYTES = 150_000
@@ -302,6 +310,17 @@ class PernambucoAlepeScraper(BaseScraper):
             return fallback
         logger.warning(f"PERNAMBUCO | Could not infer norm type from title: {title}")
         return normalized_title
+
+    @staticmethod
+    def _validate_results_page(soup: BeautifulSoup, *, context: str) -> None:
+        """Reject malformed HTTP 200 pages that lack results markup and empty notices."""
+        if soup.find("div", id="divResultado") is not None:
+            return
+        if soup.find("table", class_="table") is not None:
+            return
+        if _EMPTY_RESULTS_RE.search(soup.get_text(" ", strip=True)):
+            return
+        raise ValueError(f"Malformed Pernambuco {context} page")
 
     def _extract_documents(self, soup: BeautifulSoup, year: int) -> list[dict]:
         """Extract document metadata from a search result or ``lista.aspx`` page."""
@@ -682,7 +701,9 @@ class PernambucoAlepeScraper(BaseScraper):
         last_failure_reason = "Failed to retrieve document page"
 
         async def _fetch_image(url: str) -> bytes:
-            return (await self.http.request(url)).content
+            return (
+                await self.http.request(url, max_bytes=DEFAULT_MAX_IMAGE_BYTES)
+            ).content
 
         prefetched_first: Any = None
         reference_page: BeautifulSoup | None = None
@@ -790,6 +811,7 @@ class PernambucoAlepeScraper(BaseScraper):
         soup = await self._post_results_page(payload)
         if soup is None:
             raise ValueError("Pernambuco pagination returned no page")
+        self._validate_results_page(soup, context="listing")
 
         # Bidirectional frontier: when a year spans >= 6 pages (both lbtnProx
         # and lbtnUlt exist), walk forward from page 1 via lbtnProx AND backward
@@ -908,6 +930,7 @@ class PernambucoAlepeScraper(BaseScraper):
             for (kind, page_num), result_soup in zip(tags, results, strict=True):
                 if result_soup is None:
                     raise ValueError("Pernambuco pagination returned no page")
+                self._validate_results_page(result_soup, context="listing")
                 if kind == "page":
                     if page_num not in seen_pages:
                         for ref in self._extract_documents(result_soup, year):
@@ -926,6 +949,83 @@ class PernambucoAlepeScraper(BaseScraper):
 
             front_soup = next_front
             back_soup = next_back
+
+    async def _iter_year_refs(
+        self, year: int | None, types: Sequence[str] | None
+    ) -> AsyncIterator[DocRef]:
+        """Support native ``--types`` narrowing via stateless ``lista.aspx`` when available."""
+        if types is None:
+            assert year is not None
+            async with aclosing(self.list_documents(year)) as refs:
+                async for ref in refs:
+                    yield ref
+            return
+        wanted = {normalize_search_text(t) for t in types}
+        if not wanted or year is None:
+            return
+
+        lista_targets: list[tuple[int, str]] = []
+        seen_lista_ids: set[int] = set()
+        unmapped_wanted: set[str] = set()
+        for raw_type in types:
+            key = normalize_search_text(raw_type)
+            if not key:
+                continue
+            lista_match = _LISTA_TYPES.get(key) if year >= _LISTA_MIN_YEAR else None
+            if lista_match is not None:
+                lista_type_id, canonical_type = lista_match
+                if lista_type_id not in seen_lista_ids:
+                    seen_lista_ids.add(lista_type_id)
+                    lista_targets.append((lista_type_id, canonical_type))
+            else:
+                unmapped_wanted.add(key)
+
+        seen_urls: set[str] = set()
+        for lista_type_id, canonical_type in lista_targets:
+            url = urljoin(
+                self.base_url,
+                f"{_LISTA_PATH}?tiponorma={lista_type_id}&ano={year}",
+            )
+            try:
+                soup = (await self.http.request(url, timeout=60)).soup()
+                self._validate_results_page(soup, context="lista")
+                rows = self._extract_documents(soup, year)
+            except Exception as exc:
+                error_ref: DocRef = {
+                    "year": year,
+                    "type": canonical_type,
+                    "document_url": url,
+                }
+                search_handler = _search_error_handler.get()
+                if search_handler is not None:
+                    await search_handler(error_ref, exc)
+                    continue
+                if self._run_id is not None:
+                    await self.error(error_ref, exc)
+                    continue
+                raise
+            for raw_ref in rows:
+                doc_url = str(raw_ref.get("document_url") or "")
+                if doc_url and doc_url in seen_urls:
+                    continue
+                if doc_url:
+                    seen_urls.add(doc_url)
+                yield {"situation": DEFAULT_VALID_SITUATION, **raw_ref}
+
+        if unmapped_wanted:
+            async with aclosing(self.list_documents(year)) as refs:
+                async for ref in refs:
+                    if (
+                        normalize_search_text(str(ref.get("type") or ""))
+                        not in unmapped_wanted
+                    ):
+                        continue
+                    doc_url = str(ref.get("document_url") or "")
+                    if doc_url and doc_url in seen_urls:
+                        continue
+                    if doc_url:
+                        seen_urls.add(doc_url)
+                    yield ref
 
     async def search_refs(
         self,
@@ -983,6 +1083,7 @@ class PernambucoAlepeScraper(BaseScraper):
             )
             try:
                 soup = (await self.http.request(url, timeout=60)).soup()
+                self._validate_results_page(soup, context="lista")
                 rows = self._extract_documents(soup, year)
             except Exception as exc:
                 await self._report_search_error(

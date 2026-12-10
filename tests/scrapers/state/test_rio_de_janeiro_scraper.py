@@ -140,50 +140,6 @@ class TestCleanExtractedMarkdown:
         assert result == md
 
 
-class TestGetDocsHtmlLinks:
-    def _make_soup(self, rows_html: str) -> BeautifulSoup:
-        return BeautifulSoup(f"<table>{rows_html}</table>", "lxml")
-
-    def _make_row(
-        self, number: str, year: int, author: str = "Gov", summary: str = "Sumário"
-    ) -> str:
-        return f'<tr><td><a data-role="/contlei.nsf/doc?Open" href="#">{number}</a></td><td>{year}</td><td>{author}</td><td>{summary}</td></tr>'
-
-    def test_matching_year_returns_doc(self):
-        scraper = _make_scraper()
-        row = self._make_row("42", 2023)
-        soup = self._make_soup(row)
-        docs, years = scraper._get_docs_html_links("Decreto", 50, soup, 2023)
-        assert len(docs) == 1
-        assert docs[0]["title"] == "Decreto 42/2023"
-        assert 2023 in years
-
-    def test_different_year_excluded_from_docs_but_in_years(self):
-        scraper = _make_scraper()
-        row = self._make_row("10", 2021)
-        soup = self._make_soup(row)
-        docs, years = scraper._get_docs_html_links("Decreto", 50, soup, 2023)
-        assert len(docs) == 0
-        assert 2021 in years
-
-    def test_row_without_link_skipped(self):
-        scraper = _make_scraper()
-        soup = self._make_soup(
-            "<tr><td>No link</td><td>2023</td><td>A</td><td>B</td></tr>"
-        )
-        docs, years = scraper._get_docs_html_links("Decreto", 50, soup, 2023)
-        assert len(docs) == 0
-
-    def test_row_with_invalid_year_skipped(self):
-        scraper = _make_scraper()
-        soup = self._make_soup(
-            '<tr><td><a href="#">42</a></td><td>not-a-year</td><td>A</td><td>B</td></tr>'
-        )
-        docs, years = scraper._get_docs_html_links("Decreto", 50, soup, 2023)
-        assert len(docs) == 0
-        assert years == []
-
-
 class TestCleanConstitutionSectionSoup:
     def test_removes_text_titulo_string_kwarg(self):
         """Ensure deprecated text= kwarg was replaced by string= for BeautifulSoup.find_all."""
@@ -884,10 +840,21 @@ class TestFetch:
         ]
         assert len(const_refs) == 1
         assert const_refs[0]["year"] == 1989
+        assert const_refs[0]["_constitution"] is True
+        assert "constitution" not in const_refs[0]
         assert const_refs[0]["document_url"].startswith("https://www3.alerj.rj.gov.br/")
         assert scraper._build_constitution_section_url("/constest.nsf/x").startswith(
             "https://www3.alerj.rj.gov.br/"
         )
+        scraper.http.request.side_effect = [
+            make_mock_response('<a data-role="/constest.nsf/sec1">Título I</a>'),
+            make_mock_response(
+                '<div id="divConteudo"><p>Art. 1º Constituição do Estado do Rio de Janeiro promulgada em 1989.</p></div>'
+            ),
+        ]
+        const_doc = await scraper.fetch(const_refs[0])
+        assert "constitution" not in const_doc.model_dump()
+        assert "_constitution" not in const_doc.model_dump()
 
     async def test_search_refs_uses_native_anoint_lookup_with_strict_native(self):
         from legisbr.core.query import Query

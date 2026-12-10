@@ -315,7 +315,10 @@ class DFSinjScraper(BaseScraper):
         text = text.replace("\r", "\n").replace("\x0c", "\n")
         return text.replace("\xad", "")
 
-    _HTML_TAG_RE = re.compile("<[a-zA-Z/][^>]*>")
+    _AUTOLINK_RE = re.compile(
+        r"<(?:(?:https?|ftp)://[^>\s]+|mailto:[^>\s]+|[^<>\s]+@[^<>\s]+)>"
+    )
+    _HTML_TAG_RE = re.compile(r"<(?!(?:https?|ftp)://|mailto:|[^>\s]+@)[a-zA-Z/][^>]*>")
 
     @classmethod
     def _strip_html_tags(cls, text: str) -> str:
@@ -324,11 +327,22 @@ class DFSinjScraper(BaseScraper):
         Some SINJ download HTML files store their document content as HTML-encoded
         text inside div_texto.  BeautifulSoup decodes the entities, leaving literal
         tag characters such as ``</h1><p linkname="...">`` in the NavigableString.
-        Re-parse through BeautifulSoup to strip them and restore clean paragraphs.
+        Re-parse through BeautifulSoup to strip them and restore clean paragraphs
+        while preserving Markdown autolinks like ``<https://...>`` and ``<mailto:...>``.
         """
         if not cls._HTML_TAG_RE.search(text):
             return text
-        stripped = BeautifulSoup(text, "lxml").get_text("\n", strip=False)
+        saved: list[str] = []
+
+        def _stash(match: re.Match[str]) -> str:
+            idx = len(saved)
+            saved.append(match.group(0))
+            return f"__DF_AUTOLINK_{idx}__"
+
+        protected = cls._AUTOLINK_RE.sub(_stash, text)
+        stripped = BeautifulSoup(protected, "lxml").get_text("\n", strip=False)
+        for idx, original in enumerate(saved):
+            stripped = stripped.replace(f"__DF_AUTOLINK_{idx}__", original)
         return cls._normalize_linebreaks(stripped)
 
     def _clean_extracted_text(self, text: str, doc_info: dict) -> str:
@@ -750,16 +764,12 @@ class DFSinjScraper(BaseScraper):
         self,
         doc: dict,
         text_url: str,
-        html_doc_url: str,
-        pdf_file: bool,
         file_id: str,
-    ) -> dict | None:
-        """Attempt 2: fetch the compiled text endpoint.
+    ) -> Document | None:
+        """Attempt 2: fetch the compiled HTML text endpoint.
 
-        For PDF files only actual PDF binary is accepted. For HTML files
-        markdown is extracted from the parsed content. Returns the populated
-        ``Document`` on success, raises ``ValueError`` on maintenance, or
-        returns ``_ATTEMPT_FAILED`` otherwise.
+        Returns the populated ``Document`` on success, raises ``ValueError``
+        on maintenance, or returns ``_ATTEMPT_FAILED`` otherwise.
         """
         if not file_id:
             return _ATTEMPT_FAILED
@@ -767,27 +777,6 @@ class DFSinjScraper(BaseScraper):
         if result.status == 404:
             return _ATTEMPT_FAILED
         body = result.content
-        if pdf_file:
-            if not is_pdf(body, result.content_type):
-                return _ATTEMPT_FAILED
-            text_markdown = await bytes_to_markdown(
-                body,
-                result.content_type or "application/pdf",
-                text_url,
-                self.http,
-                self.ocr,
-                pdf_executor=self.pdf_executor,
-                pdf_workers=self.pdf_workers,
-            )
-            text_markdown = self._clean_extracted_text(text_markdown, doc)
-            usable, _ = self._check_markdown(text_markdown)
-            if not usable:
-                return _ATTEMPT_FAILED
-            doc["text_markdown"] = text_markdown
-            doc["document_url"] = text_url
-            doc["raw"] = body
-            doc["raw_ext"] = ".pdf"
-            return Document(**doc)
         soup = result.soup()
         self._check_maintenance(soup)
         text_markdown = await self._extract_html_markdown(soup, doc, base_url=text_url)
@@ -795,7 +784,7 @@ class DFSinjScraper(BaseScraper):
         if not usable:
             return _ATTEMPT_FAILED
         doc["text_markdown"] = text_markdown
-        doc["document_url"] = html_doc_url
+        doc["document_url"] = text_url
         doc["raw"] = body
         doc["raw_ext"] = ".html"
         return Document(**doc)
@@ -932,11 +921,8 @@ class DFSinjScraper(BaseScraper):
             result = await self._try_download_url_path(doc, download_url, pdf_file)
             if result is not _ATTEMPT_FAILED:
                 return result
-            html_doc_url = download_url or text_url
             if not pdf_file:
-                result = await self._try_text_endpoint(
-                    doc, text_url, html_doc_url, pdf_file, file_id
-                )
+                result = await self._try_text_endpoint(doc, text_url, file_id)
                 if result is not _ATTEMPT_FAILED:
                     return result
             try:

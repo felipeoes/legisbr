@@ -796,6 +796,24 @@ class MGAlmgScraper(BaseScraper):
             doc_info.get("year", 0),
         )
 
+    @staticmethod
+    def _has_valid_empty_listing(soup: BeautifulSoup) -> bool:
+        """Return True when a 0-page ALMG HTML response contains a valid empty marker."""
+        if (
+            soup.find(
+                string=re.compile(r"artigo(?:s)?\s*encontrado(?:s)?", re.IGNORECASE)
+            )
+            is not None
+        ):
+            return True
+        return bool(
+            re.search(
+                r"nenhum\s+(?:artigo|resultado|registro|documento)\s+encontrado",
+                soup.get_text(" ", strip=True),
+                re.IGNORECASE,
+            )
+        )
+
     async def _list_documents_html(
         self, year: int, *, csv_error: Exception | None = None
     ) -> AsyncIterator[dict]:
@@ -803,15 +821,10 @@ class MGAlmgScraper(BaseScraper):
         url = self._build_search_url(year, 1)
         soup = (await self.http.request(url)).soup()
         total_pages = self._extract_total_pages(soup)
-        if total_pages == 0 and csv_error is not None:
-            has_count_marker = (
-                soup.find(
-                    string=re.compile(r"artigo(?:s)?\s*encontrado(?:s)?", re.IGNORECASE)
-                )
-                is not None
-            )
-            if not has_count_marker:
+        if total_pages == 0 and not self._has_valid_empty_listing(soup):
+            if csv_error is not None:
                 raise csv_error
+            raise ValueError(f"Malformed ALMG listing page: {url}")
 
         async def fetch_page(page: int) -> list[dict]:
             return (
@@ -836,7 +849,7 @@ class MGAlmgScraper(BaseScraper):
         yielded_csv = 0
         fallback_reason = ""
         try:
-            response = await self.http.request(url)
+            response = await self.http.request(url, ok_statuses=(404,))
             if response.status == 404:
                 fallback_reason = "HTTP 404"
             else:
@@ -870,8 +883,11 @@ class MGAlmgScraper(BaseScraper):
             year,
             fallback_reason or "0 rows",
         )
-        async for ref in self._list_documents_html(year, csv_error=csv_error):
-            yield ref
+        async with aclosing(
+            self._list_documents_html(year, csv_error=csv_error)
+        ) as refs:
+            async for ref in refs:
+                yield ref
 
     @staticmethod
     def _infer_year(ref: dict) -> int:
@@ -937,6 +953,10 @@ class MGAlmgScraper(BaseScraper):
                 try:
                     first_soup = (await self.http.request(url)).soup()
                     total_pages = self._extract_total_pages(first_soup)
+                    if total_pages == 0 and not self._has_valid_empty_listing(
+                        first_soup
+                    ):
+                        raise ValueError(f"Malformed ALMG search page: {url}")
                 except Exception as exc:
                     await self._report_search_error(
                         {"year": year, "document_url": url}, exc, on_error
@@ -988,7 +1008,9 @@ class MGAlmgScraper(BaseScraper):
     async def _try_fetch_text_norma(
         self, url: str
     ) -> tuple[Tag | None, bytes | None, str]:
-        response = await self.http.request(url)
+        response = await self.http.request(url, ok_statuses=(404,))
+        if response.status == 404:
+            return (None, None, f"HTTP 404 for {url}")
         span = BeautifulSoup(_slice_main_html(response.text), "lxml").find(
             "span", class_="textNorma"
         )

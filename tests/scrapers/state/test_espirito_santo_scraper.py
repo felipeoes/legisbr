@@ -1247,3 +1247,99 @@ class TestConslegisHybrid:
         assert len(revogadas) == 1
         assert "5915" in revogadas[0]["title"]
         assert revogadas[0]["situation"] == DEFAULT_INVALID_SITUATION
+
+    async def test_iter_ales_pages_advances_across_consecutive_all_skipped_pages(self):
+        scraper = _make_scraper()
+
+        def _skipped_page(title: str, href: str, *, has_next: bool) -> bytes:
+            nxt = (
+                '<a id="ContentPlaceHolder1_lbNext" href="#">Próxima</a>'
+                if has_next
+                else '<a id="ContentPlaceHolder1_lbNext" class="aspNetDisabled" href="#">Próxima</a>'
+            )
+            return (
+                "<html><body>"
+                '<input id="__VIEWSTATE" value="vs"/>'
+                '<input id="__EVENTVALIDATION" value="ev"/>'
+                '<div class="kt-portlet__body"><div class="kt-widget5__item">'
+                f'<a class="kt-widget5__title">{title}</a>'
+                f'<a class="btn btn-label-info" href="{href}">Texto</a>'
+                f"</div></div>{nxt}</body></html>"
+            ).encode()
+
+        final_valid_page = (
+            b"<html><body>"
+            b'<input id="__VIEWSTATE" value="vs"/>'
+            b'<input id="__EVENTVALIDATION" value="ev"/>'
+            b'<div class="kt-portlet__body"><div class="kt-widget5__item">'
+            b'<a class="kt-widget5__title">Lei Ordin\xc3\xa1ria\r\n  n\xc2\xba 300/1970</a>'
+            b'<a class="kt-widget5__desc">Disp\xc3\xb5e sobre assunto v\xc3\xa1lido.</a>'
+            b'<div class="kt-widget5__info"><span class="kt-font-info">01/03/1970</span>'
+            b'<span class="kt-font-info">Em Vigor</span></div>'
+            b'<a class="btn btn-label-info" href="/Arquivo/Documents/legislacao/html/L300.html">Texto</a>'
+            b"</div></div>"
+            b'<a id="ContentPlaceHolder1_lbNext" class="aspNetDisabled" href="#">Pr\xc3\xb3xima</a>'
+            b"</body></html>"
+        )
+        p1 = _skipped_page("Lei 100/1970", "/DiariosPDF/1970_01.pdf", has_next=True)
+        p2 = _skipped_page("Lei 200/1970", "/DiariosPDF/1970_02.pdf", has_next=True)
+        # First GET -> postback force_100 -> p1 (all skipped) -> p2 (all skipped) -> final valid page
+        scraper.http.request = AsyncMock(
+            side_effect=[
+                make_mock_response(p1),
+                make_mock_response(p1),
+                make_mock_response(p2),
+                make_mock_response(final_valid_page),
+            ]
+        )
+        refs = [
+            ref
+            async for ref in scraper._iter_ales_pages(
+                scraper._format_search_url(1970), fallback_year=1970, force_100=True
+            )
+        ]
+        assert len(refs) == 1
+        assert refs[0]["document_url"].endswith("/L300.html")
+
+    async def test_search_refs_filtered_ales_hit_does_not_suppress_matching_conslegis_hit(
+        self,
+    ):
+        scraper = _make_scraper()
+        ales_html = (
+            b"<html><body>"
+            b'<input id="__VIEWSTATE" value="vs"/>'
+            b'<input id="__EVENTVALIDATION" value="ev"/>'
+            b'<div class="kt-portlet__body"><div class="kt-widget5__item">'
+            b'<a class="kt-widget5__title">Lei Ordin\xc3\xa1ria\r\n  n\xc2\xba 100/2024</a>'
+            b'<a class="kt-widget5__desc">Disp\xc3\xb5e sobre or\xc3\xa7amento.</a>'
+            b'<div class="kt-widget5__info"><span class="kt-font-info">10/01/2024</span>'
+            b'<span class="kt-font-info">Em Vigor</span></div>'
+            b'<a class="btn btn-label-info" href="/Arquivo/Documents/legislacao/html/LO1002024.html">Texto</a>'
+            b"</div></div>"
+            b'<a id="ContentPlaceHolder1_lbNext" class="aspNetDisabled" href="#">Pr\xc3\xb3xima</a>'
+            b"</body></html>"
+        )
+        conslegis_items = [
+            _make_conslegis_item(
+                "00000100/2024",
+                "LEI ORDINARIA",
+                descricao="Dispõe sobre orçamento e educação.",
+            )
+        ]
+
+        async def route(url: str, **_kwargs):
+            if "www3.al.es.gov.br" in url:
+                return make_mock_response(ales_html)
+            return make_mock_json_response(conslegis_items)
+
+        scraper.http.request = AsyncMock(side_effect=route)
+        hits = [
+            ref
+            async for ref in scraper.search_refs(
+                Query(years=2024, type="Lei Ordinária", text="educação"),
+                strict_native=True,
+            )
+        ]
+        assert len(hits) == 1
+        assert hits[0]["_conslegis"] is True
+        assert "100/2024" in hits[0]["title"]

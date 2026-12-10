@@ -332,19 +332,6 @@ class TestHelpers:
             "situation": "Sem Revogação Expressa",
             "document_url": "https://www.sinj.df.gov.br/sinj/Norma/70283/arquivo",
         }
-        doc1 = await scraper._try_text_endpoint(
-            dict(doc_info),
-            "https://www.sinj.df.gov.br/sinj/TextoArquivoNorma.aspx?id_file=abc",
-            doc_info["document_url"],
-            True,
-            "abc",
-        )
-        assert "SINJ-DF" not in doc1.text_markdown
-        assert "não substitui" not in doc1.text_markdown
-        assert doc1.text_markdown.startswith(
-            "**PORTARIA Nº 1, DE 2 DE JANEIRO DE 2012**"
-        )
-
         doc2 = await scraper._try_raw_pdf_path(
             dict(doc_info),
             b"%PDF-1.5 fake",
@@ -386,24 +373,7 @@ class TestHelpers:
             "document_url": "https://www.sinj.df.gov.br/sinj/Norma/70283/arquivo",
         }
 
-        # 1. _try_text_endpoint (PDF)
-        scraper.http.request = AsyncMock(
-            return_value=make_mock_response(
-                b"%PDF-1.5 fake", content_type="application/pdf"
-            )
-        )
-        await scraper._try_text_endpoint(
-            dict(doc_info),
-            "https://www.sinj.df.gov.br/sinj/TextoArquivoNorma.aspx?id_file=abc",
-            doc_info["document_url"],
-            True,
-            "abc",
-        )
-        assert fake_b2m.await_args.kwargs["pdf_executor"] == "thread"
-        assert fake_b2m.await_args.kwargs["pdf_workers"] == 3
-
-        # 2. _try_raw_pdf_path
-        fake_b2m.reset_mock()
+        # 1. _try_raw_pdf_path
         await scraper._try_raw_pdf_path(
             dict(doc_info),
             b"%PDF-1.5 fake",
@@ -414,8 +384,13 @@ class TestHelpers:
         assert fake_b2m.await_args.kwargs["pdf_executor"] == "thread"
         assert fake_b2m.await_args.kwargs["pdf_workers"] == 3
 
-        # 3. _fetch_diary_pdf_fallback
+        # 2. _fetch_diary_pdf_fallback
         fake_b2m.reset_mock()
+        scraper.http.request = AsyncMock(
+            return_value=make_mock_response(
+                b"%PDF-1.5 fake", content_type="application/pdf"
+            )
+        )
         scraper._fetch_details_json = AsyncMock(
             return_value={
                 "fontes": [{"ar_diario": {"id_file": "diary-1"}, "nr_pagina": "1"}]
@@ -427,7 +402,7 @@ class TestHelpers:
         assert fake_b2m.await_args.kwargs["pdf_executor"] == "thread"
         assert fake_b2m.await_args.kwargs["pdf_workers"] == 3
 
-        # 4. _try_raw_html_path generic fallback
+        # 3. _try_raw_html_path generic fallback
         fake_b2m.reset_mock()
         scraper._fetch_diary_pdf_fallback = AsyncMock(return_value=None)
         doc4 = await scraper._try_raw_html_path(
@@ -440,6 +415,59 @@ class TestHelpers:
         assert doc4 is not None
         assert fake_b2m.await_args.kwargs["pdf_executor"] == "thread"
         assert fake_b2m.await_args.kwargs["pdf_workers"] == 3
+
+    def test_strip_html_tags_preserves_markdown_autolinks(self):
+        plain = "Consulte <https://www.sinj.df.gov.br> ou <mailto:contato@df.gov.br> para detalhes."
+        assert DFSinjScraper._strip_html_tags(plain) == plain
+
+        mixed = "<p>Consulte <https://www.sinj.df.gov.br> e <contato@df.gov.br>.</p>"
+        cleaned = DFSinjScraper._strip_html_tags(mixed)
+        assert "<https://www.sinj.df.gov.br>" in cleaned
+        assert "<contato@df.gov.br>" in cleaned
+        assert "<p>" not in cleaned
+
+    async def test_fetch_text_endpoint_fallback_records_text_url_not_404_download_url(
+        self,
+    ):
+        from unittest.mock import AsyncMock
+
+        from conftest import make_mock_response
+
+        scraper = _make_scraper()
+        download_url = "https://www.sinj.df.gov.br/sinj/Norma/70283/norma.html"
+        text_url = (
+            "https://www.sinj.df.gov.br/sinj/TextoArquivoNorma.aspx?id_file=abc123"
+        )
+        html_body = (
+            '<html><body><div id="div_texto">'
+            "<p>LEI Nº 100, DE 10 DE JANEIRO DE 2024</p>"
+            "<p>Art. 1º Dispõe sobre normas administrativas do Distrito Federal com texto completo.</p>"
+            "</div></body></html>"
+        )
+
+        async def route(url: str, **_kwargs):
+            if url == download_url:
+                return make_mock_response("Not Found", status=404)
+            assert url == text_url
+            return make_mock_response(html_body)
+
+        scraper.http.request = AsyncMock(side_effect=route)
+        doc = await scraper.fetch(
+            {
+                "year": 2024,
+                "type": "Lei",
+                "title": "Lei 100 de 10/01/2024",
+                "summary": "",
+                "situation": "Sem Revogação Expressa",
+                "ch_norma": "70283",
+                "file_id": "abc123",
+                "file_name": "norma.html",
+                "document_url": download_url,
+            }
+        )
+        assert doc is not None
+        assert doc.document_url == text_url
+        assert "normas administrativas" in doc.text_markdown
 
     async def test_fetch_chains_original_exception(self):
         from unittest.mock import AsyncMock

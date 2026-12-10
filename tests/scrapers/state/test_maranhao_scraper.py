@@ -346,3 +346,60 @@ class TestMaranhaoRegressions:
         r1, r2 = await asyncio.gather(_collect(), _collect())
         assert len(r1) == 1 and len(r2) == 1
         assert max_concurrent == 1
+
+    async def test_malformed_search_response_raises_while_zero_results_returns_empty(
+        self,
+    ):
+        from unittest.mock import AsyncMock
+
+        import pytest
+        from conftest import make_mock_response
+
+        # 1) POST returns unsubmitted form (no count header, no table_resultados, no empty marker) -> ValueError
+        scraper = _make_scraper()
+        scraper.http.request = AsyncMock(
+            side_effect=[
+                make_mock_response(_make_search_page_html()),
+                make_mock_response(_make_search_page_html(total=None)),
+            ]
+        )
+        with pytest.raises(ValueError, match="malformed results page"):
+            _ = [
+                r
+                async for r in scraper.list_type(
+                    2024, "Emenda Constitucional", TYPES["Emenda Constitucional"]
+                )
+            ]
+
+        # 2) Valid 0-result response ("0 registro(s) encontrado(s)") -> clean []
+        scraper_empty = _make_scraper()
+        scraper_empty.http.request = AsyncMock(
+            side_effect=[
+                make_mock_response(_make_search_page_html()),
+                make_mock_response(_make_search_page_html(total=0)),
+            ]
+        )
+        refs = [
+            r
+            async for r in scraper_empty.list_type(
+                2024, "Emenda Constitucional", TYPES["Emenda Constitucional"]
+            )
+        ]
+        assert refs == []
+
+    async def test_constitution_ref_uses_internal_underscore_flag(self):
+        from unittest.mock import AsyncMock
+
+        from conftest import make_mock_response
+
+        scraper = _make_scraper()
+        page = '<object class="view-pdf-constituicao" data="/ged/cons.pdf"></object>'
+        scraper.http.request = AsyncMock(return_value=make_mock_response(page))
+        (ref,) = [
+            r
+            async for r in scraper.list_type(
+                2024, "Constituição Estadual", TYPES["Constituição Estadual"]
+            )
+        ]
+        assert ref.get("_constitution") is True
+        assert "constitution" not in ref

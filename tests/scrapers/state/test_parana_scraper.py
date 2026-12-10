@@ -1805,3 +1805,67 @@ class TestDioeHybridAndConcurrency:
             assert "_dioe_proto" not in refs[cod], (
                 f"codAto {cod} should not attach DIOE"
             )
+
+    async def test_fetch_dioe_html_resolves_relative_images_against_dioe_url(self):
+        scraper = _make_scraper()
+        dioe_html = (
+            "<!DOCTYPE html><html><body><h1>DECRETO Nº 8488</h1>"
+            "<p>Art. 1º Fica regulamentada a atuação administrativa estadual no âmbito do Paraná com anexo ilustrativo.</p>"
+            '<p><img src="/imagens/anexo.png" alt="Anexo"/></p>'
+            "</body></html>"
+        )
+        ref = {
+            **TestFetch.REF,
+            "type": "Decreto",
+            "title": "Decreto 8488 - 10 de janeiro de 2025",
+            "_dioe_eid": "15494",
+            "_dioe_proto": "24972025",
+        }
+        requested_urls: list[str] = []
+
+        async def route(url: str, **_kwargs):
+            requested_urls.append(url)
+            if url.endswith("/materias/24972025"):
+                return make_mock_json_response({"Texto": dioe_html})
+            raise HttpError(url, 404, "Not Found")
+
+        scraper.http.request = AsyncMock(side_effect=route)
+        doc = await scraper.fetch(dict(ref))
+        assert doc.document_url == ref["document_url"]
+        assert "https://api.dioe.pr.gov.br/imagens/anexo.png" in requested_urls
+        assert not any("legislacao.pr.gov.br" in u for u in requested_urls)
+
+    async def test_search_refs_filtered_cc_hit_does_not_suppress_matching_alep_hit(
+        self,
+    ):
+        scraper = _make_scraper()
+        cc_html = TestSearchRefsPagination._make_paginated_search_html(
+            [22285], page=1, total_pages=1, total_records=1
+        )
+        alep_items = [
+            {
+                "codigo": 63009,
+                "numero": 22285,
+                "ano": 2024,
+                "codigoTipoNormaLegal": 1,
+                "ementa": "Dispõe sobre biodiversidade estadual.",
+                "data": "2024-01-01",
+            }
+        ]
+
+        async def route(url: str, **_kwargs):
+            if "assembleia.pr.leg.br" in url:
+                return make_mock_json_response({"sucesso": True, "lista": alep_items})
+            return make_mock_response(cc_html)
+
+        scraper.http.request = AsyncMock(side_effect=route)
+        refs = [
+            ref
+            async for ref in scraper.search_refs(
+                Query(years=2024, type="Lei", text="biodiversidade"),
+                strict_native=True,
+            )
+        ]
+        assert len(refs) == 1
+        assert refs[0]["_alep_codigo"] == "63009"
+        assert "assembleia.pr.leg.br" in refs[0]["document_url"]

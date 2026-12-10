@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import aclosing
 from dataclasses import replace
 from datetime import date, timedelta
@@ -30,7 +30,11 @@ from legisbr.core.query import (
     normalize_number,
     normalize_search_text,
 )
-from legisbr.core.scraper import DEFAULT_VALID_SITUATION, BaseScraper
+from legisbr.core.scraper import (
+    DEFAULT_VALID_SITUATION,
+    BaseScraper,
+    _search_error_handler,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -745,6 +749,8 @@ class CamaraDepScraper(BaseScraper):
         sub_soup = (await self.http.request(search_url)).soup()
         sub_total = self._extract_total_results(sub_soup)
         if sub_total is None:
+            if self._is_empty_search_results(sub_soup):
+                return []
             raise ValueError(
                 f"Could not parse federal legislation result count for {d1}..{d2}"
             )
@@ -789,6 +795,8 @@ class CamaraDepScraper(BaseScraper):
         soup = (await self.http.request(url)).soup()
         total = self._extract_total_results(soup)
         if total is None:
+            if self._is_empty_search_results(soup):
+                return
             raise ValueError("Could not parse federal legislation result count")
         if total == 0:
             return
@@ -856,6 +864,90 @@ class CamaraDepScraper(BaseScraper):
                 "document_url": ref["metadata_url"],
                 "situation": ref.get("situation") or DEFAULT_VALID_SITUATION,
             }
+
+    async def _iter_year_refs(
+        self, year: int | None, types: Sequence[str] | None
+    ) -> AsyncIterator[DocRef]:
+        """Support native ``--types`` narrowing without losing full-year facet speed."""
+        if types is None:
+            assert year is not None
+            async with aclosing(self.list_documents(year)) as refs:
+                async for ref in refs:
+                    yield ref
+            return
+        if year is None:
+            return
+        targets: list[tuple[str, str]] = []
+        seen_keys: set[str] = set()
+        for raw_type in types:
+            key = normalize_search_text(raw_type)
+            if not key or key in seen_keys:
+                continue
+            seen_keys.add(key)
+            matched = match_type_entry(TYPES, raw_type)
+            if matched is not None:
+                targets.append(matched)
+            else:
+                cleaned = raw_type.strip()
+                targets.append((cleaned, quote_plus(cleaned)))
+
+        seen_urls: set[str] = set()
+        for type_name, norm_type_id in targets:
+            try:
+                url = self._format_search_url(str(year), norm_type_id)
+                soup = (await self.http.request(url)).soup()
+                total = self._extract_total_results(soup)
+                if total is None:
+                    if self._is_empty_search_results(soup):
+                        continue
+                    raise ValueError(
+                        f"Could not parse federal legislation result count for tipo={type_name}"
+                    )
+                if total == 0:
+                    continue
+                raw_docs = await self._collect_slice(
+                    year, norm_type_id, expected_total=total, first_soup=soup
+                )
+            except Exception as exc:
+                error_ref: DocRef = {"year": year, "type": type_name}
+                search_handler = _search_error_handler.get()
+                if search_handler is not None:
+                    await search_handler(error_ref, exc)
+                    continue
+                if self._run_id is not None:
+                    await self.error(error_ref, exc)
+                    continue
+                raise
+
+            unique: dict[str, dict] = {}
+            for ref in raw_docs:
+                unique.setdefault(ref["metadata_url"], ref)
+            if len(unique) < total:
+                exc = ValueError(
+                    f"Federal legislation listing for {year} ({type_name}) returned "
+                    f"{len(unique)}/{total} unique documents"
+                )
+                await self.error(
+                    {
+                        "year": year,
+                        "type": type_name,
+                        "title": f"listing completeness ({len(unique)}/{total})",
+                    },
+                    exc,
+                )
+            for ref in unique.values():
+                doc_url = ref["metadata_url"]
+                if doc_url in seen_urls:
+                    continue
+                seen_urls.add(doc_url)
+                norm_type = self._resolve_norm_type(ref["title"], metadata_url=doc_url)
+                yield {
+                    **ref,
+                    "year": year,
+                    "type": norm_type,
+                    "document_url": doc_url,
+                    "situation": ref.get("situation") or DEFAULT_VALID_SITUATION,
+                }
 
     @staticmethod
     def _extract_year_from_ref(ref: dict) -> int:

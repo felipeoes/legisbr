@@ -315,6 +315,43 @@ class TestCleanPdfMarkdown:
         assert "file:///" not in result
         assert result == "Art. 8° Conteúdo legal completo."
 
+    def test_removes_post_2020_sei_signature_without_deleting_annexes(self):
+        scraper = _make_scraper()
+        text = (
+            "Art. 1º Disposição inicial.\n\n"
+            "Documento assinado eletronicamente por Fulano de Tal, em 10/05/2023,\n"
+            "conforme Decreto nº 10.543, de 13 de novembro de 2021.\n\n"
+            "ANEXO I - Regras técnicas importantes.\n"
+            "Conforme Resolução CONAMA nº 499, de 2020."
+        )
+        result = scraper._clean_pdf_markdown(text)
+        assert "Documento assinado eletronicamente" not in result
+        assert "Art. 1º Disposição inicial." in result
+        assert "ANEXO I - Regras técnicas importantes." in result
+        assert "Resolução CONAMA nº 499, de 2020." in result
+
+    def test_removes_dou_publicado_em_header_without_dangling_page_or_body_wipe(self):
+        scraper = _make_scraper()
+        same_line = (
+            "RESOLUÇÃO Nº 500\n"
+            "Publicado em: 10/01/2024 | Edição: 5 | Página: 12\n"
+            "Art. 1º Texto preservado."
+        )
+        cleaned_same = scraper._clean_pdf_markdown(same_line)
+        assert "Publicado em:" not in cleaned_same
+        assert "\n 12\n" not in cleaned_same
+        assert "RESOLUÇÃO Nº 500" in cleaned_same
+        assert "Art. 1º Texto preservado." in cleaned_same
+
+        distant = (
+            "Publicado em: 10/01/2024\n"
+            "Art. 1º Conteúdo importante.\n"
+            "Art. 2º Ver Página: 3 do anexo."
+        )
+        cleaned_distant = scraper._clean_pdf_markdown(distant)
+        assert "Art. 1º Conteúdo importante." in cleaned_distant
+        assert "Art. 2º Ver Página: 3 do anexo." in cleaned_distant
+
     def test_preserves_legal_content(self):
         scraper = _make_scraper()
         legal = "Art. 1° Esta resolução estabelece critérios.\n§ 1° Aplica-se a todos."

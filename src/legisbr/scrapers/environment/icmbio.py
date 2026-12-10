@@ -258,13 +258,11 @@ class ICMBioScraper(BaseScraper):
         }
 
     @staticmethod
-    def _parse_dsr_rows(
-        ds: dict, accumulated_dicts: dict[str, list] | None = None
-    ) -> list[dict]:
+    def _parse_dsr_rows(ds: dict) -> list[dict]:
         """Parse the PowerBI DSR (Data Shape Result) into flat row dicts.
 
         The DSR format uses:
-        - ``ValueDicts`` (Dx): lookup tables for repeated string values.
+        - ``ValueDicts`` (Dx): per-page 0-based lookup tables for repeated string values.
         - ``S`` (schema): defines column types and which ValueDict to use.
         - ``C`` (cluster): the actual cell values per row.
         - ``R`` (repeat bitmask): bits indicating which columns carry over
@@ -272,15 +270,9 @@ class ICMBioScraper(BaseScraper):
 
         Args:
             ds: The DS object from the DSR response.
-            accumulated_dicts: Merged ValueDicts from all pages seen so far.
-                               When non-empty, takes priority over the page's
-                               own ``ValueDicts`` so that cross-page index
-                               references resolve correctly.
         """
         ph_rows = ds["PH"][0]["DM0"]
-        value_dicts: dict[str, list] = (
-            accumulated_dicts if accumulated_dicts else ds.get("ValueDicts", {})
-        )
+        value_dicts: dict[str, list] = ds.get("ValueDicts", {})
         schema: list[dict] = []
         for row in ph_rows:
             if "S" in row:
@@ -852,16 +844,13 @@ class ICMBioScraper(BaseScraper):
         seen_keys: set[NormKey] = set()
         seen_urls: set[str] = set()
         failed_years: set[int] = set()
-        dictionaries: dict[str, list] = {}
         restart = None
         seen_tokens = set()
         while True:
             ds, next_tokens, complete = await self._fetch_page(restart)
             if ds is None:
                 raise ValueError("PowerBI listing returned no dataset")
-            for key, values in ds.get("ValueDicts", {}).items():
-                dictionaries.setdefault(key, []).extend(values)
-            for row in self._parse_dsr_rows(ds, dictionaries):
+            for row in self._parse_dsr_rows(ds):
                 row_year = self._parse_row_year(row)
                 govbr_url: str | None = None
                 matched_key: NormKey | None = None

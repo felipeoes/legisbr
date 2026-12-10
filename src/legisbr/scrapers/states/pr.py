@@ -1061,7 +1061,20 @@ class ParanaCVScraper(BaseScraper):
             "situation": doc_info.get("situation") or DEFAULT_VALID_SITUATION,
         }
         if _RE_DIOE_HTML_MARKUP.search(texto):
-            return await self.fetch_html(ref, texto, canonical_url, raw_bytes)
+            text_markdown = (await self.markdown(html=texto, base_url=dioe_url)).strip()
+            valid, reason = valid_markdown(text_markdown)
+            if not valid:
+                raise ValueError(f"Invalid DIOE HTML markdown: {reason}")
+            cleaned_ref = {k: v for k, v in ref.items() if not k.startswith("_")}
+            return Document(
+                **{
+                    **cleaned_ref,
+                    "document_url": canonical_url,
+                    "text_markdown": text_markdown,
+                    "raw": raw_bytes,
+                    "raw_ext": ".html",
+                }
+            )
         text_markdown = _reflow_dioe_plain_text(texto)
         valid, reason = valid_markdown(text_markdown)
         if not valid:
@@ -1564,6 +1577,7 @@ class ParanaCVScraper(BaseScraper):
                                 f"/legislacao/pesquisarAto.do?action=exibir&codAto={row['id']}",
                             ),
                         }
+                        alep_code: str | None = None
                         norm_num = _extract_norm_number(row["title"])
                         if norm_num is not None:
                             alep_match = alep_by_key.get(
@@ -1572,9 +1586,10 @@ class ParanaCVScraper(BaseScraper):
                             if alep_match is not None:
                                 alep_code = str(alep_match["codigo"]).strip()
                                 ref["_alep_codigo"] = alep_code
-                                matched_alep_codigos.add(alep_code)
                         if not matches_query(ref, query):
                             continue
+                        if alep_code is not None:
+                            matched_alep_codigos.add(alep_code)
                         yield ref
                         yielded += 1
                         if query.limit is not None and yielded >= query.limit:
