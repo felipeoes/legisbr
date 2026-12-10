@@ -209,7 +209,8 @@ async def test_rs_single_page_without_pagination_yields_records():
     html = """<table class="TableResultado"><tr><td>Lei</td><td><a onclick='open("123")'>123</a></td><td>01/01/2024</td><td>Summary</td></tr></table>"""
     scraper.http.request = AsyncMock(return_value=make_mock_response(html))
     refs = [r async for r in scraper.list_documents(2024)]
-    laws = [r for r in refs if not (r.get("_constitution") or r.get("constitution"))]
+    assert all("constitution" not in r for r in refs)
+    laws = [r for r in refs if not r.get("_constitution")]
     assert len(laws) == 1 and laws[0]["year"] == 2024
     assert "123" in laws[0]["document_url"]
     scraper.http.request.assert_awaited_once()
@@ -433,11 +434,13 @@ def test_document_strips_underscore_internal_keys():
         "custom_field": "kept",
         "_pdf_link": "https://example.org/secret.pdf",
         "_html_link": "https://example.org/secret.html",
+        "_constitution": True,
         "_internal_id": 123,
     }
     doc = Document(**data)
     dumped = doc.model_dump()
     assert dumped["custom_field"] == "kept"
+    assert "constitution" not in dumped
     assert not any(k.startswith("_") for k in dumped)
 
 
@@ -605,3 +608,262 @@ async def test_paginate_early_break_cancels_tasks_immediately():
     assert len(refs) == 1
     leaked = asyncio.all_tasks() - baseline_tasks
     assert leaked == set(), f"Leaked paginate tasks after early break: {leaked}"
+
+
+def test_scrapers_do_not_use_non_underscore_constitution_flag():
+    """Constitution marker keys must use ``_constitution`` so Document strips them."""
+    import ast
+    from pathlib import Path
+
+    scrapers_dir = Path(__file__).resolve().parents[2] / "src" / "legisbr" / "scrapers"
+    violations: list[str] = []
+
+    for path in sorted(scrapers_dir.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        rel = path.relative_to(scrapers_dir.parents[2])
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Dict):
+                for key in node.keys:
+                    if isinstance(key, ast.Constant) and key.value == "constitution":
+                        violations.append(f"{rel}:{key.lineno} (dict key)")
+            elif isinstance(node, ast.Subscript):
+                if (
+                    isinstance(node.slice, ast.Constant)
+                    and node.slice.value == "constitution"
+                ):
+                    violations.append(f"{rel}:{node.lineno} (subscript)")
+            elif (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in {"get", "pop", "setdefault"}
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and node.args[0].value == "constitution"
+            ):
+                violations.append(f"{rel}:{node.lineno} (.{node.func.attr}())")
+
+    assert violations == [], (
+        f"Non-underscore 'constitution' ref flag detected (use '_constitution'): "
+        f"{violations}"
+    )
+
+
+def test_all_paginate_module_async_for_loops_use_aclosing():
+    """Indirect async-generator wrappers in paginate()-using modules must use aclosing()."""
+    import ast
+    from pathlib import Path
+
+    pkg_dir = Path(__file__).resolve().parents[2] / "src" / "legisbr"
+    unwrapped: list[str] = []
+
+    for path in sorted(pkg_dir.rglob("*.py")):
+        if path == pkg_dir / "core" / "scraper.py":
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        has_paginate = any(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "paginate"
+            for node in ast.walk(tree)
+        )
+        if not has_paginate:
+            continue
+
+        parents: dict[ast.AST, ast.AST] = {}
+        for node in ast.walk(tree):
+            for child in ast.iter_child_nodes(node):
+                parents[child] = node
+
+        def _is_aclosing_bound(node: ast.AST, iter_expr: ast.AST) -> bool:
+            if not isinstance(iter_expr, ast.Name):
+                return False
+            cur = parents.get(node)
+            while cur is not None:
+                if isinstance(cur, ast.AsyncWith):
+                    for item in cur.items:
+                        ctx = item.context_expr
+                        if (
+                            isinstance(ctx, ast.Call)
+                            and (
+                                (
+                                    isinstance(ctx.func, ast.Name)
+                                    and ctx.func.id == "aclosing"
+                                )
+                                or (
+                                    isinstance(ctx.func, ast.Attribute)
+                                    and ctx.func.attr == "aclosing"
+                                )
+                            )
+                            and isinstance(item.optional_vars, ast.Name)
+                            and item.optional_vars.id == iter_expr.id
+                        ):
+                            return True
+                cur = parents.get(cur)
+            return False
+
+        rel = path.relative_to(pkg_dir.parents[1])
+        for node in ast.walk(tree):
+            if isinstance(node, ast.AsyncFor):
+                if not _is_aclosing_bound(node, node.iter):
+                    unwrapped.append(f"{rel}:{node.lineno}")
+            elif isinstance(
+                node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+            ):
+                for gen in node.generators:
+                    if gen.is_async and not _is_aclosing_bound(node, gen.iter):
+                        unwrapped.append(f"{rel}:{node.lineno}")
+
+    assert unwrapped == [], (
+        f"Async loops in paginate()-using modules missing aclosing(): {unwrapped}"
+    )
+
+
+@pytest.mark.parametrize("source_code", ["sp", "se", "mg"])
+async def test_indirect_paginate_early_break_cancels_tasks_immediately(
+    source_code: str,
+):
+    """Indirect paginate() chains (sp, se, mg) must cancel in-flight tasks on early break."""
+    import asyncio
+    import json
+    from contextlib import aclosing
+    from urllib.parse import parse_qs, urlsplit
+
+    from legisbr.core.http import Response
+    from legisbr.core.query import Query
+    from legisbr.scrapers.states.mg import MGAlmgScraper
+    from legisbr.scrapers.states.se import SergipeLegsonScraper
+
+    page2_started = asyncio.Event()
+    page2_cancelled = False
+    never_finished = asyncio.Event()
+    baseline_tasks = asyncio.all_tasks()
+
+    if source_code == "sp":
+        scraper = make_scraper(SaoPauloAlespScraper, workers=4)
+
+        async def fake_sp(url: str, **_kwargs):
+            nonlocal page2_cancelled
+            page = int(parse_qs(urlsplit(url).query)["page"][0])
+            if page == 0:
+                return make_mock_json_response(
+                    {
+                        "content": [
+                            {
+                                "idNorma": 1,
+                                "tipo": "Lei",
+                                "nomeNorma": "Lei nº 1/2024",
+                                "nuNorma": "1",
+                                "dsEmenta": "Ementa teste.",
+                                "data": "01/01/2024",
+                                "urlIntegraListaPesquisa": "https://example.org/sp/1",
+                            }
+                        ],
+                        "totalElements": 2500,
+                    }
+                )
+            if page == 1:
+                page2_started.set()
+            try:
+                await never_finished.wait()
+            except asyncio.CancelledError:
+                if page == 1:
+                    page2_cancelled = True
+                raise
+
+        scraper.http.request = AsyncMock(side_effect=fake_sp)
+        async with aclosing(scraper._iter_year_refs(2024, ["Lei"])) as stream:
+            first = await anext(stream)
+            assert first["year"] == 2024
+            await asyncio.wait_for(page2_started.wait(), timeout=2.0)
+
+        assert page2_cancelled is True
+
+    elif source_code == "se":
+        scraper = make_scraper(SergipeLegsonScraper, workers=4)
+
+        async def fake_se(url: str, **_kwargs):
+            nonlocal page2_cancelled
+            page = int(parse_qs(urlsplit(url).query)["Page"][0])
+            if page == 1:
+                return Response(
+                    url,
+                    200,
+                    {
+                        "Content-Type": "application/json",
+                        "x-pagination": json.dumps({"totalPages": 5}),
+                    },
+                    json.dumps(
+                        {
+                            "success": True,
+                            "data": [
+                                {
+                                    "id": 10,
+                                    "number": "1",
+                                    "summary": "Ementa teste.",
+                                    "actDate": "2024-01-01T00:00:00",
+                                    "publicationDate": "2024-01-02T00:00:00",
+                                }
+                            ],
+                        }
+                    ).encode(),
+                )
+            if page == 2:
+                page2_started.set()
+            try:
+                await never_finished.wait()
+            except asyncio.CancelledError:
+                if page == 2:
+                    page2_cancelled = True
+                raise
+
+        scraper.http.request = AsyncMock(side_effect=fake_se)
+        async with aclosing(
+            scraper.search_refs(
+                Query(years=2024, type="Lei Ordinária", limit=1),
+                strict_native=True,
+            )
+        ) as stream:
+            first = await anext(stream)
+            assert first["year"] == 2024
+            await asyncio.wait_for(page2_started.wait(), timeout=2.0)
+
+        assert page2_cancelled is True
+
+    else:
+        scraper = make_scraper(MGAlmgScraper, workers=4)
+        page1_html = (
+            "<html><body>"
+            "<p>100 artigos encontrados</p>"
+            '<article><a href="/legislacao-mineira/LEI/1/2024/">Lei nº 1, de 01/01/2024</a>'
+            " Ementa teste.</article>"
+            "</body></html>"
+        )
+        html_page = 0
+
+        async def fake_mg(url: str, **_kwargs):
+            nonlocal html_page, page2_cancelled
+            if "dadosabertos.almg.gov.br" in url:
+                return make_mock_response("", status=404)
+            html_page += 1
+            cur = html_page
+            if cur == 1:
+                return make_mock_response(page1_html)
+            if cur == 2:
+                page2_started.set()
+            try:
+                await never_finished.wait()
+            except asyncio.CancelledError:
+                if cur == 2:
+                    page2_cancelled = True
+                raise
+
+        scraper.http.request = AsyncMock(side_effect=fake_mg)
+        async with aclosing(scraper.list_documents(2024)) as stream:
+            first = await anext(stream)
+            assert first["year"] == 2024
+            await asyncio.wait_for(page2_started.wait(), timeout=2.0)
+
+        assert page2_cancelled is True
+
+    leaked = asyncio.all_tasks() - baseline_tasks
+    assert leaked == set(), f"Leaked paginate tasks on {source_code}: {leaked}"
