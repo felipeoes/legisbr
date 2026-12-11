@@ -183,3 +183,123 @@ async def test_check_proxies_rejects_non_positive_count_and_non_ip_own_ip(
     )
     with pytest.raises(ValueError, match="non-IP"):
         await check_proxies.main([str(source), str(out)])
+
+
+async def test_check_proxies_phase2_streams_and_cancels_hung_probes(
+    tmp_path, monkeypatch
+):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    proxies = [f"http://p{i}:8080" for i in range(10)]
+    source = tmp_path / "proxies.txt"
+    source.write_text("\n".join(proxies) + "\n", encoding="utf-8")
+    out = tmp_path / "proxies.out.txt"
+
+    hung_started = asyncio.Event()
+    hung_cancelled = asyncio.Event()
+    site_probed: list[str] = []
+    seen_timeouts: list[float] = []
+
+    async def fake_get(proxy, url, timeout):
+        if proxy is None:
+            return b"9.9.9.9", 0.01
+        if url == check_proxies.ECHO_URL:
+            idx = int(proxy.split("http://p")[1].split(":")[0])
+            return f"10.0.0.{idx + 1}".encode(), 0.01 * (idx + 1)
+        site_probed.append(proxy)
+        seen_timeouts.append(timeout)
+        if proxy == "http://p0:8080":
+            hung_started.set()
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                hung_cancelled.set()
+                raise
+        if proxy in {"http://p1:8080", "http://p2:8080"}:
+            await hung_started.wait()
+            elapsed = 0.3 if proxy == "http://p1:8080" else 0.1
+            return b"Paran ok", elapsed
+        await asyncio.sleep(60)
+        return b"Paran ok", 5.0
+
+    monkeypatch.setattr(check_proxies, "_get", AsyncMock(side_effect=fake_get))
+    rc = await asyncio.wait_for(
+        check_proxies.main(
+            [str(source), str(out), "--count", "2", "--concurrency", "4"]
+        ),
+        timeout=2.0,
+    )
+
+    assert rc == 0
+    assert hung_cancelled.is_set()
+    # Fastest Phase 2 response first (p2: 0.1s < p1: 0.3s).
+    assert out.read_text(encoding="utf-8") == "http://p2:8080\nhttp://p1:8080\n"
+    # Bounded window of 4 should not have started probes past the initial 4 slots.
+    assert len(site_probed) == 4
+    assert all(t == check_proxies.DEFAULT_SITE_TIMEOUT for t in seen_timeouts)
+
+
+async def test_check_proxies_phase2_bounds_concurrency_and_custom_timeout(
+    tmp_path, monkeypatch
+):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    import pytest
+
+    proxies = [f"http://p{i}:8080" for i in range(8)]
+    source = tmp_path / "proxies.txt"
+    source.write_text("\n".join(proxies) + "\n", encoding="utf-8")
+    out = tmp_path / "proxies.out.txt"
+
+    active = 0
+    max_active = 0
+    site_timeouts: list[float] = []
+
+    async def fake_get(proxy, url, timeout):
+        nonlocal active, max_active
+        if proxy is None:
+            return b"9.9.9.9", 0.01
+        if url == check_proxies.ECHO_URL:
+            idx = int(proxy.split("http://p")[1].split(":")[0])
+            return f"10.0.1.{idx + 1}".encode(), 0.01 * (idx + 1)
+        site_timeouts.append(timeout)
+        active += 1
+        max_active = max(max_active, active)
+        try:
+            await asyncio.sleep(0.01)
+            return b"Paran ok", 0.05
+        finally:
+            active -= 1
+
+    monkeypatch.setattr(check_proxies, "_get", AsyncMock(side_effect=fake_get))
+    rc = await check_proxies.main(
+        [
+            str(source),
+            str(out),
+            "--count",
+            "8",
+            "--concurrency",
+            "3",
+            "--timeout",
+            "7.5",
+        ]
+    )
+
+    assert rc == 0
+    assert max_active == 3
+    assert site_timeouts == [7.5] * 8
+    assert out.read_text(encoding="utf-8").splitlines() == proxies
+
+    for bad_args in (
+        ["--timeout", "0"],
+        ["--timeout", "-1"],
+        ["--timeout", "nan"],
+        ["--timeout", "inf"],
+        ["--concurrency", "0"],
+        ["--concurrency", "-2"],
+    ):
+        with pytest.raises(SystemExit) as exc_info:
+            await check_proxies.main([str(source), str(out), *bad_args])
+        assert exc_info.value.code == 2
