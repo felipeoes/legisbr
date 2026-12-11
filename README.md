@@ -226,7 +226,7 @@ For remote HTTP clients, pass `--transport streamable-http --host 127.0.0.1 --po
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `federal` | `LEGISLACAO_FEDERAL` | Federal | 1808 | Yes | No | year, type, number, text, situation | 100 rps, 48 workers; Câmara dos Deputados portal (alias: `Camara`) |
 | `conama` | `CONAMA` | Environment | 1984 | Yes | Yes | year | — |
-| `icmbio` | `ICMBIO` | Environment | 2011 | Yes | No | client filter | `gov.br/icmbio` archive supplement, cookies disabled |
+| `icmbio` | `ICMBIO` | Environment | 2011 | Yes | Yes | client filter | `gov.br/icmbio` archive supplement, cookies disabled |
 | `ac` | `ACRE` | State | 1963 | No | No | fast catalog | `insecure_tls` (missing intermediate CA) |
 | `al` | `ALAGOAS` | State | 1942 | Yes | Yes | year, type, number | 60 rps, 64 workers |
 | `am` | `AMAZONAS` | State | 1956 | No | No | year, type | 50 rps |

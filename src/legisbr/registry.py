@@ -226,6 +226,7 @@ SCRAPERS: list[ScraperSpec] = [
         aliases=(),
         start_year=2011,
         uses_pdf=True,
+        needs_ocr=True,
         disable_cookies=True,
         capabilities=SearchCapabilities(native_year=False),
     ),

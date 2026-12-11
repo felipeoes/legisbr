@@ -168,7 +168,10 @@ def test_registry_tuned_portal_settings():
         assert spec.disable_cookies is disable_cookies, f"{code}: disable_cookies"
     assert get_spec(Source.BA).insecure_tls is False
     assert get_spec(Source.BA).legacy_tls_ciphers is True
-    assert get_spec(Source.ICMBIO).start_year == 2011
+    icmbio = get_spec(Source.ICMBIO)
+    assert icmbio.start_year == 2011
+    assert icmbio.uses_pdf is True
+    assert icmbio.needs_ocr is True
     assert get_spec(Source.ES).start_year == 1947
     assert get_spec(Source.MT).start_year == 1979
     pr = get_spec(Source.PR)

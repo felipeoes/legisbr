@@ -1183,6 +1183,134 @@ class TestICMBioGovBrIntegrationPipeline:
         assert (doc.raw, doc.raw_ext) == (pdf, ".pdf")
         assert "plano de manejo" in doc.text_markdown
 
+    @pytest.mark.parametrize(
+        ("url", "expected"),
+        [
+            (
+                "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2012/Rebio_das_perobas-port.pdf",
+                "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2012/rebio_das_perobas-port.pdf",
+            ),
+            (
+                "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2012/flona_araripe-Apodi-port.pdf",
+                "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2012/flona_araripe-apodi-port.pdf",
+            ),
+            (
+                "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2012/rppn_Odir_zanellato-port.pdf",
+                "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2012/rppn_odir_zanellato-port.pdf",
+            ),
+            (
+                "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2018/Portaria_181_de_06_de_mar%C3%A7o_de_2018.pdf",
+                "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2018/portaria_181_de_06_de_marco_de_2018.pdf",
+            ),
+            (
+                "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2018/portaria_n%C2%BA_1163_27_dezembro_2018.pdf",
+                "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2018/portaria_no_1163_27_dezembro_2018.pdf",
+            ),
+            (
+                "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2015/portaria_17_de_09_de_março_de_2015.pdf",
+                "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2015/portaria_17_de_09_de_marco_de_2015.pdf",
+            ),
+            (
+                "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2012/portaria1252012.pdf",
+                None,
+            ),
+            (
+                "https://www.gov.br/mma/pt-br/Portaria_1.pdf",
+                None,
+            ),
+            (
+                "https://www.in.gov.br/icmbio/Portaria_1.pdf",
+                None,
+            ),
+            (
+                "https://www.gov.br/icmbio/pt-br/..%2Fsecret%2FPortaria.pdf",
+                None,
+            ),
+        ],
+    )
+    def test_normalize_govbr_pdf_url(self, url, expected):
+        assert ICMBioScraper._normalize_govbr_pdf_url(url) == expected
+
+    async def test_fetch_govbr_pdf_retries_plone_normalized_url_on_404(self):
+        pdf = _pdf()
+        raw_url = "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2012/Rebio_das_perobas-port.pdf"
+        norm_url = "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2012/rebio_das_perobas-port.pdf"
+        scraper = make_scraper(ICMBioScraper)
+        scraper.http.request = AsyncMock(
+            side_effect=[
+                HttpError(raw_url, 404, "Not Found"),
+                make_mock_response(pdf, content_type="application/pdf"),
+            ]
+        )
+        doc = await scraper.fetch(_ref(raw_url))
+        assert doc.document_url == norm_url
+        assert (doc.raw, doc.raw_ext) == (pdf, ".pdf")
+        assert [c.args[0] for c in scraper.http.request.await_args_list] == [
+            raw_url,
+            norm_url,
+        ]
+
+    async def test_fetch_govbr_pdf_preserves_working_uppercase_and_skips_redundant_404_or_503(
+        self,
+    ):
+        pdf = _pdf()
+        # 1) Uppercase 2023 gov.br PDF that works raw does not trigger any fallback request.
+        ok_upper = "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2023/arquivos/PORTARIA_ICMBIO_N__1.293__DE_18_DE_ABRIL_DE_2023.pdf"
+        scraper_ok = make_scraper(ICMBioScraper)
+        scraper_ok.http.request = AsyncMock(
+            return_value=make_mock_response(pdf, content_type="application/pdf")
+        )
+        doc_ok = await scraper_ok.fetch(_ref(ok_upper))
+        assert doc_ok.document_url == ok_upper
+        assert scraper_ok.http.request.await_count == 1
+
+        # 2) Already-normalized 404 PDF fails immediately without a redundant retry.
+        missing_lower = "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2012/portaria1252012.pdf"
+        scraper_404 = make_scraper(ICMBioScraper)
+        scraper_404.http.request = AsyncMock(
+            side_effect=HttpError(missing_lower, 404, "Not Found")
+        )
+        with pytest.raises(HttpError) as exc_404:
+            await scraper_404.fetch(_ref(missing_lower))
+        assert exc_404.value.status == 404
+        assert scraper_404.http.request.await_count == 1
+
+        # 3) Non-404 error (503) on mixed-case PDF does NOT trigger filename normalization.
+        mixed_503 = "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2012/Rebio_das_perobas-port.pdf"
+        scraper_503 = make_scraper(ICMBioScraper)
+        scraper_503.http.request = AsyncMock(
+            side_effect=HttpError(mixed_503, 503, "Service Unavailable")
+        )
+        with pytest.raises(HttpError) as exc_503:
+            await scraper_503.fetch(_ref(mixed_503))
+        assert exc_503.value.status == 503
+        assert scraper_503.http.request.await_count == 1
+
+    async def test_fetch_dou_fallback_also_retries_plone_normalized_govbr_pdf_on_404(
+        self,
+    ):
+        pdf = _pdf()
+        dou_url = "https://www.in.gov.br/web/dou/-/portaria-n-1-163-de-27-de-dezembro-de-2018-1"
+        raw_fallback = "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2018/portaria_n%C2%BA_1163_27_dezembro_2018.pdf"
+        norm_fallback = "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2018/portaria_no_1163_27_dezembro_2018.pdf"
+        ref = {**_ref(dou_url), "_govbr_pdf_url": raw_fallback}
+        scraper = make_scraper(ICMBioScraper)
+        scraper.http.request = AsyncMock(
+            side_effect=[
+                HttpError(dou_url, 404, "Not Found"),
+                HttpError(raw_fallback, 404, "Not Found"),
+                make_mock_response(pdf, content_type="application/pdf"),
+            ]
+        )
+        doc = await scraper.fetch(ref)
+        assert doc.document_url == norm_fallback
+        assert (doc.raw, doc.raw_ext) == (pdf, ".pdf")
+        assert [c.args[0] for c in scraper.http.request.await_args_list] == [
+            dou_url,
+            raw_fallback,
+            norm_fallback,
+        ]
+
     async def test_anexo_does_not_hijack_portaria_and_ghost_anchor_is_ignored(self):
         scraper = make_scraper(ICMBioScraper, years=range(2020, 2021))
         anexo_url = "https://www.gov.br/icmbio/pt-br/acesso-a-informacao/institucional/legislacao/portarias/portarias-2020/anexo_1_portaria_895_23set2020.pdf"

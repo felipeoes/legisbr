@@ -3,13 +3,14 @@ from __future__ import annotations
 import json
 import logging
 import re
+import unicodedata
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import aclosing
 from contextvars import Token
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
-from urllib.parse import unquote, urljoin, urlsplit
+from urllib.parse import quote, unquote, urljoin, urlsplit, urlunsplit
 
 from bs4 import BeautifulSoup, Tag
 
@@ -821,11 +822,61 @@ class ICMBioScraper(BaseScraper):
             raw_ext=".html",
         )
 
+    @staticmethod
+    def _normalize_govbr_pdf_url(url: str) -> str | None:
+        """Return a Plone-normalized (lowercase ASCII) filename URL for ``gov.br/icmbio`` PDFs.
+
+        Legacy Joomla-to-Plone migrations on ``gov.br/icmbio`` (2012–2018) normalized
+        uploaded PDF IDs to lowercase ASCII (folding diacritics and ordinal indicators
+        such as ``º`` -> ``o``) while leaving mixed-case/accented ``href`` links in HTML.
+        Returns ``None`` when *url* is not a ``gov.br/icmbio`` PDF or is already normalized.
+        """
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+        if host not in {"gov.br", "www.gov.br"} or not parts.path.lower().startswith(
+            "/icmbio/"
+        ):
+            return None
+        prefix, sep, filename = parts.path.rpartition("/")
+        if not sep or not filename.lower().endswith(".pdf"):
+            return None
+        decoded = unquote(filename)
+        if "/" in decoded or "\\" in decoded:
+            return None
+        compat = unicodedata.normalize("NFKD", decoded)
+        normalized_name = "".join(
+            ch for ch in compat if not unicodedata.combining(ch)
+        ).lower()
+        quoted_name = quote(normalized_name, safe="-._~!$&'()*+,;=:@")
+        new_path = f"{prefix}/{quoted_name}"
+        if new_path == parts.path:
+            return None
+        return urlunsplit(
+            (parts.scheme, parts.netloc, new_path, parts.query, parts.fragment)
+        )
+
+    async def _fetch_govbr_pdf(self, doc_info: dict) -> Document:
+        """Fetch a PDF ref, retrying with Plone-normalized filename on gov.br/icmbio HTTP 404."""
+        try:
+            return await self.fetch_pdf(doc_info)
+        except HttpError as exc:
+            if exc.status != 404:
+                raise
+            normalized_url = self._normalize_govbr_pdf_url(doc_info["document_url"])
+            if normalized_url is None:
+                raise
+            logger.warning(
+                "ICMBIO | gov.br PDF 404 for %s; retrying Plone-normalized URL %s",
+                doc_info["document_url"],
+                normalized_url,
+            )
+            return await self.fetch_pdf({**doc_info, "document_url": normalized_url})
+
     async def fetch(self, doc_info: dict) -> Document:
         """Fetch the act from DOU (with gov.br/icmbio PDF fallback) or directly as PDF."""
         url = doc_info["document_url"]
         if urlsplit(url).path.lower().endswith(".pdf"):
-            return await self.fetch_pdf(doc_info)
+            return await self._fetch_govbr_pdf(doc_info)
         fallback_url = doc_info.get("_govbr_pdf_url")
         try:
             return await self._fetch_dou(doc_info)
@@ -838,7 +889,9 @@ class ICMBioScraper(BaseScraper):
                 exc,
                 fallback_url,
             )
-            return await self.fetch_pdf({**doc_info, "document_url": fallback_url})
+            return await self._fetch_govbr_pdf(
+                {**doc_info, "document_url": fallback_url}
+            )
 
     async def _iter_documents(self, target_years: range) -> AsyncIterator[dict]:
         seen_keys: set[NormKey] = set()
