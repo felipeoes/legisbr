@@ -107,6 +107,7 @@ _RE_ALEP_URL_CODIGO = re.compile(
     r"webservices\.assembleia\.pr\.leg\.br/api/public/norma-legal/(\d+)"
 )
 _RE_SITE_ERROR = re.compile(r'class="msg_aviso">([^<]*)')
+_RE_ACT_ERROR = re.compile(r'class=["\']msg_erro["\'][^>]*>([^<]*)')
 _RE_TITLE_DATE_SPLIT = re.compile(r"\s+-\s+|,\s*de\s+", re.IGNORECASE)
 _RE_NORM_NUMBER = re.compile(r"(\d+(?:\.\d+)*)(?![A-Za-z]|-[A-Za-z])")
 _RE_DIOE_DECRETO_TITLE = re.compile(
@@ -926,6 +927,40 @@ class ParanaCVScraper(BaseScraper):
         html_string = html_string.replace("javascript:listarAssinaturas();", "")
         return wrap_html(html_string)
 
+    async def _request_casa_civil_act(
+        self, html_link: str
+    ) -> tuple[Any, BeautifulSoup, Tag]:
+        """Fetch a Casa Civil act page, retrying ``tipoVisualizacao=original`` on XML errors."""
+        response = await self._request_casa_civil(html_link)
+        html = response.text
+        if error := _RE_SITE_ERROR.search(html):
+            raise ValueError(
+                f"Paraná act display failed: {error.group(1).strip() or 'msg_aviso'}"
+            )
+        if act_error := _RE_ACT_ERROR.search(html):
+            logger.debug(
+                "PARANA: Casa Civil default view failed for %s (%s); retrying tipoVisualizacao=original",
+                html_link,
+                act_error.group(1).strip(),
+            )
+            response = await self._request_casa_civil(
+                f"{html_link}&tipoVisualizacao=original"
+            )
+            html = response.text
+            if error := _RE_SITE_ERROR.search(html):
+                raise ValueError(
+                    f"Paraná act display failed: {error.group(1).strip() or 'msg_aviso'}"
+                )
+            if error := _RE_ACT_ERROR.search(html):
+                raise ValueError(
+                    f"Paraná act display failed: {error.group(1).strip() or 'msg_erro'}"
+                )
+        soup = response.soup()
+        form = soup.find("form", attrs={"name": "pesquisarAtoForm"})
+        if not isinstance(form, Tag):
+            raise ValueError("No pesquisarAtoForm found")
+        return (response, soup, form)
+
     async def _fetch_casa_civil(self, doc_info: dict[str, Any]) -> Document:
         """Fetch a single act's HTML from Casa Civil and convert to markdown."""
         cod_ato = self._extract_cod_ato(doc_info)
@@ -934,11 +969,7 @@ class ParanaCVScraper(BaseScraper):
         html_link = urljoin(
             self.base_url, f"/legislacao/pesquisarAto.do?action=exibir&codAto={cod_ato}"
         )
-        response = await self._request_casa_civil(html_link)
-        soup = response.soup()
-        form = soup.find("form", attrs={"name": "pesquisarAtoForm"})
-        if not isinstance(form, Tag):
-            raise ValueError("No pesquisarAtoForm found")
+        response, soup, form = await self._request_casa_civil_act(html_link)
         situation = self._infer_situation(soup)
         html_string = self._clean_form_html(form)
         text_markdown = (
@@ -1135,11 +1166,7 @@ class ParanaCVScraper(BaseScraper):
         html_link = urljoin(
             self.base_url, f"/legislacao/pesquisarAto.do?action=exibir&codAto={cod}"
         )
-        response = await self._request_casa_civil(html_link)
-        soup = response.soup()
-        form = soup.find("form", attrs={"name": "pesquisarAtoForm"})
-        if not isinstance(form, Tag):
-            raise ValueError("No pesquisarAtoForm found")
+        response, soup, form = await self._request_casa_civil_act(html_link)
         situation = self._infer_situation(soup)
         table = form.find("table", id="list_tabela")
         if isinstance(table, Tag):

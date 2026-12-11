@@ -232,6 +232,137 @@ class TestFetch:
         assert "Anexo Único" not in doc.text_markdown
         assert "Art. 1º" in doc.text_markdown
 
+    @staticmethod
+    def _make_xml_error_html(title: str) -> str:
+        return (
+            "<html><body>"
+            '<script type="text/javascript">'
+            "globalMsgError += '<td class=\"msg_erro\">Erro ao recuperar a última versão do Ato (XML).</td>';"
+            "globalMsgError += '<br>java.lang.NullPointerException';"
+            "</script>"
+            '<form name="pesquisarAtoForm">'
+            f"<h3>{title}</h3><br/><br/><br/><p>&nbsp;</p><hr/>"
+            '<p style="color:red; font-style:italic"></p>'
+            '<div align="center"><input type="button" value="Voltar"/></div>'
+            "</form></body></html>"
+        )
+
+    @pytest.mark.parametrize(
+        ("cod", "title"),
+        [
+            # Short title (<50 chars stub) that previously failed valid_markdown
+            ("92332", "Resolução SEAP 5750 - 6 de Julho de 2012"),
+            # Longer title (50 chars stub) that previously passed valid_markdown silently truncated
+            ("94787", "Resolução SEAP 6054 - 24 de Julho de 2012"),
+        ],
+    )
+    async def test_fetch_retries_tipo_visualizacao_original_on_xml_msg_erro(
+        self, cod: str, title: str
+    ):
+        scraper = _make_scraper()
+        broken_html = self._make_xml_error_html(title)
+        original_html = (
+            '<html><body><form name="pesquisarAtoForm">'
+            f"<h3>{title}</h3>"
+            "<p>Publicado no Diário Oficial nº. 8754 de 13 de Julho de 2012</p>"
+            '<p><b class="labelAto">Súmula:</b> Retificar a Resolução nº 3761 de 20 de janeiro de 2012.</p>'
+            "<p>O Secretário de Estado da Administração e da Previdência RESOLVE retificar o ato oficial.</p>"
+            "<hr/>"
+            '<p style="color:red; font-style:italic">Este texto não substitui o publicado no Diário Oficial do Estado</p>'
+            "</form></body></html>"
+        )
+        canonical_url = f"https://www.legislacao.pr.gov.br/legislacao/pesquisarAto.do?action=exibir&codAto={cod}"
+        original_url = f"{canonical_url}&tipoVisualizacao=original"
+        calls: list[str] = []
+
+        async def route(url: str, **_kwargs):
+            calls.append(url)
+            if url == canonical_url:
+                return make_mock_response(broken_html)
+            assert url == original_url
+            return make_mock_response(original_html)
+
+        scraper.http.request = AsyncMock(side_effect=route)
+        ref = {
+            **self.REF,
+            "id": cod,
+            "title": title,
+            "type": "Resolução",
+            "year": 2012,
+            "document_url": canonical_url,
+        }
+        doc = await scraper.fetch(ref)
+        assert calls == [canonical_url, original_url]
+        assert doc.document_url == canonical_url
+        assert doc.raw == original_html.encode()
+        assert doc.raw_ext == ".html"
+        assert "Retificar a Resolução" in doc.text_markdown
+        assert "Este texto não substitui" not in doc.text_markdown
+
+    async def test_fetch_raises_when_original_view_also_returns_msg_erro(self):
+        scraper = _make_scraper()
+        # Even when the broken stub exceeds 50 chars, persistent msg_erro must fail visibly.
+        broken_html = self._make_xml_error_html(
+            "Resolução SEAP 6054 - 24 de Julho de 2012"
+        )
+        scraper.http.request = AsyncMock(
+            side_effect=[
+                make_mock_response(broken_html),
+                make_mock_response(broken_html),
+            ]
+        )
+        with pytest.raises(ValueError, match="Erro ao recuperar a última versão"):
+            await scraper.fetch(dict(self.REF))
+        assert scraper.http.request.await_count == 2
+
+    async def test_fetch_raises_immediately_on_site_msg_aviso_without_retrying(self):
+        scraper = _make_scraper()
+        scraper.http.request = AsyncMock(side_effect=[make_mock_response(_SITE_ERROR)])
+        with pytest.raises(ValueError, match="temporariamente indisponível"):
+            await scraper.fetch(dict(self.REF))
+        assert scraper.http.request.await_count == 1
+
+    async def test_fetch_rejects_genuinely_empty_form_without_msg_erro(self):
+        scraper = _make_scraper()
+        short_html = (
+            '<html><body><form name="pesquisarAtoForm">'
+            "<h3>Resolução 1 - 2012</h3>"
+            "</form></body></html>"
+        )
+        scraper.http.request = AsyncMock(side_effect=[make_mock_response(short_html)])
+        with pytest.raises(ValueError, match="Invalid markdown"):
+            await scraper.fetch(dict(self.REF))
+        assert scraper.http.request.await_count == 1
+
+    async def test_fetch_by_id_recovers_via_tipo_visualizacao_original(self):
+        scraper = _make_scraper()
+        title = "Resolução SEAP 5750 - 6 de Julho de 2012"
+        broken_html = self._make_xml_error_html(title)
+        original_html = (
+            '<html><body><form name="pesquisarAtoForm">'
+            f"<h3>{title}</h3>"
+            "<p>Publicado no Diário Oficial nº. 8754 de 13 de Julho de 2012</p>"
+            '<p><b class="labelAto">Súmula:</b> Retificar a Resolução nº 3761 de 20 de janeiro de 2012.</p>'
+            "<p>O Secretário de Estado da Administração e da Previdência RESOLVE retificar o ato.</p>"
+            "</form></body></html>"
+        )
+        canonical_url = "https://www.legislacao.pr.gov.br/legislacao/pesquisarAto.do?action=exibir&codAto=92332"
+        original_url = f"{canonical_url}&tipoVisualizacao=original"
+
+        async def route(url: str, **_kwargs):
+            if url == canonical_url:
+                return make_mock_response(broken_html)
+            assert url == original_url
+            return make_mock_response(original_html)
+
+        scraper.http.request = AsyncMock(side_effect=route)
+        doc = await scraper.fetch_by_id("92332")
+        assert doc.document_url == canonical_url
+        assert doc.title == title
+        assert doc.year == 2012
+        assert doc.type == "Resolução"
+        assert "Retificar a Resolução" in doc.text_markdown
+
 
 # Trimmed from live responses: an empty year, and the site's error page, which also
 # shows "Nenhum registro encontrado".
