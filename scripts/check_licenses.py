@@ -62,6 +62,7 @@ MANUAL_OVERRIDES: dict[str, str] = {
 
 _CLASSIFIER_MAP: dict[str, str] = {
     "License :: OSI Approved :: MIT License": "MIT",
+    "License :: OSI Approved :: CMU License (MIT-CMU)": "MIT-CMU",
     "License :: OSI Approved :: Apache Software License": "Apache-2.0",
     "License :: OSI Approved :: BSD License": "BSD",
     "License :: OSI Approved :: ISC License (ISCL)": "ISC",
@@ -86,6 +87,9 @@ _ALIAS_MAP: dict[str, str] = {
     "mit": "MIT",
     "mit license": "MIT",
     "the mit license (mit)": "MIT",
+    "mit-cmu": "MIT-CMU",
+    "cmu license (mit-cmu)": "MIT-CMU",
+    "apache 2": "Apache-2.0",
     "apache 2.0": "Apache-2.0",
     "apache-2.0": "Apache-2.0",
     "apache license 2.0": "Apache-2.0",
@@ -107,6 +111,7 @@ _ALIAS_MAP: dict[str, str] = {
     "isc license": "ISC",
     "psf": "PSF-2.0",
     "psf-2.0": "PSF-2.0",
+    "python-2.0.1": "PSF-2.0",
     "python software foundation license": "PSF-2.0",
     "zlib": "Zlib",
     "unicode-3.0": "Unicode-3.0",
@@ -141,6 +146,7 @@ _UMBRELLA_CLASSIFIERS: frozenset[str] = frozenset(
 _PERMISSIVE_CLASSIFIER_ATOMS: frozenset[str] = frozenset(
     {
         "MIT",
+        "MIT-CMU",
         "Apache-2.0",
         "BSD",
         "ISC",
@@ -156,7 +162,7 @@ def normalize_pkg_name(name: str) -> str:
 
 
 def _normalize_atom(raw: str) -> str:
-    cleaned = raw.strip().strip("()").strip()
+    cleaned = _strip_outer_parens(raw)
     if not cleaned:
         return ""
     lowered = re.sub(r"\s+", " ", cleaned).lower()

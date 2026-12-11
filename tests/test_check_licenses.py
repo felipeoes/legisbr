@@ -378,6 +378,72 @@ def test_resolve_license_cross_checks_license_and_classifiers():
     assert check_licenses.is_allowed_extras(entry_dual_gpl.expression) is False
 
 
+def test_legacy_permissive_wheel_metadata_aliases_allowed_while_copyleft_fails_closed():
+    """Legacy permissive license strings from lowest-direct wheels resolve cleanly without weakening guards."""
+    # distlib 0.4.5: License: Python-2.0.1 + PSF classifier
+    distlib = _FakeDist(
+        [
+            ("Name", "distlib"),
+            ("Version", "0.4.5"),
+            ("License", "Python-2.0.1"),
+            (
+                "Classifier",
+                "License :: OSI Approved :: Python Software Foundation License",
+            ),
+        ]
+    )
+    entry_distlib = check_licenses.resolve_license(distlib)
+    assert check_licenses.is_allowed_core(entry_distlib.expression) is True
+    assert check_licenses.is_allowed_extras(entry_distlib.expression) is True
+
+    # multidict 6.0.0: License: Apache 2 + Apache classifier
+    multidict = _FakeDist(
+        [
+            ("Name", "multidict"),
+            ("Version", "6.0.0"),
+            ("License", "Apache 2"),
+            ("Classifier", "License :: OSI Approved :: Apache Software License"),
+        ]
+    )
+    entry_multidict = check_licenses.resolve_license(multidict)
+    assert check_licenses.is_allowed_core(entry_multidict.expression) is True
+    assert check_licenses.is_allowed_extras(entry_multidict.expression) is True
+
+    # pillow 11.0.0: License: MIT-CMU + CMU License (MIT-CMU) classifier
+    pillow = _FakeDist(
+        [
+            ("Name", "pillow"),
+            ("Version", "11.0.0"),
+            ("License", "MIT-CMU"),
+            ("Classifier", "License :: OSI Approved :: CMU License (MIT-CMU)"),
+        ]
+    )
+    entry_pillow = check_licenses.resolve_license(pillow)
+    assert entry_pillow.expression == "MIT-CMU"
+    assert check_licenses.is_allowed_core(entry_pillow.expression) is True
+    assert check_licenses.is_allowed_extras(entry_pillow.expression) is True
+    assert check_licenses.is_allowed_core("CMU License (MIT-CMU)") is True
+    assert check_licenses.is_allowed_core("The MIT License (MIT)") is True
+
+    # MIT-CMU paired with a copyleft classifier must still fail closed.
+    sneaky_cmu = _FakeDist(
+        [
+            ("Name", "sneaky-cmu"),
+            ("Version", "1.0.0"),
+            ("License", "MIT-CMU"),
+            ("Classifier", "License :: OSI Approved :: CMU License (MIT-CMU)"),
+            (
+                "Classifier",
+                "License :: OSI Approved :: GNU General Public License v3 (GPLv3)",
+            ),
+        ]
+    )
+    entry_sneaky = check_licenses.resolve_license(sneaky_cmu)
+    assert entry_sneaky.expression == "MIT-CMU AND GPL-3.0"
+    assert check_licenses.is_allowed_core(entry_sneaky.expression) is False
+    assert check_licenses.is_allowed_extras(entry_sneaky.expression) is False
+
+
 def test_current_environment_passes_extras_license_audit():
     entries, violations = check_licenses.audit_environment(mode="extras", exclude=set())
     assert entries

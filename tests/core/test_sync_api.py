@@ -1279,6 +1279,7 @@ def test_bridge_stream_reentrant_next_on_loop_thread_raises_instead_of_deadlocki
     assert not hasattr(_LoopThread(), "is_closed")
 
     stream_holder: list[object] = []
+    stream_ready = threading.Event()
     callback_errors: list[BaseException] = []
     callback_ran = threading.Event()
 
@@ -1287,6 +1288,8 @@ def test_bridge_stream_reentrant_next_on_loop_thread_raises_instead_of_deadlocki
         base_url = "https://example.org"
 
         async def list_documents(self, year):
+            while not stream_ready.is_set():
+                await asyncio.sleep(0.001)
             yield {
                 "year": year,
                 "type": "Lei",
@@ -1327,6 +1330,7 @@ def test_bridge_stream_reentrant_next_on_loop_thread_raises_instead_of_deadlocki
     with Client(workers=1, on_error=on_error) as client:
         stream = client.scrape("reent", year=2024)
         stream_holder.append(stream)
+        stream_ready.set()
         docs = list(stream)
 
     assert callback_ran.wait(timeout=2.0)

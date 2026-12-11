@@ -1257,17 +1257,19 @@ async def test_mcp_default_client_factory_configures_max_response_bytes():
 def test_run_mcp_server_normalizes_loopback_host_preserving_dns_rebinding_protection(
     monkeypatch, tmp_path, caplog
 ):
-    """#9: Uppercase/padded loopback hosts normalize before warning check & mcp 2.x bind."""
+    """#9: Uppercase/padded loopback hosts normalize before warning check & mcp 1.x/2.x bind."""
     import logging
 
     from legisbr import mcp_server as mod
 
     run_calls: list[tuple[str, dict[str, Any]]] = []
+    create_calls: list[dict[str, Any]] = []
 
     class _DummyServer:
         def run(self, transport: str = "stdio", **kwargs: Any) -> None:
             run_calls.append((transport, kwargs))
 
+    # mcp 2.x path: normalized host passed to server.run().
     with monkeypatch.context() as mp:
         mp.setattr(mod, "_load_mcp_server_class", lambda: (_DummyServer, 2))
         mp.setattr(mod, "create_mcp_server", lambda *a, **kw: _DummyServer())
@@ -1292,12 +1294,61 @@ def test_run_mcp_server_normalizes_loopback_host_preserving_dns_rebinding_protec
     ]
     assert not caplog.records
 
-    # Verify normalized host keeps real mcp 2.x DNS rebinding protection enabled.
-    real_server = create_mcp_server(tmp_path)
-    if hasattr(real_server, "streamable_http_app"):
-        real_server.streamable_http_app(host=run_calls[0][1]["host"])
-        sec = real_server._lowlevel_server._session_manager.security_settings
-        assert sec is not None and sec.enable_dns_rebinding_protection is True
+    # mcp 1.x path: normalized host passed via server_kwargs to FastMCP.__init__().
+    run_calls_v1: list[tuple[str, dict[str, Any]]] = []
+
+    class _DummyServerV1:
+        def run(self, transport: str = "stdio", **kwargs: Any) -> None:
+            run_calls_v1.append((transport, kwargs))
+
+    def _capture_create(*_a: Any, **kw: Any) -> _DummyServerV1:
+        create_calls.append(kw)
+        return _DummyServerV1()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(mod, "_load_mcp_server_class", lambda: (_DummyServerV1, 1))
+        mp.setattr(mod, "create_mcp_server", _capture_create)
+
+        with caplog.at_level(logging.WARNING, logger="legisbr.mcp_server"):
+            run_mcp_server(
+                tmp_path,
+                transport="streamable-http",
+                host=" LOCALHOST ",
+                port=8080,
+            )
+            run_mcp_server(
+                tmp_path,
+                transport="streamable-http",
+                host=" 127.0.0.1 ",
+                port=8081,
+            )
+
+    assert [c["server_kwargs"] for c in create_calls] == [
+        {"host": "localhost", "port": 8080},
+        {"host": "127.0.0.1", "port": 8081},
+    ]
+    assert run_calls_v1 == [("streamable-http", {}), ("streamable-http", {})]
+    assert not caplog.records
+
+    # Verify normalized host works with the real installed mcp package (2.x MCPServer or 1.x FastMCP).
+    _, real_major = mod._load_mcp_server_class()
+    if real_major >= 2:
+        real_server = create_mcp_server(tmp_path)
+        if hasattr(real_server, "streamable_http_app"):
+            real_server.streamable_http_app(host=run_calls[0][1]["host"])
+            sec = real_server._lowlevel_server._session_manager.security_settings
+            assert sec is not None and sec.enable_dns_rebinding_protection is True
+    else:
+        real_server = create_mcp_server(
+            tmp_path, server_kwargs={"host": "localhost", "port": 8080}
+        )
+        assert real_server.settings.host == "localhost"
+        assert real_server.settings.port == 8080
+        if hasattr(real_server, "streamable_http_app"):
+            real_server.streamable_http_app()
+        sec = getattr(real_server.settings, "transport_security", None)
+        if sec is not None:
+            assert sec.enable_dns_rebinding_protection is True
 
 
 async def test_mcp_default_client_factory_enforces_per_source_redirect_isolation():
