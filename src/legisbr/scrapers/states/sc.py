@@ -1,11 +1,14 @@
 """Santa Catarina state legislation scraper.
 
 Scrapes the ALESC legislation system at ``leis.alesc.sc.gov.br``.
-The site is a NextJS app with server-rendered HTML.
+The site is a NextJS app whose act pages render metadata in an outer shell
+and load the act body inside an ``<iframe src="/ato-normativo/{id}/compilado">``
+or ``<iframe src="/ato-normativo/{id}/documento">``.
 
 Search: GET ``/legislativo?ano={year}&page={page}&pageSize=50`` (legislative acts)
         GET ``/executivo?ano={year}&page={page}&pageSize=50`` (executive decrees)
-Document: GET ``/ato-normativo/{path}/{id}`` returns full HTML content.
+Document: GET ``/ato-normativo/{id}`` (or legacy ``/ato-normativo/{path}/{id}``),
+          then follow the document ``<iframe>`` for the act body.
 """
 
 from __future__ import annotations
@@ -15,12 +18,21 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import aclosing
 from contextvars import Token
 from dataclasses import replace
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Tag
 
-from legisbr.core.convert import calc_pages, strip_html_chrome
+from legisbr.core.convert import (
+    _is_image_bytes,
+    bytes_to_markdown,
+    calc_pages,
+    detect_extension,
+    is_pdf,
+    sniff_extension,
+    strip_html_chrome,
+)
 from legisbr.core.document import DocRef, Document, clean_title
+from legisbr.core.http import Response
 from legisbr.core.query import (
     Query,
     SearchCapabilities,
@@ -43,6 +55,20 @@ _RE_TYPE_FROM_TITLE = re.compile(
 _LOWERCASE_TYPE_WORDS = frozenset({"da", "de", "do", "das", "dos", "e"})
 _RE_HEADER_REVOKED = re.compile(r"\brevogad[ao]\s+pel[ao]\b", re.IGNORECASE)
 _RE_BODY_START = re.compile(r"^(?:art\.?\s*1|artigo\s+1)\b", re.IGNORECASE)
+_RE_LOADING_STUB = re.compile(r"\bcarregando\s+documento\b", re.IGNORECASE)
+_RE_VIGENCIA_ACTIVE = re.compile(r"[-–—]\s*atual\b", re.IGNORECASE)
+_RE_VIGENCIA_ENDED = re.compile(r"[-–—]\s*\d{1,2}/\d{1,2}/\d{2,4}\b")
+_NON_DOC_IFRAME_HOSTS = frozenset(
+    {
+        "www.googletagmanager.com",
+        "googletagmanager.com",
+        "doubleclick.net",
+        "www.youtube.com",
+        "youtube.com",
+        "player.vimeo.com",
+    }
+)
+_BINARY_EXTENSIONS = frozenset({".docx", ".doc", ".odt", ".xlsx", ".zip"})
 # Executive titles are "<CODE>-<number> <date>" (INT-000001); names confirmed from the
 # pages' TipoNorma meta ("Instrução Normativa - INT"). Never store the code as the type.
 _RE_CODE_TITLE = re.compile("^([A-Z]{2,4})-\\d+")
@@ -142,9 +168,12 @@ class SantaCatarinaScraper(BaseScraper):
         meta_ementa = cls._find_meta_content(soup, "Ementa")
         if meta_ementa:
             return meta_ementa
-        ementa_p = soup.find("p", class_=re.compile(r"\bementa\b", re.IGNORECASE))
-        if ementa_p:
-            return " ".join(ementa_p.get_text(" ", strip=True).split())
+        for ementa_p in soup.find_all(
+            "p", class_=re.compile(r"\bementa\b", re.IGNORECASE)
+        ):
+            text = " ".join(ementa_p.get_text(" ", strip=True).split())
+            if text:
+                return text
         return ""
 
     @classmethod
@@ -167,21 +196,220 @@ class SantaCatarinaScraper(BaseScraper):
                     return DEFAULT_INVALID_SITUATION
         return "Não consta"
 
+    @classmethod
+    def _extract_outer_situation(cls, soup: BeautifulSoup) -> str:
+        aside = soup.find("aside") or soup.find(class_="ato-dados")
+        if aside is None:
+            return "Não consta"
+        for el in aside.find_all(
+            ["h3", "h4", "h5", "button", "summary", "span", "p", "dt"]
+        ):
+            text = " ".join(el.get_text(" ", strip=True).split()).casefold()
+            if text.startswith(("revogado por", "revogada por")):
+                return DEFAULT_INVALID_SITUATION
+        for dt in aside.find_all("dt"):
+            if dt.get_text(" ", strip=True).casefold() == "vigência":
+                dd = dt.find_next_sibling("dd")
+                if dd is not None:
+                    vig = " ".join(dd.get_text(" ", strip=True).split())
+                    if _RE_VIGENCIA_ACTIVE.search(vig):
+                        return "Vigente"
+                    if _RE_VIGENCIA_ENDED.search(vig):
+                        return "Não vigente"
+        return "Não consta"
+
+    @staticmethod
+    def _clean_iframe_src(iframe: Tag | None) -> str | None:
+        if iframe is None:
+            return None
+        src = iframe.get("src")
+        if not isinstance(src, str):
+            return None
+        cleaned = src.strip()
+        if not cleaned or cleaned.lower().startswith(
+            ("about:", "javascript:", "data:")
+        ):
+            return None
+        return cleaned
+
+    @classmethod
+    def _find_document_iframe_src(cls, soup: BeautifulSoup) -> str | None:
+        viewer_iframe = soup.select_one(".visualizador-folha iframe[src]")
+        if src := cls._clean_iframe_src(viewer_iframe):
+            return src
+        fallback_src: str | None = None
+        for iframe in soup.find_all("iframe", src=True):
+            src = cls._clean_iframe_src(iframe)
+            if not src:
+                continue
+            parsed = urlsplit(src)
+            if (parsed.hostname or "").lower() in _NON_DOC_IFRAME_HOSTS:
+                continue
+            path_lower = parsed.path.lower()
+            title_lower = str(iframe.get("title") or "").strip().casefold()
+            if (
+                "/ato-normativo/" in path_lower
+                or path_lower.endswith(
+                    ("/compilado", "/documento", ".pdf", ".docx", ".html", ".htm")
+                )
+                or title_lower.startswith("texto do ato")
+            ):
+                return src
+            if fallback_src is None:
+                fallback_src = src
+        return fallback_src
+
+    @staticmethod
+    def _is_spa_shell(soup: BeautifulSoup) -> bool:
+        return (
+            soup.select_one(
+                ".visualizador-carregando, .visualizador-ato-normativo, .visualizador-folha"
+            )
+            is not None
+        )
+
+    @staticmethod
+    def _validate_not_loading_stub(text_markdown: str, url: str) -> None:
+        stripped = text_markdown.strip()
+        if not stripped or _RE_LOADING_STUB.search(stripped):
+            raise ValueError(f"SC document returned empty/SPA loading stub from {url}")
+
+    @staticmethod
+    def _is_binary_response(response: Response, url: str) -> bool:
+        sniffed = sniff_extension(response.content)
+        path_lower = urlsplit(url).path.lower()
+        if (
+            is_pdf(response.content, response.content_type)
+            or sniffed == ".pdf"
+            or path_lower.endswith(".pdf")
+        ):
+            return True
+        declared = detect_extension(response.content_type, response.filename)
+        if declared == ".docx" or path_lower.endswith(".docx"):
+            return True
+        return sniffed in _BINARY_EXTENSIONS or _is_image_bytes(response.content)
+
+    async def _convert_binary_response(
+        self, response: Response, url: str
+    ) -> tuple[str, bytes, str]:
+        sniffed = sniff_extension(response.content)
+        path_lower = urlsplit(url).path.lower()
+        is_pdf_target = (
+            is_pdf(response.content, response.content_type)
+            or sniffed == ".pdf"
+            or path_lower.endswith(".pdf")
+        )
+        declared = detect_extension(response.content_type, response.filename)
+        is_docx_target = declared == ".docx" or path_lower.endswith(".docx")
+        if is_pdf_target:
+            if sniffed != ".pdf":
+                raise ValueError(f"Expected PDF from {url}")
+            ext = ".pdf"
+        elif is_docx_target:
+            if sniffed != ".docx":
+                raise ValueError(f"Expected DOCX from {url}")
+            ext = ".docx"
+        else:
+            ext = sniffed or declared
+        content_type = response._get_header("content-type") or response.content_type
+        markdown = await bytes_to_markdown(
+            response.content,
+            content_type,
+            url,
+            self.http,
+            self.ocr,
+            pdf_executor=self.pdf_executor,
+            pdf_workers=self.pdf_workers,
+        )
+        return (markdown, response.content, ext)
+
     async def fetch(self, doc_info: dict) -> Document:
-        """Fetch the server-rendered document HTML and convert to markdown."""
+        """Fetch the act page, follow its document iframe when present, and convert to markdown."""
         doc_info = dict(doc_info)
         if not doc_info.get("_constitution"):
             doc_info["type"] = self._infer_type(" ".join(doc_info["title"].split()))
         document_url = doc_info["document_url"]
-        response = await self.http.request(document_url)
-        soup = response.soup()
-        summary = self._extract_summary(soup)
-        if summary and not doc_info.get("summary"):
-            doc_info["summary"] = summary
-        strip_html_chrome(soup)
-        doc_info["situation"] = self._extract_situation(soup)
-        return await self.fetch_html(
-            doc_info, str(soup), document_url, response.content, ".html"
+        outer_response = await self.http.request(document_url)
+
+        outer_soup: BeautifulSoup | None = None
+        body_response = outer_response
+        body_url = document_url
+
+        if not self._is_binary_response(outer_response, document_url):
+            outer_soup = outer_response.soup()
+            iframe_src = self._find_document_iframe_src(outer_soup)
+            if iframe_src is not None:
+                resolve_base = (
+                    outer_response.url
+                    if outer_response.url
+                    and urlsplit(outer_response.url).netloc
+                    == urlsplit(document_url).netloc
+                    else document_url
+                )
+                iframe_url = urljoin(resolve_base, iframe_src)
+                if iframe_url in {document_url, resolve_base}:
+                    raise ValueError(
+                        f"SC document iframe points back to outer page: {iframe_url}"
+                    )
+                body_response = await self.http.request(iframe_url)
+                body_url = iframe_url
+            elif self._is_spa_shell(outer_soup):
+                raise ValueError(
+                    f"SC SPA viewer page has no document iframe: {document_url}"
+                )
+
+        body_soup: BeautifulSoup | None = None
+        if self._is_binary_response(body_response, body_url):
+            text_markdown, raw, raw_ext = await self._convert_binary_response(
+                body_response, body_url
+            )
+            if outer_soup is not None and not doc_info.get("summary"):
+                summary = self._extract_summary(outer_soup)
+                if summary:
+                    doc_info["summary"] = summary
+            doc_info["situation"] = (
+                self._extract_outer_situation(outer_soup)
+                if outer_soup is not None
+                else "Não consta"
+            )
+        else:
+            body_soup = (
+                outer_soup
+                if body_response is outer_response and outer_soup is not None
+                else body_response.soup()
+            )
+            if self._is_spa_shell(body_soup):
+                raise ValueError(
+                    f"SC document iframe returned SPA loading shell: {body_url}"
+                )
+            summary = self._extract_summary(body_soup)
+            if not summary and outer_soup is not None and outer_soup is not body_soup:
+                summary = self._extract_summary(outer_soup)
+            if summary and not doc_info.get("summary"):
+                doc_info["summary"] = summary
+            strip_html_chrome(body_soup)
+            situation = self._extract_situation(body_soup)
+            if (
+                situation == "Não consta"
+                and outer_soup is not None
+                and outer_soup is not body_soup
+            ):
+                situation = self._extract_outer_situation(outer_soup)
+            doc_info["situation"] = situation
+            text_markdown = await self.markdown(html=str(body_soup), base_url=body_url)
+            raw, raw_ext = body_response.content, ".html"
+
+        self._validate_not_loading_stub(text_markdown, body_url)
+
+        cleaned_ref = {k: v for k, v in doc_info.items() if not k.startswith("_")}
+        return Document(
+            **{
+                **cleaned_ref,
+                "document_url": document_url,
+                "text_markdown": text_markdown,
+                "raw": raw,
+                "raw_ext": raw_ext,
+            }
         )
 
     def _listing_url(self, path: str, year: int, page: int) -> str:

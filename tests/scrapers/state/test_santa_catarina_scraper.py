@@ -610,3 +610,382 @@ class TestFetch:
             "/executivo?ano=2024" in call.args[0]
             for call in scraper.http.request.await_args_list
         )
+
+
+def _spa_shell(
+    iframe_src: str | None = "/ato-normativo/18090/documento",
+    *,
+    title: str = "LEI Nº 15.939, de 20 de dezembro de 2012",
+    ementa: str = "Dispõe sobre matéria estadual de teste.",
+    vigencia: str | None = None,
+    revoked_by: str | None = None,
+    extra_iframes: str = "",
+) -> str:
+    iframe_html = (
+        f'<iframe class="d-block w-100 border-0" src="{iframe_src}" '
+        f'title="Texto do ato: {title}"></iframe>'
+        if iframe_src is not None
+        else ""
+    )
+    vig_html = f"<dt>Vigência</dt><dd>{vigencia}</dd>" if vigencia else ""
+    rel_html = (
+        f"<section><h3>Revogado por 1 ato</h3><p>{revoked_by}</p></section>"
+        if revoked_by
+        else ""
+    )
+    return (
+        f"<html><head><title>{title} / Pesquisa da Legislação Estadual</title></head>"
+        "<body><main><div class='visualizador-ato-normativo'>"
+        f"{extra_iframes}"
+        "<div class='visualizador-abas'>Documento Informações</div>"
+        "<div class='visualizador-carregando' role='status'>"
+        "<span>Carregando documento…</span></div>"
+        f"<div class='visualizador-folha'>{iframe_html}</div>"
+        "<aside aria-label='Informações do ato normativo' class='visualizador-metadados'>"
+        "<div class='ato-dados'>"
+        f"<section><h2 class='ato-dados-rotulo'>Ementa</h2>"
+        f"<p class='ato-dados-ementa'>{ementa}</p></section>"
+        f"<section><dl class='ato-dados-lista'><dt>Data</dt><dd>20/12/2012</dd>{vig_html}</dl></section>"
+        f"{rel_html}"
+        "</div></aside>"
+        "</div></main></body></html>"
+    )
+
+
+class TestIframeAndSpaHandling:
+    @staticmethod
+    def _ref(
+        title: str,
+        url: str = "https://leis.alesc.sc.gov.br/ato-normativo/18090",
+        **extra,
+    ) -> dict:
+        return {
+            "year": 2012,
+            "type": "Legislativo",
+            "title": title,
+            "document_url": url,
+            "situation": "Não consta revogação expressa",
+            **extra,
+        }
+
+    async def test_fetch_follows_compilado_iframe_and_uses_outer_aside_metadata(self):
+        scraper = _make_scraper()
+        url = "https://leis.alesc.sc.gov.br/ato-normativo/46572"
+        outer = _spa_shell(
+            "/ato-normativo/46572/compilado",
+            title="DEC-000850 28/02/2012",
+            ementa="INSTITUI O GRUPO GESTOR DO REGISTRO MERCANTIL INTEGRADO.",
+            vigencia="29/02/2012 - atual",
+        )
+        iframe_body = (
+            "<html><body>"
+            "<p>DECRETO Nº 850, de 28 de fevereiro de 2012</p>"
+            "<p>Art. 1º Fica instituído o Grupo Gestor do Registro Mercantil Integrado "
+            "no âmbito do Estado de Santa Catarina.</p>"
+            "</body></html>"
+        )
+        scraper.http.request.side_effect = [
+            make_mock_response(outer),
+            make_mock_response(iframe_body),
+        ]
+
+        doc = await scraper.fetch(
+            self._ref("DEC-000850 28/02/2012", url=url, type="Executivo")
+        )
+
+        called_urls = [call.args[0] for call in scraper.http.request.await_args_list]
+        assert called_urls == [
+            url,
+            "https://leis.alesc.sc.gov.br/ato-normativo/46572/compilado",
+        ]
+        assert doc.document_url == url
+        assert doc.type == "Decreto"
+        assert doc.summary == "INSTITUI O GRUPO GESTOR DO REGISTRO MERCANTIL INTEGRADO."
+        assert doc.situation == "Vigente"
+        assert doc.raw == iframe_body.encode()
+        assert doc.raw_ext == ".html"
+        assert "Grupo Gestor do Registro Mercantil Integrado" in doc.text_markdown
+        assert "Carregando documento" not in doc.text_markdown
+
+    async def test_fetch_outer_aside_situation_ended_and_revoked_fallbacks(self):
+        scraper = _make_scraper()
+        url = "https://leis.alesc.sc.gov.br/ato-normativo/46572"
+        iframe_body = (
+            "<html><body>"
+            "<p>Art. 1º Dispõe sobre organização administrativa estadual de Santa Catarina.</p>"
+            "</body></html>"
+        )
+
+        # Ended Vigência -> Não vigente
+        outer_ended = _spa_shell(
+            "/ato-normativo/46572/compilado",
+            vigencia="14/08/2012 - 19/07/2018",
+        )
+        scraper.http.request.side_effect = [
+            make_mock_response(outer_ended),
+            make_mock_response(iframe_body),
+        ]
+        doc_ended = await scraper.fetch(self._ref("DEC-000850 28/02/2012", url=url))
+        assert doc_ended.situation == "Não vigente"
+
+        # Explicit "Revogado por" relationship -> Revogada
+        outer_revoked = _spa_shell(
+            "/ato-normativo/46572/compilado",
+            vigencia="29/02/2012 - 26/03/2026",
+            revoked_by="DEC 1.460/2026",
+        )
+        scraper.http.request.side_effect = [
+            make_mock_response(outer_revoked),
+            make_mock_response(iframe_body),
+        ]
+        doc_revoked = await scraper.fetch(self._ref("DEC-000850 28/02/2012", url=url))
+        assert doc_revoked.situation == "Revogada"
+
+    async def test_fetch_follows_documento_iframe_prefers_iframe_metadata_and_inlines_images(
+        self,
+    ):
+        from test_pdf_pipeline import _make_png_bytes
+
+        scraper = _make_scraper()
+        url = "https://leis.alesc.sc.gov.br/ato-normativo/18090"
+        outer = _spa_shell(
+            "/ato-normativo/18090/documento",
+            ementa="Art. 1º Trecho ruidoso do outer shell.",
+            vigencia="21/12/2012 - 01/01/2020",
+        )
+        iframe_body = (
+            "<html><head><meta name='Vigente' content='Sim'></head><body>"
+            "<p class='ementa'>Dispõe sobre a simetria do valor do auxílio-moradia.</p>"
+            "<p><img src='anexo/brasao.png' alt='Brasão'></p>"
+            "<p>Art. 1º O valor do auxílio-moradia de caráter indenizatório fica "
+            "estabelecido nos termos desta Lei estadual.</p>"
+            "</body></html>"
+        )
+        png_bytes = _make_png_bytes()
+        scraper.http.request.side_effect = [
+            make_mock_response(outer),
+            make_mock_response(iframe_body),
+            make_mock_response(png_bytes, content_type="image/png"),
+        ]
+
+        doc = await scraper.fetch(
+            self._ref("LEI Nº 15.939, de 20 de dezembro de 2012", url=url)
+        )
+
+        called_urls = [call.args[0] for call in scraper.http.request.await_args_list]
+        assert called_urls == [
+            url,
+            "https://leis.alesc.sc.gov.br/ato-normativo/18090/documento",
+            "https://leis.alesc.sc.gov.br/ato-normativo/18090/anexo/brasao.png",
+        ]
+        assert doc.document_url == url
+        assert doc.summary == "Dispõe sobre a simetria do valor do auxílio-moradia."
+        assert doc.situation == "Vigente"
+        assert "data:image/png;base64," in doc.text_markdown
+        assert "auxílio-moradia de caráter indenizatório" in doc.text_markdown
+        assert "Carregando documento" not in doc.text_markdown
+
+    async def test_fetch_constitution_follows_iframe_after_redirect_and_keeps_canonical_url(
+        self,
+    ):
+        from legisbr.core.http import Response
+
+        scraper = _make_scraper()
+        canonical_url = "https://leis.alesc.sc.gov.br/ato-normativo/legislativo/52785"
+        redirected_url = "https://leis.alesc.sc.gov.br/ato-normativo/52785"
+        outer = _spa_shell(
+            "52785/documento",
+            title="CONSTITUIÇÃO DO ESTADO DE SANTA CATARINA DE 1989",
+            ementa="Constituição do Estado de Santa Catarina",
+        )
+        iframe_body = (
+            "<html><body>"
+            "<h1>CONSTITUIÇÃO DO ESTADO DE SANTA CATARINA DE 1989</h1>"
+            "<p>PREÂMBULO: O povo catarinense, integrado à nação brasileira, "
+            "promulga a seguinte Constituição Estadual.</p>"
+            "</body></html>"
+        )
+        scraper.http.request.side_effect = [
+            Response(
+                redirected_url, 200, {"Content-Type": "text/html"}, outer.encode()
+            ),
+            make_mock_response(iframe_body),
+        ]
+
+        doc = await scraper.fetch(
+            {
+                "year": 1989,
+                "type": "Constituição Estadual",
+                "title": "Constituição do Estado de Santa Catarina",
+                "document_url": canonical_url,
+                "situation": "Não consta revogação expressa",
+                "_constitution": True,
+            }
+        )
+
+        called_urls = [call.args[0] for call in scraper.http.request.await_args_list]
+        assert called_urls == [
+            canonical_url,
+            "https://leis.alesc.sc.gov.br/ato-normativo/52785/documento",
+        ]
+        assert doc.document_url == canonical_url
+        assert doc.type == "Constituição Estadual"
+        assert doc.summary == "Constituição do Estado de Santa Catarina"
+        assert "PREÂMBULO" in doc.text_markdown
+        assert "Carregando documento" not in doc.text_markdown
+        dumped = doc.model_dump()
+        assert "constitution" not in dumped
+        assert "_constitution" not in dumped
+
+    async def test_fetch_ignores_non_document_analytics_iframe(self):
+        scraper = _make_scraper()
+        url = "https://leis.alesc.sc.gov.br/ato-normativo/18090"
+        outer = (
+            "<html><body>"
+            '<iframe src="https://www.googletagmanager.com/ns.html?id=GTM-123"></iframe>'
+            '<iframe src="/ato-normativo/18090/documento" title="Texto do ato: LEI Nº 15.939"></iframe>'
+            "</body></html>"
+        )
+        iframe_body = (
+            "<html><body><p>Art. 1º Fica instituída a política estadual de transparência "
+            "legislativa em Santa Catarina.</p></body></html>"
+        )
+        scraper.http.request.side_effect = [
+            make_mock_response(outer),
+            make_mock_response(iframe_body),
+        ]
+
+        doc = await scraper.fetch(
+            self._ref("LEI Nº 15.939, de 20 de dezembro de 2012", url=url)
+        )
+        called_urls = [call.args[0] for call in scraper.http.request.await_args_list]
+        assert called_urls == [
+            url,
+            "https://leis.alesc.sc.gov.br/ato-normativo/18090/documento",
+        ]
+        assert "política estadual de transparência" in doc.text_markdown
+
+    async def test_fetch_handles_pdf_and_docx_iframes_and_rejects_mislabeled_binary(
+        self,
+    ):
+        from test_pdf_pipeline import _make_digital_pdf, _make_docx
+
+        scraper = _make_scraper()
+        body_text = (
+            "Art. 1º Fica regulamentado o procedimento administrativo estadual "
+            "de Santa Catarina para fins de controle interno."
+        )
+
+        # PDF iframe
+        pdf_url = "https://leis.alesc.sc.gov.br/ato-normativo/99"
+        pdf_bytes = _make_digital_pdf(body_text)
+        scraper.http.request.side_effect = [
+            make_mock_response(
+                _spa_shell(
+                    "/ato-normativo/99/documento.pdf",
+                    ementa="Ementa do ato em PDF.",
+                    vigencia="01/01/2012 - atual",
+                )
+            ),
+            make_mock_response(pdf_bytes, content_type="application/pdf"),
+        ]
+        pdf_doc = await scraper.fetch(
+            self._ref("DEC-000099 01/01/2012", url=pdf_url, type="Executivo")
+        )
+        assert pdf_doc.document_url == pdf_url
+        assert pdf_doc.raw == pdf_bytes
+        assert pdf_doc.raw_ext == ".pdf"
+        assert pdf_doc.summary == "Ementa do ato em PDF."
+        assert pdf_doc.situation == "Vigente"
+        assert "procedimento administrativo estadual" in pdf_doc.text_markdown
+
+        # DOCX iframe
+        docx_url = "https://leis.alesc.sc.gov.br/ato-normativo/100"
+        docx_bytes = _make_docx(body_text)
+        scraper.http.request.side_effect = [
+            make_mock_response(
+                _spa_shell(
+                    "/ato-normativo/100/documento.docx",
+                    ementa="Ementa do ato em DOCX.",
+                    vigencia="01/01/2012 - 31/12/2015",
+                )
+            ),
+            make_mock_response(
+                docx_bytes,
+                content_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            ),
+        ]
+        docx_doc = await scraper.fetch(
+            self._ref("DEC-000100 01/01/2012", url=docx_url, type="Executivo")
+        )
+        assert docx_doc.document_url == docx_url
+        assert docx_doc.raw == docx_bytes
+        assert docx_doc.raw_ext == ".docx"
+        assert docx_doc.summary == "Ementa do ato em DOCX."
+        assert docx_doc.situation == "Não vigente"
+        assert "procedimento administrativo estadual" in docx_doc.text_markdown
+
+        # Mislabeled PDF iframe (HTML error page served at .pdf) raises visibly
+        scraper.http.request.side_effect = [
+            make_mock_response(_spa_shell("/ato-normativo/99/documento.pdf")),
+            make_mock_response("<html><body>Erro 500</body></html>"),
+        ]
+        with pytest.raises(ValueError, match="Expected PDF"):
+            await scraper.fetch(self._ref("DEC-000099 01/01/2012", url=pdf_url))
+
+        # Mislabeled DOCX iframe (HTML error page served at .docx) raises visibly
+        scraper.http.request.side_effect = [
+            make_mock_response(_spa_shell("/ato-normativo/100/documento.docx")),
+            make_mock_response("<html><body>Erro 500</body></html>"),
+        ]
+        with pytest.raises(ValueError, match="Expected DOCX"):
+            await scraper.fetch(self._ref("DEC-000100 01/01/2012", url=docx_url))
+
+    @pytest.mark.parametrize(
+        ("responses", "match"),
+        [
+            ([_spa_shell(iframe_src=None)], "no document iframe"),
+            ([_spa_shell(iframe_src="")], "no document iframe"),
+            ([_spa_shell(iframe_src="about:blank")], "no document iframe"),
+            (
+                [
+                    _spa_shell("/ato-normativo/18090/documento"),
+                    _spa_shell(iframe_src=None),
+                ],
+                "SPA loading shell",
+            ),
+            (
+                [
+                    _spa_shell("/ato-normativo/18090/documento"),
+                    "<html><body><p>Documento Informações</p><p>Carregando documento…</p>"
+                    "<p>Texto do ato: LEI Nº 15.939, de 20 de dezembro de 2012</p></body></html>",
+                ],
+                "SPA loading stub",
+            ),
+            (
+                [
+                    "<html><body><p>Documento Informações</p><p>Carregando documento…</p>"
+                    "<p>Texto do ato: LEI Nº 15.939, de 20 de dezembro de 2012</p></body></html>"
+                ],
+                "SPA loading stub",
+            ),
+            (
+                [
+                    _spa_shell("/ato-normativo/18090/documento"),
+                    "<html><body>   </body></html>",
+                ],
+                "empty/SPA loading stub",
+            ),
+            (
+                [_spa_shell("/ato-normativo/18090")],
+                "points back to outer page",
+            ),
+        ],
+    )
+    async def test_fetch_rejects_spa_loading_stubs_and_broken_iframes(
+        self, responses: list[str], match: str
+    ):
+        scraper = _make_scraper()
+        scraper.http.request.side_effect = [make_mock_response(r) for r in responses]
+        with pytest.raises(ValueError, match=match):
+            await scraper.fetch(self._ref("LEI Nº 15.939, de 20 de dezembro de 2012"))
