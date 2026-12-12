@@ -387,6 +387,174 @@ class TestMaranhaoRegressions:
         ]
         assert refs == []
 
+    async def test_primefaces_growl_empty_marker_returns_empty_while_errors_and_malformed_raise(
+        self,
+    ):
+        from unittest.mock import AsyncMock
+
+        import pytest
+        from conftest import make_mock_response
+
+        from legisbr.core.query import Query
+
+        base_form = _make_search_page_html(total=None)
+
+        def _with_body_snippet(snippet: str) -> str:
+            return base_form.replace("</body>", f"{snippet}</body>")
+
+        # 1) Real ALEMA 0-result response: PrimeFaces Growl info script, no table_resultados.
+        alema_empty_growl = _with_body_snippet(
+            '<span id="growl"></span>'
+            '<script id="growl_s" type="text/javascript">'
+            '$(function(){PrimeFaces.cw("Growl","widget_growl",'
+            '{id:"growl",sticky:false,life:6000,escape:true,keepAlive:false,'
+            'msgs:[{summary:"Nenhum resultado encontrado. Verifique os dados informados '
+            'ou entre em contato através da opção Fale Conosco.",'
+            "detail:\"\",severity:'info',severityText:'Informação'}]});});"
+            "</script>"
+        )
+        scraper = _make_scraper()
+        scraper.http.request = AsyncMock(
+            side_effect=[
+                make_mock_response(_make_search_page_html()),
+                make_mock_response(alema_empty_growl),
+            ]
+        )
+        refs = [
+            r
+            async for r in scraper.list_type(
+                2012,
+                "Resolução Administrativa",
+                TYPES["Resolução Administrativa"],
+            )
+        ]
+        assert refs == []
+
+        # Also verify search_refs reports zero errors on valid empty Growl page.
+        errors: list[tuple[dict, Exception]] = []
+        scraper_search = _make_scraper()
+        scraper_search.http.request = AsyncMock(
+            side_effect=[
+                make_mock_response(_make_search_page_html()),
+                make_mock_response(alema_empty_growl),
+            ]
+        )
+        found = [
+            r
+            async for r in scraper_search.search_refs(
+                Query(years=2012, type="Resolução Administrativa"),
+                strict_native=True,
+                on_error=lambda ref, exc: errors.append((ref, exc)),
+            )
+        ]
+        assert found == []
+        assert errors == []
+
+        # 2) Visible HTML empty marker still returns [].
+        visible_empty = _with_body_snippet(
+            '<div class="ui-messages">Nenhum resultado encontrado</div>'
+        )
+        scraper_visible = _make_scraper()
+        scraper_visible.http.request = AsyncMock(
+            side_effect=[
+                make_mock_response(_make_search_page_html()),
+                make_mock_response(visible_empty),
+            ]
+        )
+        assert [
+            r
+            async for r in scraper_visible.list_type(
+                2012,
+                "Resolução Administrativa",
+                TYPES["Resolução Administrativa"],
+            )
+        ] == []
+
+        # 3) Unsubmitted form with empty Growl (msgs:[]) -> ValueError.
+        unsubmitted_empty_growl = _with_body_snippet(
+            '<span id="growl"></span>'
+            '<script id="growl_s" type="text/javascript">'
+            '$(function(){PrimeFaces.cw("Growl","widget_growl",{id:"growl",msgs:[]});});'
+            "</script>"
+        )
+        # 4) PrimeFaces Growl with severity:'error' (even if summary mentions empty text) -> ValueError.
+        error_growl = _with_body_snippet(
+            '<script id="growl_s" type="text/javascript">'
+            '$(function(){PrimeFaces.cw("Growl","widget_growl",'
+            '{id:"growl",msgs:[{summary:"Tipo de documento: campo obrigatório não informado.",'
+            "detail:\"\",severity:'error',severityText:'Erro'}]});});"
+            "</script>"
+        )
+        error_growl_with_empty_phrase = _with_body_snippet(
+            '<script id="growl_s" type="text/javascript">'
+            '$(function(){PrimeFaces.cw("Growl","widget_growl",'
+            '{id:"growl",msgs:[{summary:"Erro interno: nenhum resultado encontrado.",'
+            "detail:\"\",severity:'error',severityText:'Erro'}]});});"
+            "</script>"
+        )
+        # 5) Visible JSF error banner alongside empty phrase -> ValueError.
+        visible_jsf_error = _with_body_snippet(
+            '<div class="ui-messages-error">Erro ao processar consulta</div>'
+            "<div>Nenhum resultado encontrado</div>"
+        )
+        # 6) Unrelated non-Growl <script> or trailing code after msgs:[] -> ValueError.
+        unrelated_script = _with_body_snippet(
+            '<script type="text/javascript">'
+            'const I18N = { empty: "Nenhum resultado encontrado" };'
+            "</script>"
+        )
+        empty_growl_with_unrelated_js = _with_body_snippet(
+            '<script id="growl_s" type="text/javascript">'
+            '$(function(){PrimeFaces.cw("Growl","widget_growl",{id:"growl",msgs:[]});});'
+            'const I18N = { empty: "Nenhum resultado encontrado" };'
+            "</script>"
+        )
+
+        for bad_html in (
+            unsubmitted_empty_growl,
+            error_growl,
+            error_growl_with_empty_phrase,
+            visible_jsf_error,
+            unrelated_script,
+            empty_growl_with_unrelated_js,
+        ):
+            bad_scraper = _make_scraper()
+            bad_scraper.http.request = AsyncMock(
+                side_effect=[
+                    make_mock_response(_make_search_page_html()),
+                    make_mock_response(bad_html),
+                ]
+            )
+            with pytest.raises(ValueError, match="malformed results page"):
+                _ = [
+                    r
+                    async for r in bad_scraper.list_type(
+                        2012,
+                        "Resolução Administrativa",
+                        TYPES["Resolução Administrativa"],
+                    )
+                ]
+
+        # 7) HTTP 200 maintenance / error HTML without search form -> ValueError.
+        maint_scraper = _make_scraper()
+        maint_scraper.http.request = AsyncMock(
+            side_effect=[
+                make_mock_response(_make_search_page_html()),
+                make_mock_response(
+                    "<html><body><h1>Sistema em manutenção</h1></body></html>"
+                ),
+            ]
+        )
+        with pytest.raises(ValueError, match="did not return form state"):
+            _ = [
+                r
+                async for r in maint_scraper.list_type(
+                    2012,
+                    "Resolução Administrativa",
+                    TYPES["Resolução Administrativa"],
+                )
+            ]
+
     async def test_constitution_ref_uses_internal_underscore_flag(self):
         from unittest.mock import AsyncMock
 

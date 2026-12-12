@@ -65,6 +65,14 @@ class MaranhaoAlemaScraper(BaseScraper):
         r"nenhum\s+(?:registro|documento|resultado)\s+encontrado|sem\s+resultados",
         re.IGNORECASE,
     )
+    _GROWL_MSGS_RE = re.compile(
+        r"""PrimeFaces\.cw\(\s*["']Growl["'].*?msgs\s*:\s*\[(.*?)\]\s*[,}]""",
+        re.IGNORECASE | re.DOTALL,
+    )
+    _GROWL_ERROR_SEVERITY_RE = re.compile(
+        r"""severity\s*:\s*["'](?:error|fatal)["']""",
+        re.IGNORECASE,
+    )
     _USER_INPUT_FIELDS = {
         "in_tipo_doc_focus",
         "in_tipo_doc_input",
@@ -544,6 +552,24 @@ class MaranhaoAlemaScraper(BaseScraper):
             "_constitution": True,
         }
 
+    def _has_empty_results_marker(self, soup: BeautifulSoup) -> bool:
+        growl_msgs = [
+            match.group(1)
+            for script in soup.find_all("script")
+            if (text := script.get_text())
+            for match in self._GROWL_MSGS_RE.finditer(text)
+        ]
+        if any(self._GROWL_ERROR_SEVERITY_RE.search(msgs) for msgs in growl_msgs):
+            return False
+        if any(
+            el.get_text(" ", strip=True)
+            for el in soup.select(".ui-messages-error, .ui-message-error")
+        ):
+            return False
+        if self._EMPTY_RESULTS_RE.search(soup.get_text(" ", strip=True)):
+            return True
+        return any(self._EMPTY_RESULTS_RE.search(msgs) for msgs in growl_msgs)
+
     async def _fetch_jsf_refs(
         self,
         year: int,
@@ -567,9 +593,7 @@ class MaranhaoAlemaScraper(BaseScraper):
             first_page_docs = self._get_docs_links(soup, effective_type) or []
             if total_docs is None:
                 has_results_table = soup.find(id="table_resultados") is not None
-                has_empty_marker = bool(
-                    self._EMPTY_RESULTS_RE.search(soup.get_text(" ", strip=True))
-                )
+                has_empty_marker = self._has_empty_results_marker(soup)
                 if (
                     not first_page_docs
                     and not has_results_table

@@ -6,11 +6,17 @@ import logging
 import re
 from collections.abc import AsyncIterator
 from typing import Any
-from urllib.parse import urlencode, urljoin
+from urllib.parse import urlencode, urljoin, urlsplit
 
 from bs4 import BeautifulSoup
 
-from legisbr.core.convert import valid_markdown, wrap_html
+from legisbr.core.convert import (
+    bytes_to_markdown,
+    doc_bytes_to_markdown,
+    sniff_extension,
+    valid_markdown,
+    wrap_html,
+)
 from legisbr.core.document import Document
 from legisbr.core.query import SearchCapabilities
 from legisbr.core.scraper import DEFAULT_VALID_SITUATION, BaseScraper
@@ -176,6 +182,37 @@ class RSAlrsScraper(BaseScraper):
             return ""
         return wrap_html(tr.decode_contents())
 
+    async def _download_doc(self, url: str) -> tuple[str, bytes, str]:
+        """Download and convert an RS legacy Word 97 (.doc) attachment."""
+        response = await self.http.request(url)
+        final_url = response.url or url
+        sniffed = sniff_extension(response.content)
+        if sniffed == ".doc":
+            markdown = await asyncio.to_thread(doc_bytes_to_markdown, response.content)
+            return (markdown, response.content, ".doc")
+        if sniffed == ".docx":
+            markdown = await bytes_to_markdown(
+                response.content,
+                response._get_header("content-type") or response.content_type,
+                final_url,
+                self.http,
+                self.ocr,
+                pdf_executor=self.pdf_executor,
+                pdf_workers=self.pdf_workers,
+            )
+            return (markdown, response.content, ".docx")
+        raise ValueError(f"Expected Word .doc content from {final_url}")
+
+    async def download(self, url: str) -> tuple[str, bytes, str]:
+        if urlsplit(url).path.strip().lower().endswith(".doc"):
+            return await self._download_doc(url)
+        try:
+            return await super().download(url)
+        except ValueError as exc:
+            if not str(exc).startswith("Legacy Word/Office (OLE2)"):
+                raise
+            return await self._download_doc(url)
+
     async def fetch(self, doc_info: dict) -> Document | None:
         """Get document data from given document dict."""
         if doc_info.get("_constitution"):
@@ -218,7 +255,7 @@ class RSAlrsScraper(BaseScraper):
             iframe = soup.find("iframe")
             iframe_src = iframe.get("src") if iframe else None
             if isinstance(iframe_src, str) and iframe_src.strip():
-                pdf_link = iframe_src
+                pdf_link = iframe_src.strip()
             else:
                 m = _WINDOW_OPEN_RE.search(resp_text)
                 if not m:
@@ -235,7 +272,7 @@ class RSAlrsScraper(BaseScraper):
         text_markdown = self._clean_rs_markdown(text_markdown)
         valid, reason = valid_markdown(text_markdown)
         if not valid:
-            logger.error(f"Error getting markdown from pdf: {pdf_link}")
+            logger.error(f"Error getting markdown from {document_url}")
             raise ValueError(f"Invalid markdown: {reason}")
         result = {
             **doc_info,

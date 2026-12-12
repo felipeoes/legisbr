@@ -695,3 +695,295 @@ class TestFetchHtmlNorm:
         dumped = doc.model_dump()
         assert "constitution" not in dumped
         assert "_constitution" not in dumped
+
+    async def test_fetch_legacy_doc_iframe_extracts_markdown_and_preserves_raw_bytes(
+        self,
+    ):
+        from unittest.mock import AsyncMock
+
+        from test_convert import _simple_word_doc
+
+        from legisbr.core.convert import bytes_to_markdown
+        from legisbr.core.http import Response
+
+        doc_text = (
+            "DECRETO Nº 48.814, DE 19 DE JANEIRO DE 2012.\r"
+            "Institui Grupo de Trabalho para o Programa Estadual de Expansão da Irrigação.\r"
+            "http://www.al.rs.gov.br/legis  1\r"
+            "Art. 1º Fica instituído Grupo de Trabalho para definir ações e medidas necessárias.\r"
+            "Art. 2º Este Decreto entra em vigor na data de sua publicação.\r"
+        )
+        doc_bytes = _simple_word_doc([(doc_text, True)])
+
+        meta = (
+            "<html><body><table>"
+            "<tr><td>Situação:</td><td>Vigente</td></tr>"
+            "<tr><td>Assunto:</td><td>IRRIGAÇÃO. GRUPO DE TRABALHO.</td></tr>"
+            "<tr><td>Links:</td><td><a href='M0100099.asp?Hid_IdNorma=57310'>Texto Original</a></td></tr>"
+            "</table></body></html>"
+        )
+        iframe_page = (
+            "<html><body>"
+            "<iframe name=txt_Texto_teste "
+            "src='https://ww3.al.rs.gov.br/filerepository/repLegis/arquivos/DEC 48.814.doc'>"
+            "</iframe></body></html>"
+        )
+
+        scraper = _make_scraper()
+        scraper.http.request = AsyncMock(
+            side_effect=[
+                make_mock_response(meta),
+                make_mock_response(iframe_page),
+                Response(
+                    "https://ww3.al.rs.gov.br/filerepository/repLegis/arquivos/DEC%2048.814.doc",
+                    200,
+                    {"Content-Type": "application/msword"},
+                    doc_bytes,
+                ),
+            ]
+        )
+        doc = await scraper.fetch(
+            {
+                "year": 2012,
+                "type": "Decreto",
+                "title": "Decreto 48.814 DE 19/01/2012",
+                "situation": "Não consta revogação expressa",
+                "_html_link": "https://www.al.rs.gov.br/legis/M010/M0100018.asp?Hid_IdNorma=57310&Texto=&Origem=1",
+                "document_url": "https://www.al.rs.gov.br/legis/M010/M0100018.asp?Hid_IdNorma=57310&Texto=&Origem=1",
+            }
+        )
+        assert doc is not None
+        assert scraper.http.request.await_count == 3
+        assert doc.raw == doc_bytes
+        assert doc.raw_ext == ".doc"
+        assert doc.situation == "Vigente"
+        assert (
+            doc.document_url
+            == "https://ww3.al.rs.gov.br/filerepository/repLegis/arquivos/DEC 48.814.doc"
+        )
+        assert "DECRETO Nº 48.814, DE 19 DE JANEIRO DE 2012." in doc.text_markdown
+        assert "Art. 1º Fica instituído Grupo de Trabalho" in doc.text_markdown
+        assert "al.rs.gov.br/legis" not in doc.text_markdown
+
+        # Core bytes_to_markdown must remain strictly opt-in for OLE2 .doc.
+        with pytest.raises(ValueError, match=r"Legacy Word/Office \(OLE2\)"):
+            await bytes_to_markdown(
+                doc_bytes,
+                "application/msword",
+                "https://ww3.al.rs.gov.br/filerepository/repLegis/arquivos/DEC%2048.814.doc",
+                scraper.http,
+            )
+
+    async def test_fetch_legacy_doc_rejects_corrupt_encrypted_short_and_non_word_files(
+        self,
+    ):
+        from unittest.mock import AsyncMock
+
+        from test_convert import _simple_word_doc
+
+        from legisbr.core.http import Response
+
+        meta = (
+            "<html><body><table>"
+            "<tr><td>Situação:</td><td>Vigente</td></tr>"
+            "<tr><td>Links:</td><td><a href='M0100099.asp?Hid_IdNorma=57310'>Texto</a></td></tr>"
+            "</table></body></html>"
+        )
+        doc_iframe = (
+            "<html><body>"
+            "<iframe src='https://ww3.al.rs.gov.br/filerepository/repLegis/arquivos/DEC%2048.814.doc'>"
+            "</iframe></body></html>"
+        )
+        pdf_iframe = (
+            "<html><body>"
+            "<iframe src='https://ww3.al.rs.gov.br/filerepository/repLegis/arquivos/DEC%2048.814.pdf'>"
+            "</iframe></body></html>"
+        )
+        ref = {
+            "year": 2012,
+            "type": "Decreto",
+            "title": "Decreto 48.814 DE 19/01/2012",
+            "situation": "Não consta revogação expressa",
+            "document_url": "https://www.al.rs.gov.br/legis/M010/M0100018.asp?Hid_IdNorma=57310",
+        }
+        doc_url = (
+            "https://ww3.al.rs.gov.br/filerepository/repLegis/arquivos/DEC%2048.814.doc"
+        )
+        pdf_url = (
+            "https://ww3.al.rs.gov.br/filerepository/repLegis/arquivos/DEC%2048.814.pdf"
+        )
+
+        cases = [
+            # (a) Truncated/corrupt OLE2 bytes -> OLE2 parser raises ValueError.
+            (
+                doc_iframe,
+                Response(
+                    doc_url,
+                    200,
+                    {"Content-Type": "application/msword"},
+                    b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 32,
+                ),
+                "Invalid OLE2",
+            ),
+            # (b) Encrypted Word97 .doc -> rejected explicitly.
+            (
+                doc_iframe,
+                Response(
+                    doc_url,
+                    200,
+                    {"Content-Type": "application/msword"},
+                    _simple_word_doc(
+                        [("Art. 1º Texto criptografado.\r", True)], encrypted=True
+                    ),
+                ),
+                "Encrypted Word97",
+            ),
+            # (c) HTTP 200 HTML error page served from a .doc URL -> rejected explicitly.
+            (
+                doc_iframe,
+                Response(
+                    doc_url,
+                    200,
+                    {"Content-Type": "text/html"},
+                    b"<html><body><h1>Arquivo n\xc3\xa3o encontrado no servidor</h1></body></html>",
+                ),
+                "Expected Word .doc content",
+            ),
+            # (d) Valid OLE2 .doc with too-short body -> rejected by valid_markdown.
+            (
+                doc_iframe,
+                Response(
+                    doc_url,
+                    200,
+                    {"Content-Type": "application/msword"},
+                    _simple_word_doc([("Curto.\r", True)]),
+                ),
+                "Invalid markdown",
+            ),
+            # (e) .pdf URL returning OLE2 .doc bytes -> still rejected as Expected PDF.
+            (
+                pdf_iframe,
+                Response(
+                    pdf_url,
+                    200,
+                    {"Content-Type": "application/msword"},
+                    _simple_word_doc(
+                        [
+                            (
+                                "Art. 1º Conteúdo de arquivo Word servido em URL terminada em PDF.\r",
+                                True,
+                            )
+                        ]
+                    ),
+                ),
+                "Expected PDF",
+            ),
+        ]
+
+        for page_html, attachment_resp, match in cases:
+            scraper = _make_scraper()
+            scraper.http.request = AsyncMock(
+                side_effect=[
+                    make_mock_response(meta),
+                    make_mock_response(page_html),
+                    attachment_resp,
+                ]
+            )
+            with pytest.raises(ValueError, match=match):
+                await scraper.fetch(ref)
+
+    async def test_fetch_legacy_doc_handles_extensionless_ole2_and_mislabelled_docx(
+        self,
+    ):
+        import io
+        import zipfile
+        from unittest.mock import AsyncMock, patch
+
+        from test_convert import _simple_word_doc
+
+        from legisbr.core.http import Response
+
+        meta = (
+            "<html><body><table>"
+            "<tr><td>Situação:</td><td>Vigente</td></tr>"
+            "<tr><td>Links:</td><td><a href='M0100099.asp?Hid_IdNorma=57310'>Texto</a></td></tr>"
+            "</table></body></html>"
+        )
+        ref = {
+            "year": 2012,
+            "type": "Decreto",
+            "title": "Decreto 48.814 DE 19/01/2012",
+            "situation": "Não consta revogação expressa",
+            "document_url": "https://www.al.rs.gov.br/legis/M010/M0100018.asp?Hid_IdNorma=57310",
+        }
+
+        # (a) Extensionless URL serving genuine OLE2 .doc falls back to doc_bytes_to_markdown.
+        doc_bytes = _simple_word_doc(
+            [
+                (
+                    "DECRETO Nº 48.814, DE 19 DE JANEIRO DE 2012.\r"
+                    "Art. 1º Norma estadual entregue via endpoint sem extensão.\r",
+                    True,
+                )
+            ]
+        )
+        extensionless_iframe = (
+            "<html><body>"
+            "<iframe src='https://www.al.rs.gov.br/legis/download.asp?id=57310'>"
+            "</iframe></body></html>"
+        )
+        doc_resp = Response(
+            "https://www.al.rs.gov.br/legis/download.asp?id=57310",
+            200,
+            {"Content-Type": "application/msword"},
+            doc_bytes,
+        )
+        scraper = _make_scraper()
+        scraper.http.request = AsyncMock(
+            side_effect=[
+                make_mock_response(meta),
+                make_mock_response(extensionless_iframe),
+                doc_resp,
+                doc_resp,
+            ]
+        )
+        doc = await scraper.fetch(ref)
+        assert doc is not None
+        assert doc.raw == doc_bytes
+        assert doc.raw_ext == ".doc"
+        assert "endpoint sem extensão" in doc.text_markdown
+
+        # (b) .doc URL actually serving a .docx ZIP uses bytes_to_markdown and records .docx.
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("word/document.xml", "<w:document/>")
+        docx_bytes = buf.getvalue()
+        doc_iframe = (
+            "<html><body>"
+            "<iframe src='https://ww3.al.rs.gov.br/filerepository/repLegis/arquivos/DEC%2048.814.doc'>"
+            "</iframe></body></html>"
+        )
+        scraper2 = _make_scraper()
+        scraper2.http.request = AsyncMock(
+            side_effect=[
+                make_mock_response(meta),
+                make_mock_response(doc_iframe),
+                Response(
+                    "https://ww3.al.rs.gov.br/filerepository/repLegis/arquivos/DEC%2048.814.doc",
+                    200,
+                    {"Content-Type": "application/msword"},
+                    docx_bytes,
+                ),
+            ]
+        )
+        with patch(
+            "legisbr.scrapers.states.rs.bytes_to_markdown",
+            new=AsyncMock(
+                return_value="Art. 1º Documento DOCX servido com extensão .doc no portal do RS."
+            ),
+        ):
+            doc2 = await scraper2.fetch(ref)
+        assert doc2 is not None
+        assert doc2.raw == docx_bytes
+        assert doc2.raw_ext == ".docx"
+        assert "Documento DOCX servido" in doc2.text_markdown
