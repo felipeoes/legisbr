@@ -63,7 +63,7 @@ _DISCLAIMER_RE = re.compile(
 )
 _BOILERPLATE_TAGS = frozenset({"p", "span", "div"})
 _BOILERPLATE_OPERATIVE_RE = re.compile(r"\b(?:art\.?|artigo)\s*\d", re.IGNORECASE)
-_CLEAN_NORM_EMPTY_TAGS = ["h1", "h2", "h3", "h4", "h5", "h6", "div", "span", "b"]
+_CLEAN_NORM_EMPTY_TAGS = ["h1", "h2", "h3", "h4", "h5", "h6", "div", "span", "b", "pre"]
 _CLEAN_NORM_EMPTY_TAGS_SET = frozenset(_CLEAN_NORM_EMPTY_TAGS)
 _MAIN_STRING_TYPES = Tag.MAIN_CONTENT_STRING_TYPES
 
@@ -213,6 +213,8 @@ _OPERATIVE_CLAUSE_START_RE = re.compile(
 )
 _PRE_BLOCK_RE = re.compile(r"(<pre\b[^>]*>)(.*?)(</pre>)", re.IGNORECASE | re.DOTALL)
 _PRE_NEWLINE_SENTINEL = "\ue000LEGISBR_PRE_NL\ue000"
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_PRE_INNER_TAG_RE = re.compile(r"</?[a-zA-Z][^>]*>")
 _QUAD_TILDE_RE = re.compile(r"(?<!~)~~~~(?!~)")
 _STRIKE_TOKEN_RE = re.compile(r"<(/?)(?:s|del|strike)\b[^>]*>", re.IGNORECASE)
 _HTML_TAG_RE = re.compile(r"<[^>]*>")
@@ -685,6 +687,30 @@ def _needs_strikethrough_normalization(html: str) -> bool:
     return depth != 0
 
 
+def _is_empty_pre_inner(inner: str) -> bool:
+    """Return True if *inner* HTML of a ``<pre>`` has no visible text or ``<img>``."""
+    if "<img" in inner.lower():
+        return False
+    text = _HTML_COMMENT_RE.sub("", inner) if "<!--" in inner else inner
+    text = _PRE_INNER_TAG_RE.sub("", text)
+    if "&" in text:
+        text = html_lib.unescape(text)
+    return not text.replace("\u00ad", "").strip()
+
+
+def _preprocess_pre_block(match: re.Match[str]) -> str:
+    inner = match.group(2)
+    if _is_empty_pre_inner(inner):
+        return ""
+    return (
+        match.group(1)
+        + inner.replace("\r\n", "\n")
+        .replace("\r", "\n")
+        .replace("\n", _PRE_NEWLINE_SENTINEL)
+        + match.group(3)
+    )
+
+
 def _convert_html_to_markdown_sync(
     html: str, *, strikethrough_normalized: bool = False
 ) -> str:
@@ -694,20 +720,10 @@ def _convert_html_to_markdown_sync(
         html = str(soup)
     has_pre = "<pre" in html.lower() and bool(_PRE_BLOCK_RE.search(html))
     if has_pre:
-        html = _PRE_BLOCK_RE.sub(
-            lambda m: (
-                m.group(1)
-                + m.group(2)
-                .replace("\r\n", "\n")
-                .replace("\r", "\n")
-                .replace("\n", _PRE_NEWLINE_SENTINEL)
-                + m.group(3)
-            ),
-            html,
-        )
+        html = _PRE_BLOCK_RE.sub(_preprocess_pre_block, html)
     result = html_to_md(html, _HTML_TO_MD_OPTIONS)
     content = result.content or ""
-    if has_pre:
+    if has_pre and _PRE_NEWLINE_SENTINEL in content:
         content = content.replace(_PRE_NEWLINE_SENTINEL, "\n")
     return clean_markdown(content)
 

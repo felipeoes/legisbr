@@ -36,11 +36,47 @@ _C1_RE = re.compile(r"[\x80-\x9f]")
 _LINKED_IMAGE_RE = re.compile(r"\[(!\[[^\]]*\]\([^)]*\))\]\([^)]*\)")
 _NON_IMAGE_LINK_RE = re.compile(r"(?<!!)\[([^\[\]]*)\]\([^)]*\)")
 _MULTI_BLANK_RE = re.compile(r"\n{3,}")
+_FENCE_OPEN_RE = re.compile(r"^[ \t]{0,3}(`{3,})[^`]*$")
+_FENCE_CLOSE_RE = re.compile(r"^[ \t]{0,3}(`{3,})[ \t]*$")
 _PUNCT_SPACE_TRANS = str.maketrans("", "", string.punctuation + string.whitespace)
 
 
 def _from_cp1252(match: re.Match[str]) -> str:
     return bytes([ord(match.group())]).decode("cp1252", errors="ignore")
+
+
+def _strip_empty_code_fences(text: str) -> str:
+    """Remove matched fenced code blocks whose interior is empty or whitespace-only."""
+    if "```" not in text:
+        return text
+    lines = text.splitlines()
+    out: list[str] = []
+    block: list[str] = []
+    fence_len = 0
+    removed = False
+    for line in lines:
+        if fence_len == 0:
+            open_match = _FENCE_OPEN_RE.match(line)
+            if open_match:
+                fence_len = len(open_match.group(1))
+                block = [line]
+            else:
+                out.append(line)
+        else:
+            block.append(line)
+            close_match = _FENCE_CLOSE_RE.match(line)
+            if close_match and len(close_match.group(1)) >= fence_len:
+                if any(inner.strip() for inner in block[1:-1]):
+                    out.extend(block)
+                else:
+                    removed = True
+                block = []
+                fence_len = 0
+    if block:
+        out.extend(block)
+    if not removed:
+        return text
+    return _MULTI_BLANK_RE.sub("\n\n", "\n".join(out)).strip()
 
 
 def clean_md_tag(md_content: str) -> str:
@@ -66,6 +102,7 @@ def clean_markdown_core(text: str, *, collapse_blank_lines: bool = False) -> str
     # Sources that decode cp1252 as Latin-1 leave C1 controls for dashes and quotes.
     text = _C1_RE.sub(_from_cp1252, text)
     text = text.replace("\u00a0", " ").replace("\u00ad", "")
+    text = _strip_empty_code_fences(text)
     if "](" in text:
         if "![" in text:
             text = _LINKED_IMAGE_RE.sub(r"\1", text)

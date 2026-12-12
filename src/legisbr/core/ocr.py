@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import re
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from contextvars import ContextVar
@@ -18,7 +19,7 @@ from tenacity import (
 )
 
 from legisbr.core import pdf as _pdf
-from legisbr.core._markdown import clean_md_tag
+from legisbr.core._markdown import _MULTI_BLANK_RE, clean_md_tag
 from legisbr.core.images import _detect_image_mime
 from legisbr.core.pdf import pdf_page_count, render_pdf_batch, slice_pdf_pages
 
@@ -31,6 +32,7 @@ __all__ = [
     "DEFAULT_PROMPT",
     "OCR",
     "OCRError",
+    "OCRRefusalError",
     "clean_md_tag",
     "usage_scope",
 ]
@@ -116,6 +118,216 @@ class OCRError(Exception):
     pass
 
 
+class OCRRefusalError(OCRError):
+    """Raised when the OCR model refuses transcription or leaks chat commentary."""
+
+
+_DEFAULT_USER_PROMPT = "Transcreva o documento."
+_REFUSAL_RETRY_USER_PROMPT = (
+    "Transcreva fielmente todo o texto e tabelas visíveis nas imagens em Markdown, "
+    "incluindo anexos, planilhas, listas ou páginas rotacionadas. Use [ilegível] "
+    "apenas para palavras ou números realmente ilegíveis. Se todas as páginas forem "
+    "em branco, verso com transparência ou apenas carimbo isolado, retorne exatamente "
+    "[EM BRANCO]. Não recuse nem adicione explicações ou desculpas."
+)
+_MAX_REFUSAL_RETRIES = 1
+
+_BLANK_SENTINEL_LINE_RE = re.compile(
+    r"^[ \t]*(?:\*{1,2}|_{1,2})?\[em\s+branco\](?:\*{1,2}|_{1,2})?[ \t]*$",
+    re.IGNORECASE,
+)
+_PAGE_RULE_LINE_RE = re.compile(r"^[ \t]*(?:-{3,}|\*{3,}|_{3,})[ \t]*$")
+
+# High-precision refusal / chat-leakage detectors verified for zero false positives
+# against Portuguese legal prose (e.g. "como modelo", "como assistente", "regulamento").
+_REFUSAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "pt_cannot_transcribe",
+        re.compile(
+            r"\bn[aã]o\s+(?:[eé]\s+poss[ií]vel|foi\s+poss[ií]vel|consigo|posso)\s+"
+            r"(?:transcrever|reproduzir\s+(?:integralmente|fielmente|literalmente)|"
+            r"(?:fornecer|realizar|fazer)\s+a\s+transcri[cç][aã]o)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "pt_cannot_extract_or_read_doc",
+        re.compile(
+            r"\bn[aã]o\s+(?:[eé]\s+poss[ií]vel|foi\s+poss[ií]vel|consigo|posso)\s+"
+            r"(?:extrair|ler)\s+(?:com\s+(?:exatid[aã]o|fidelidade|seguran[cç]a)\s+|"
+            r"fielmente\s+|integralmente\s+)?"
+            r"(?:o\s+texto|o\s+conte[uú]do|os\s+t[ií]tulos|os\s+dados|"
+            r"este\s+documento|esta\s+(?:imagem|p[aá]gina)|a\s+imagem)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "pt_illegible_image_meta",
+        re.compile(
+            r"\b(?:a\s+imagem|o\s+texto\s+(?:do\s+documento|da\s+norma|da\s+imagem))\s+"
+            r"(?:est[aá]|apresenta(?:-se)?)\s+"
+            r"(?:praticamente|completamente|totalmente|quase\s+totalmente|extremamente|muito)\s+"
+            r"(?:ileg[ií]vel|desbotad[ao]|esmaecid[ao]|borrad[ao]|apagad[ao])\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "pt_apology_refusal",
+        re.compile(
+            r"\b(?:desculpe|sinto\s+muito|lamento)\b[^\n]{0,80}\b"
+            r"(?:n[aã]o\s+(?:[eé]\s+poss[ií]vel|consigo|posso)|transcrever|transcri[cç][aã]o|"
+            r"imagem\s+(?:ileg[ií]vel|desbotada|borrada))\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "pt_chat_rescan_suggestion",
+        re.compile(
+            r"\b(?:recomendo|sugiro|recomenda-se|seria\s+necess[aá]rio|[eé]\s+necess[aá]ria)\s+"
+            r"(?:enviar|fornecer|uma\s+vers[aã]o|uma\s+digitaliza[cç][aã]o|uma\s+imagem)\b"
+            r"[^\n]{0,80}\b(?:resolu[cç][aã]o|contraste|nitidez|qualidade)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "pt_chat_assistant_offer",
+        re.compile(
+            r"\b(?:posso(?:,\s*se\s+desejar,)?\s+(?:transcrever\s+(?:a\s+parte|apenas)|"
+            r"fazer\s+uma\s+das\s+seguintes\s+op[cç][oõ]es|ajudar\s+de\s+outras?\s+formas?)|"
+            r"por\s+favor\s+confirme\s+se\s+deseja\s+que\s+eu|"
+            r"indique\s+qual\s+op[cç][aã]o\s+prefere)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "pt_ai_self_reference",
+        re.compile(
+            r"\bcomo\s+(?:uma?\s+)?(?:ia\b|intelig[eê]ncia\s+artificial|"
+            r"modelo\s+de\s+linguagem|assistente\s+(?:de\s+ia|virtual))\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "en_apology_refusal",
+        re.compile(
+            r"\b(?:i['’]?m\s+sorry|i\s+am\s+sorry|i\s+apologize|sorry,\s+but)\b[^\n]{0,80}\b"
+            r"(?:can(?:not|['’]?t)|unable|not\s+able|transcribe|extract|read|assist|help|fulfill)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "en_cannot_transcribe",
+        re.compile(
+            r"\b(?:i\s+(?:cannot|can['’]?t|am\s+unable\s+to|['’]?m\s+unable\s+to|"
+            r"am\s+not\s+able\s+to|['’]?m\s+not\s+able\s+to)|unable\s+to|cannot)\s+"
+            r"(?:accurately\s+|faithfully\s+|reliably\s+|fully\s+|verbatim\s+)?"
+            r"(?:transcribe|extract|read|reproduce)\s+(?:this|the)\s+"
+            r"(?:document|image|page|text|pdf|scan|content)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "en_chat_offer",
+        re.compile(
+            r"\b(?:i\s+can\s+help\s+in\s+other\s+ways|"
+            r"i\s+(?:cannot|can['’]?t)\s+(?:fulfill|comply\s+with|assist\s+with)\s+this\s+request|"
+            r"please\s+(?:provide|upload|send)\s+a\s+(?:clearer|higher[- ]resolution|better[- ]quality)\s+"
+            r"(?:image|scan|version|copy|pdf))\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "en_ai_self_reference",
+        re.compile(
+            r"\bas\s+an?\s+(?:ai\b|artificial\s+intelligence|language\s+model)\b",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+
+def _detect_ocr_refusal(text: str) -> str | None:
+    """Return a refusal/chat-leak pattern label if *text* contains LLM refusal chatter."""
+    for label, pattern in _REFUSAL_PATTERNS:
+        if pattern.search(text):
+            return label
+    return None
+
+
+def _strip_blank_sentinels(text: str) -> str:
+    """Strip standalone ``[EM BRANCO]`` page markers and their attached page rules."""
+    if "em branco" not in text.lower():
+        return text
+    lines = text.splitlines()
+    items: list[tuple[int, str]] = []
+    has_sentinel = False
+    for idx, line in enumerate(lines):
+        if not line.strip():
+            continue
+        if _BLANK_SENTINEL_LINE_RE.match(line):
+            items.append((idx, "sentinel"))
+            has_sentinel = True
+        elif _PAGE_RULE_LINE_RE.match(line) and (
+            idx == 0
+            or not lines[idx - 1].strip()
+            or _BLANK_SENTINEL_LINE_RE.match(lines[idx - 1])
+            or _PAGE_RULE_LINE_RE.match(lines[idx - 1])
+        ):
+            items.append((idx, "hr"))
+        else:
+            items.append((idx, "text"))
+    if not has_sentinel:
+        return text
+    if not any(kind == "text" for _, kind in items):
+        return ""
+
+    removed_indices: set[int] = set()
+    removed_pos: set[int] = set()
+    for pos, (line_idx, kind) in enumerate(items):
+        if kind != "sentinel":
+            continue
+        removed_indices.add(line_idx)
+        removed_pos.add(pos)
+        prev_pos = pos - 1
+        while prev_pos >= 0 and prev_pos in removed_pos:
+            prev_pos -= 1
+        if prev_pos >= 0 and items[prev_pos][1] == "hr":
+            removed_indices.add(items[prev_pos][0])
+            removed_pos.add(prev_pos)
+            continue
+        next_pos = pos + 1
+        while next_pos < len(items) and next_pos in removed_pos:
+            next_pos += 1
+        if next_pos < len(items) and items[next_pos][1] == "hr":
+            removed_indices.add(items[next_pos][0])
+            removed_pos.add(next_pos)
+
+    # Trim orphan leading/trailing HRs left adjacent to a removed sentinel.
+    for pos in range(len(items)):
+        if pos in removed_pos:
+            continue
+        if items[pos][1] == "hr" and (
+            (pos - 1) in removed_pos or (pos + 1) in removed_pos
+        ):
+            removed_indices.add(items[pos][0])
+            removed_pos.add(pos)
+            continue
+        break
+    for pos in range(len(items) - 1, -1, -1):
+        if pos in removed_pos:
+            continue
+        if items[pos][1] == "hr" and (
+            (pos - 1) in removed_pos or (pos + 1) in removed_pos
+        ):
+            removed_indices.add(items[pos][0])
+            removed_pos.add(pos)
+            continue
+        break
+
+    kept = [line for idx, line in enumerate(lines) if idx not in removed_indices]
+    return _MULTI_BLANK_RE.sub("\n\n", "\n".join(kept)).strip()
+
+
 class _WorkConservingDocGate:
     """Per-document concurrency gate: capped under contention, full burst when alone."""
 
@@ -144,21 +356,20 @@ class _WorkConservingDocGate:
         self._wake.set()
 
 
-DEFAULT_PROMPT = """Você é um especialista de extração e formatação de textos jurídicos. O documento fornecido é uma norma jurídica. Extraia todo o conteúdo principal e formate-o em Markdown, seguindo rigorosamente estas regras:
+DEFAULT_PROMPT = """Você é um especialista em transcrição e formatação de documentos legislativos oficiais em Markdown. As páginas fornecidas podem conter normas jurídicas, anexos oficiais, tabelas orçamentárias/PPA, planilhas contábeis, quadros ou listas de servidores, formulários ou digitalizações desbotadas/rotacionadas. Transcreva fielmente todo o conteúdo visível em Markdown, seguindo rigorosamente estas regras:
 
-*   **Fidelidade Absoluta (CRÍTICO):** Transcreva o texto exata e literalmente como aparece no documento. Não altere nenhuma palavra, não corrija gramática e não modifique a pontuação. Preservar a exatidão legal é essencial. Não introduza nenhuma palavra ou frase que não esteja presente no documento original.
-*   **Estrutura Legal:** Respeite rigorosamente a numeração e a hierarquia legislativa: títulos, capítulos, seções, artigos (Art.), parágrafos (§), incisos (algarismos romanos: I, II, III) e alíneas (letras: a, b, c).
+*   **Fidelidade Absoluta (CRÍTICO):** Transcreva textos e tabelas exata e literalmente como aparecem no documento. Não altere palavras, não corrija gramática, não modifique pontuação e não invente conteúdo. Se uma página estiver rotacionada ou de cabeça para baixo, leia-a na orientação correta. Use `[ilegível]` apenas para palavras, números ou células realmente ilegíveis por borrão, carimbo ou desgaste.
+*   **Estrutura Legal (quando presente):** Respeite rigorosamente a numeração e a hierarquia legislativa: títulos, capítulos, seções, artigos (Art.), parágrafos (§), incisos (algarismos romanos: I, II, III) e alíneas (letras: a, b, c).
 *   **Formatação Markdown:**
-    * Use títulos Markdown (`##` ou `###`) para títulos, capítulos e seções.
+    * Use títulos Markdown (`##` ou `###`) para títulos, capítulos, seções e títulos de anexos.
     * Aplique **negrito** ou *itálico* exatamente onde o texto original estiver em destaque.
-    * Caso haja tabelas, preserve a formatação tabular usando a sintaxe de tabelas do Markdown.
+    * Preserve tabelas e planilhas com a sintaxe de tabelas do Markdown. Nunca envolva texto ou tabelas em blocos de código (```).
     * Se houver uma *ementa* (o bloco de texto que resume a norma, geralmente recuado à direita no topo), formate-a como citação (usando `>` antes do bloco).
-*   **Continuidade:** O texto pode ser continuação de uma página anterior ou terminar de forma abrupta. Extraia desde a primeira palavra válida até a última, mesmo que comece ou termine no meio de uma frase.
+*   **Continuidade:** O texto ou tabela pode ser continuação de uma página anterior ou terminar de forma abrupta. Extraia desde a primeira palavra ou linha válida até a última, mesmo que comece ou termine no meio de uma frase ou tabela.
 *   **Limpeza e Exclusões (ATENÇÃO):** Ignore cabeçalhos (headers), rodapés (footers), números de página, datas de impressão ou marcas d'água. **Exclua obrigatoriamente qualquer nota editorial ou aviso legal que inicie com "Este texto não substitui..." ou "Esse texto não substitui..." ou outras notas e observações similares, independentemente de onde apareçam na página.**
+*   **Páginas em branco ou verso:** Se uma página estiver em branco ou for o verso de uma folha contendo apenas carimbos administrativos (como "PUBLICADO NO DIÁRIO OFICIAL"), furos de arquivo e/ou texto espelhado/transparente vazando do outro lado do papel (invertido horizontalmente), não tente reconstruir nem transcrever o carimbo ou o vazamento: ignore a página. Em lotes com várias páginas, simplesmente omita páginas em branco sem escrever `[EM BRANCO]`. Retorne exatamente `[EM BRANCO]` somente se **todas** as páginas recebidas estiverem em branco ou nessas condições.
 
-Nota: o documento recebido pode estar em branco. Nesse caso, retorne exatamente [EM BRANCO].
-
-Retorne apenas o texto extraído em Markdown. Não inclua a tag ```markdown, saudações, introduções ou explicações adicionais."""
+**Saída estrita:** Retorne **apenas** o Markdown transcrito (ou `[EM BRANCO]`). Nunca recuse transcrever uma página por ser tabela, anexo, planilha, lista, formulário ou imagem degradada/invertida. Nunca inclua a tag ```markdown, saudações, desculpas, recomendações, perguntas ou explicações em português ou inglês."""
 
 
 class OCR:
@@ -243,7 +454,7 @@ class OCR:
     def _doc_semaphore(self) -> _WorkConservingDocGate:
         return _WorkConservingDocGate(self)
 
-    async def _run(self, parts: Sequence[BinaryContent]) -> str:
+    async def _run_once(self, prompt_text: str, parts: Sequence[BinaryContent]) -> str:
         async for attempt in AsyncRetrying(
             stop=stop_after_attempt(5),
             wait=wait_exponential_jitter(initial=2, max=25, jitter=3),
@@ -251,16 +462,33 @@ class OCR:
             reraise=True,
         ):
             with attempt:
-                result = await self.agent.run(["Transcreva o documento.", *parts])
+                result = await self.agent.run([prompt_text, *parts])
                 model = result.response.model_name or "unknown"
                 usage = result.usage
                 self.usage[model].incr(usage)
                 self._scoped_usage[usage_scope.get()][model].incr(usage)
                 cleaned = clean_md_tag(result.output.strip()).strip()
-                if not cleaned or cleaned.upper() == "[EM BRANCO]":
-                    return ""
-                return cleaned
+                return _strip_blank_sentinels(cleaned)
         raise AssertionError("Retry loop did not execute")
+
+    async def _run(self, parts: Sequence[BinaryContent]) -> str:
+        for refusal_attempt in range(_MAX_REFUSAL_RETRIES + 1):
+            prompt_text = (
+                _DEFAULT_USER_PROMPT
+                if refusal_attempt == 0
+                else _REFUSAL_RETRY_USER_PROMPT
+            )
+            cleaned = await self._run_once(prompt_text, parts)
+            if not cleaned:
+                return ""
+            refusal_reason = _detect_ocr_refusal(cleaned)
+            if refusal_reason is None:
+                return cleaned
+            if refusal_attempt == _MAX_REFUSAL_RETRIES:
+                raise OCRRefusalError(
+                    f"OCR model refused or leaked commentary ({refusal_reason})"
+                )
+        raise AssertionError("Refusal retry loop did not execute")
 
     def usage_for(self, scope: str) -> dict[str, Any]:
         return {

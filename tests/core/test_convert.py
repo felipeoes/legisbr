@@ -886,3 +886,71 @@ def test_clean_md_tag_and_clean_markdown_strip_whitespace_padded_fences():
     assert clean_md_tag(padded_md) == "Art. 1º Norma estadual."
     assert clean_markdown_core(padded_md) == "Art. 1º Norma estadual."
     assert clean_markdown(padded_short) == "Art. 2º Disposição final."
+
+
+async def test_empty_pre_and_empty_code_fences_stripped_preserving_content_and_images():
+    from unittest.mock import AsyncMock
+
+    from bs4 import BeautifulSoup
+
+    from legisbr.core._markdown import clean_markdown_core
+    from legisbr.core.convert import clean_markdown, clean_norm_soup, html_to_markdown
+
+    # 1. Word-exported empty/NBSP/comment-only <pre> tags (e.g. CE 15111.htm, AC empty <pre>)
+    #    produce zero empty code fences while preserving non-empty <pre> blocks and images.
+    b64_img = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    html = (
+        "<pre style='text-align:center'><b><span>LEI N.º 15.111, DE 02.01.12</span></b></pre>"
+        "<pre style='text-align:justify'><span style='font-family:Verdana'>&nbsp;</span></pre>"
+        "<pre style='text-align:right'><b><span>&#160;</span></b></pre>"
+        "<pre><!-- comment --><span>&nbsp;</span></pre>"
+        "<pre style='text-align:center;'></pre>"
+        "<pre>   \n\t  </pre>"
+        "<pre>O GOVERNADOR DO ESTADO.\nArt. 1º Texto preservado.</pre>"
+        f'<p><img src="{b64_img}" alt="brasao"></p>'
+    )
+    md = await html_to_markdown(html, "https://example.org/15111.htm", AsyncMock())
+    assert "LEI N.º 15.111, DE 02.01.12" in md
+    assert "O GOVERNADOR DO ESTADO.\nArt. 1º Texto preservado." in md
+    assert f"![brasao]({b64_img})" in md
+    # Exactly two non-empty fenced blocks (4 fence markers total), zero empty blocks.
+    assert md.count("```") == 4
+    assert "```\n \n```" not in md
+    assert "```\n```" not in md
+
+    # 2. clean_norm_soup strips empty <pre> tags while keeping <pre> containing text or <img>.
+    soup = BeautifulSoup(
+        "<pre><span>&nbsp;</span></pre>"
+        "<pre></pre>"
+        "<pre>TIÃO VIANA\nGovernador</pre>"
+        f'<pre><img src="{b64_img}" alt="selo"></pre>',
+        "lxml",
+    )
+    clean_norm_soup(soup)
+    remaining_pres = soup.find_all("pre")
+    assert len(remaining_pres) == 2
+    assert "TIÃO VIANA" in remaining_pres[0].get_text()
+    assert remaining_pres[1].find("img") is not None
+
+    # 3. clean_markdown / clean_markdown_core strips empty fenced code blocks without
+    #    cross-matching back-to-back non-empty blocks, unclosed fences, or base64 images.
+    md_with_empty = (
+        f"![brasao]({b64_img})\n\n"
+        "```\nLEI N.º 15.111\n```\n\n"
+        "```\n \n```\n\n"
+        "```\n\u00a0\n```\n\n"
+        "```text\n\n```\n\n"
+        "```\nArt. 1º Texto real.\n```"
+    )
+    cleaned = clean_markdown(md_with_empty)
+    assert cleaned == (
+        f"![brasao]({b64_img})\n\n"
+        "```\nLEI N.º 15.111\n```\n\n"
+        "```\nArt. 1º Texto real.\n```"
+    )
+    # Consecutive non-empty fenced blocks must remain untouched.
+    consecutive = "```\nBloco 1\n```\n\n```\nBloco 2\n```"
+    assert clean_markdown_core(consecutive) == consecutive
+    # Unclosed fence preserves all subsequent text.
+    unclosed = "Art. 1º\n\n```\n3.3. 90 100 995.997\nTOTAL"
+    assert clean_markdown_core(unclosed) == unclosed

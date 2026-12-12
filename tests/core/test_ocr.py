@@ -1152,3 +1152,205 @@ async def test_ocr_images_and_pdf_cancellation_restores_active_docs_and_waiters(
             await task_img
         assert ocr._active_docs == 0
         assert ocr._doc_waiters == set()
+
+
+def test_ocr_default_prompt_covers_annexes_tables_rotated_and_verso_pages() -> None:
+    from legisbr.core.ocr import DEFAULT_PROMPT
+
+    lower = DEFAULT_PROMPT.lower()
+    assert "anexos" in lower
+    assert "planilhas" in lower or "tabelas" in lower
+    assert "[ilegível]" in lower
+    assert "rotacionada" in lower or "cabeça para baixo" in lower
+    assert "verso" in lower
+    assert "[em branco]" in lower
+    assert "nunca recuse" in lower
+
+
+def test_ocr_refusal_detector_catches_refusals_and_avoids_legal_false_positives() -> (
+    None
+):
+    from legisbr.core.ocr import (
+        OCRRefusalError,
+        _detect_ocr_refusal,
+        _is_retryable_ocr_error,
+    )
+
+    assert _is_retryable_ocr_error(OCRRefusalError("refused")) is False
+
+    refusal_samples = [
+        (
+            "Não é possível transcrever integralmente este documento como norma jurídica, "
+            "pois as imagens apresentam uma listagem tabular de servidores."
+        ),
+        (
+            "Não é possível transcrever integralmente este documento como texto jurídico, "
+            "pois se trata de uma planilha orçamentária."
+        ),
+        (
+            "Não é possível extrair com exatidão os títulos, artigos, parágrafos ou "
+            "demais dispositivos da norma sem risco de introduzir texto inexistente."
+        ),
+        (
+            "O texto do documento está praticamente ilegível. Apenas o carimbo "
+            '"PUBLICADO NO DIÁRIO OFICIAL" é legível de forma clara.'
+        ),
+        (
+            "I'm sorry, but I can't transcribe this document in the requested form. "
+            "Its content is a budget annex (PPA 2012–2015)."
+        ),
+        "I cannot transcribe this image faithfully.",
+        "Desculpe, mas não consigo transcrever o conteúdo desta página.",
+        "Recomendo enviar uma versão digitalizada com maior resolução ou contraste.",
+        "Posso, se desejar, transcrever apenas trechos específicos com maior precisão.",
+        "Como uma inteligência artificial, não posso validar os números.",
+        "As an AI language model, I am unable to process this scan.",
+    ]
+    for sample in refusal_samples:
+        assert _detect_ocr_refusal(sample) is not None, f"Missed refusal: {sample!r}"
+
+    legitimate_samples = [
+        "formatação institucional, bem como modelo de gestão a ser desenvolvido em cada Município.",
+        "Posicionar-se como modelo de conduta para os adolescentes no cumprimento dos seus deveres.",
+        "Pedagogos para atuarem como Assistente Pedagógico de Diretor de Polo.",
+        "em conformidade com o regulamento e as emendas de parlamentares.",
+        "Não é possível extrair minério ou madeira em área de preservação permanente.",
+        "Art. 1º O valor [ilegível] constante da tabela do Anexo I fica atualizado.",
+        "Art. 2º O registro não pode ser transcrito no livro auxiliar sem certidão.",
+        "Art. 3º Fica aberto crédito adicional suplementar de R$ 100.000,00.",
+    ]
+    for sample in legitimate_samples:
+        assert _detect_ocr_refusal(sample) is None, f"False positive: {sample!r}"
+
+
+async def test_ocr_refusal_retries_once_and_recovers_or_raises_ocr_refusal_error() -> (
+    None
+):
+    from legisbr.core.ocr import OCRRefusalError, _REFUSAL_RETRY_USER_PROMPT
+
+    # 1. Transient refusal on attempt 1 recovers on corrective retry attempt 2.
+    ocr = OCR("test", batch_size=1, concurrency=1)
+    prompts_seen: list[str] = []
+
+    async def recover_on_retry(messages, info):
+        for msg in messages:
+            for part in getattr(msg, "parts", ()):
+                content = getattr(part, "content", None)
+                if (
+                    isinstance(content, list)
+                    and content
+                    and isinstance(content[0], str)
+                ):
+                    prompts_seen.append(content[0])
+        if len(prompts_seen) == 1:
+            return ModelResponse(
+                parts=[
+                    TextPart(
+                        "Não é possível transcrever integralmente este documento como "
+                        "norma jurídica, pois se trata de uma planilha."
+                    )
+                ]
+            )
+        return ModelResponse(parts=[TextPart("| Cargo | Nome |\n|---|---|\n| A | B |")])
+
+    with ocr.agent.override(model=FunctionModel(recover_on_retry)):
+        out = await ocr.pdf(_pdf_with_pages(1))
+    assert out == "| Cargo | Nome |\n|---|---|\n| A | B |"
+    assert len(prompts_seen) == 2
+    assert prompts_seen[1] == _REFUSAL_RETRY_USER_PROMPT
+
+    # 2. Refusal + trailing [EM BRANCO] on a blank verso page recovers to "" on retry.
+    calls_verso = 0
+
+    async def recover_blank_verso(messages, info):
+        nonlocal calls_verso
+        calls_verso += 1
+        if calls_verso == 1:
+            return ModelResponse(
+                parts=[
+                    TextPart(
+                        "Não é possível transcrever o conteúdo com fidelidade: a página "
+                        "está praticamente em branco.\n\n[EM BRANCO]"
+                    )
+                ]
+            )
+        return ModelResponse(parts=[TextPart("[EM BRANCO]")])
+
+    with ocr.agent.override(model=FunctionModel(recover_blank_verso)):
+        assert await ocr.pdf(_pdf_with_pages(1)) == ""
+    assert calls_verso == 2
+
+    # 3. Persistent refusal aborts after 2 attempts (1 retry) with OCRRefusalError cause.
+    calls_persist = 0
+
+    async def always_refuse(messages, info):
+        nonlocal calls_persist
+        calls_persist += 1
+        return ModelResponse(
+            parts=[TextPart("I'm sorry, but I can't transcribe this document.")]
+        )
+
+    with ocr.agent.override(model=FunctionModel(always_refuse)):
+        with pytest.raises(OCRError) as exc_info:
+            await ocr.pdf(_pdf_with_pages(1))
+    assert isinstance(exc_info.value.__cause__, OCRRefusalError)
+    assert calls_persist == 2
+
+
+async def test_ocr_strip_blank_sentinels_partial_batch_and_preserves_inline_text() -> (
+    None
+):
+    from legisbr.core.ocr import _strip_blank_sentinels
+
+    # Exact D16614.pdf trailing separator + sentinel case.
+    assert (
+        _strip_blank_sentinels(
+            "**CONFÚCIO AIRES MOURA**\nGovernador\n\n---\n\n[EM BRANCO]"
+        )
+        == "**CONFÚCIO AIRES MOURA**\nGovernador"
+    )
+    # Leading sentinel + separator.
+    assert _strip_blank_sentinels("[EM BRANCO]\n\n---\n\nArt. 1º Vigente.") == (
+        "Art. 1º Vigente."
+    )
+    # Middle sentinel between two separators keeps a single separator.
+    assert (
+        _strip_blank_sentinels("Página 1\n\n---\n\n[EM BRANCO]\n\n---\n\nPágina 3")
+        == "Página 1\n\n---\n\nPágina 3"
+    )
+    # Standalone sentinel without rules.
+    assert (
+        _strip_blank_sentinels("Página 1\n\n[EM BRANCO]\n\nPágina 3")
+        == "Página 1\n\nPágina 3"
+    )
+    # Emphasized / lowercase sentinels and trailing orphan rule.
+    assert (
+        _strip_blank_sentinels("Página 1\n\n---\n\n*[em branco]*\n\n---") == "Página 1"
+    )
+    assert (
+        _strip_blank_sentinels("---\n\n**[EM BRANCO]**\n\n---\n\n[EM BRANCO]\n\n---")
+        == ""
+    )
+    # Setext heading underline immediately after text is preserved.
+    assert _strip_blank_sentinels("Título\n---\n\n[EM BRANCO]") == "Título\n---"
+    # Inline prose mention is never stripped.
+    inline = "Art. 1º O campo [em branco] será preenchido pelo interessado."
+    assert _strip_blank_sentinels(inline) == inline
+
+    # End-to-end multi-page batch through OCR.pdf().
+    ocr = OCR("test", batch_size=5, concurrency=1)
+
+    async def respond_partial_blank(messages, info):
+        return ModelResponse(
+            parts=[
+                TextPart(
+                    "Art. 1º Norma válida.\n\n**CONFÚCIO AIRES MOURA**\nGovernador"
+                    "\n\n---\n\n[EM BRANCO]"
+                )
+            ]
+        )
+
+    with ocr.agent.override(model=FunctionModel(respond_partial_blank)):
+        out = await ocr.pdf(_pdf_with_pages(2))
+    assert out == "Art. 1º Norma válida.\n\n**CONFÚCIO AIRES MOURA**\nGovernador"
+    assert "[EM BRANCO]" not in out
