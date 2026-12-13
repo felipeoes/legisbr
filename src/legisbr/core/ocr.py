@@ -126,14 +126,22 @@ _DEFAULT_USER_PROMPT = "Transcreva o documento."
 _REFUSAL_RETRY_USER_PROMPT = (
     "Transcreva fielmente todo o texto e tabelas visíveis nas imagens em Markdown, "
     "incluindo anexos, planilhas, listas ou páginas rotacionadas. Use [ilegível] "
-    "apenas para palavras ou números realmente ilegíveis. Se todas as páginas forem "
-    "em branco, verso com transparência ou apenas carimbo isolado, retorne exatamente "
-    "[EM BRANCO]. Não recuse nem adicione explicações ou desculpas."
+    "apenas para palavras ou números realmente ilegíveis. Omita silenciosamente "
+    "páginas em branco, verso com transparência ou apenas carimbo administrativo; "
+    "retorne exatamente [EM BRANCO] somente se todas as páginas do lote não tiverem "
+    "conteúdo normativo. Nunca escreva rótulos de página (Página N), Observação:, "
+    "notas entre colchetes ou comentários sobre estas regras, nem recuse ou adicione "
+    "explicações ou desculpas."
 )
 _MAX_REFUSAL_RETRIES = 1
 
 _BLANK_SENTINEL_LINE_RE = re.compile(
-    r"^[ \t]*(?:\*{1,2}|_{1,2})?\[em\s+branco\](?:\*{1,2}|_{1,2})?[ \t]*$",
+    r"^[ \t]*(?:#{1,6}[ \t]+)?"
+    r"(?:(?:\*{1,2}|_{1,2})?\[?p[aá]g(?:ina|\.)?[ \t]*\d+(?:[ \t]*(?:/|de)[ \t]*\d+)?\]?"
+    r"(?:(?:\*{1,2}|_{1,2})(?:[ \t]*[:\-–—])?[ \t]*|"
+    r"[:\-–—](?:\*{1,2}|_{1,2})?[ \t]*|"
+    r"[ \t]+(?:[:\-–—][ \t]*)?))?"
+    r"(?:\*{1,2}|_{1,2})?\[em\s+branco\](?:\*{1,2}|_{1,2})?[ \t]*$",
     re.IGNORECASE,
 )
 _PAGE_RULE_LINE_RE = re.compile(r"^[ \t]*(?:-{3,}|\*{3,}|_{3,})[ \t]*$")
@@ -208,6 +216,46 @@ _REFUSAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         ),
     ),
     (
+        "pt_prompt_rule_echo",
+        re.compile(
+            r"\b(?:(?:omitid[ao]s?|ignorad[ao]s?|descartad[ao]s?)\s+"
+            r"(?:conforme|segundo|de\s+acordo\s+com)\s+as\s+(?:regras|instru[cç][oõ]es)|"
+            r"(?:conforme|segundo|de\s+acordo\s+com)\s+as\s+(?:regras|instru[cç][oõ]es),?\s+"
+            r"(?:(?:(?:as?|estas?|essas?)\s+)?p[aá]ginas?\b|"
+            r"(?:foi|foram|[eé]|s[aã]o)\s+(?:omitid[ao]s?|ignorad[ao]s?)))",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "pt_verso_stamp_commentary",
+        re.compile(
+            r"\b(?:verso\s+com\s+carimbo|"
+            r"(?:(?:a|esta|essa)\s+(?:primeira\s+|segunda\s+|terceira\s+|[uú]ltima\s+)?)?"
+            r"p[aá]gina(?:\s+\d+)?\s+[eé]\s+(?:o\s+|um\s+)?verso\b|"
+            r"p[aá]gina\s+(?:cont[eé]m|apresenta|possui)\s+(?:apenas|somente|s[oó])\s+"
+            r"(?:(?:os?|uns?)\s+)?(?:carimbos?(?:\s+administrativos?)?|texto\s+espelhado)|"
+            r"texto\s+espelhado(?:/transparente)?\s*(?:,|vazando|sem\s+conte[uú]do|ignorad|omitid))",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "pt_no_normative_content_meta",
+        re.compile(
+            r"\b(?:sem|n[aã]o\s+(?:h[aá]|cont[eé]m|possui))\s+(?:conte[uú]do|texto)\s+"
+            r"(?:normativo\s+)?"
+            r"(?:a\s+transcrever|para\s+(?:transcrever|transcri[cç][aã]o)|transcrit[ií]vel)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "pt_bracket_omitted_meta",
+        re.compile(
+            r"\[(?:cabe[cç]alho|rodap[eé]|carimbo|verso|p[aá]gina(?:\s+\d+)?)\s+"
+            r"(?:omitid[ao]|ignorad[ao]|em\s+branco)(?:[^\n\]]{0,160})?\]",
+            re.IGNORECASE,
+        ),
+    ),
+    (
         "en_apology_refusal",
         re.compile(
             r"\b(?:i['’]?m\s+sorry|i\s+am\s+sorry|i\s+apologize|sorry,\s+but)\b[^\n]{0,80}\b"
@@ -255,7 +303,7 @@ def _detect_ocr_refusal(text: str) -> str | None:
 
 
 def _strip_blank_sentinels(text: str) -> str:
-    """Strip standalone ``[EM BRANCO]`` page markers and their attached page rules."""
+    """Strip standalone or page-labeled ``[EM BRANCO]`` markers and attached rules."""
     if "em branco" not in text.lower():
         return text
     lines = text.splitlines()
@@ -367,9 +415,9 @@ DEFAULT_PROMPT = """Você é um especialista em transcrição e formatação de 
     * Se houver uma *ementa* (o bloco de texto que resume a norma, geralmente recuado à direita no topo), formate-a como citação (usando `>` antes do bloco).
 *   **Continuidade:** O texto ou tabela pode ser continuação de uma página anterior ou terminar de forma abrupta. Extraia desde a primeira palavra ou linha válida até a última, mesmo que comece ou termine no meio de uma frase ou tabela.
 *   **Limpeza e Exclusões (ATENÇÃO):** Ignore cabeçalhos (headers), rodapés (footers), números de página, datas de impressão ou marcas d'água. **Exclua obrigatoriamente qualquer nota editorial ou aviso legal que inicie com "Este texto não substitui..." ou "Esse texto não substitui..." ou outras notas e observações similares, independentemente de onde apareçam na página.**
-*   **Páginas em branco ou verso:** Se uma página estiver em branco ou for o verso de uma folha contendo apenas carimbos administrativos (como "PUBLICADO NO DIÁRIO OFICIAL"), furos de arquivo e/ou texto espelhado/transparente vazando do outro lado do papel (invertido horizontalmente), não tente reconstruir nem transcrever o carimbo ou o vazamento: ignore a página. Em lotes com várias páginas, simplesmente omita páginas em branco sem escrever `[EM BRANCO]`. Retorne exatamente `[EM BRANCO]` somente se **todas** as páginas recebidas estiverem em branco ou nessas condições.
+*   **Páginas em branco ou verso:** Se uma página estiver em branco ou for o verso de uma folha contendo apenas carimbos administrativos (como "PUBLICADO NO DIÁRIO OFICIAL"), anotações manuscritas isoladas, furos de arquivo e/ou texto espelhado/transparente vazando do outro lado do papel (invertido horizontalmente), omita-a **silenciosamente** — sem escrever `Página N`, `[EM BRANCO]`, `[Cabeçalho omitido...]`, `Observação:` nem explicações citando estas regras (`conforme as regras`). Retorne exatamente `[EM BRANCO]` (sem qualquer outro texto) **somente** quando todo o lote recebido tiver zero conteúdo normativo.
 
-**Saída estrita:** Retorne **apenas** o Markdown transcrito (ou `[EM BRANCO]`). Nunca recuse transcrever uma página por ser tabela, anexo, planilha, lista, formulário ou imagem degradada/invertida. Nunca inclua a tag ```markdown, saudações, desculpas, recomendações, perguntas ou explicações em português ou inglês."""
+**Saída estrita:** Retorne **apenas** o Markdown transcrito (ou exatamente `[EM BRANCO]` se todo o lote for vazio/verso). Nunca insira rótulos de página (`## Página N`, `**Página N**`, `[Página N/M]`), notas editoriais (`Observação:`, `[Cabeçalho omitido...]`) ou comentários mencionando estas regras. Nunca recuse transcrever uma página por ser tabela, anexo, planilha, lista, formulário ou imagem degradada/invertida. Nunca inclua a tag ```markdown, saudações, desculpas, recomendações, perguntas ou explicações em português ou inglês."""
 
 
 class OCR:

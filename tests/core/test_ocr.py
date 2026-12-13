@@ -1155,7 +1155,7 @@ async def test_ocr_images_and_pdf_cancellation_restores_active_docs_and_waiters(
 
 
 def test_ocr_default_prompt_covers_annexes_tables_rotated_and_verso_pages() -> None:
-    from legisbr.core.ocr import DEFAULT_PROMPT
+    from legisbr.core.ocr import DEFAULT_PROMPT, _REFUSAL_RETRY_USER_PROMPT
 
     lower = DEFAULT_PROMPT.lower()
     assert "anexos" in lower
@@ -1163,8 +1163,17 @@ def test_ocr_default_prompt_covers_annexes_tables_rotated_and_verso_pages() -> N
     assert "[ilegível]" in lower
     assert "rotacionada" in lower or "cabeça para baixo" in lower
     assert "verso" in lower
+    assert "silenciosamente" in lower
+    assert "observação:" in lower
+    assert "[cabeçalho omitido" in lower
+    assert "conforme as regras" in lower
     assert "[em branco]" in lower
     assert "nunca recuse" in lower
+
+    retry_lower = _REFUSAL_RETRY_USER_PROMPT.lower()
+    assert "omita silenciosamente" in retry_lower
+    assert "observação:" in retry_lower
+    assert "[em branco]" in retry_lower
 
 
 def test_ocr_refusal_detector_catches_refusals_and_avoids_legal_false_positives() -> (
@@ -1205,6 +1214,31 @@ def test_ocr_refusal_detector_catches_refusals_and_avoids_legal_false_positives(
         "Posso, se desejar, transcrever apenas trechos específicos com maior precisão.",
         "Como uma inteligência artificial, não posso validar os números.",
         "As an AI language model, I am unable to process this scan.",
+        # Real RO prompt-echo blank/verso commentary leaks (LC664, LC672, D16622, D16510)
+        "[Cabeçalho omitido — a página 2 é verso com carimbo e foi ignorada]",
+        (
+            "Observação: a primeira página contém apenas o carimbo administrativo "
+            '"PUBLICADO NO DIÁRIO OFICIAL" e uma anotação manuscrita, sem conteúdo '
+            "normativo transcritível, e foi omitida conforme as regras."
+        ),
+        (
+            "Página 1: verso com carimbo administrativo e texto espelhado/transparente, "
+            "sem conteúdo próprio. Página 2: retificação. Página 3: verso com carimbo "
+            "e texto espelhado, ignorada."
+        ),
+        (
+            "Esta página contém apenas carimbos administrativos manuscritos "
+            '("PUBLICADO NO DIÁRIO OFICIAL", "REPUBLICADO POR INCORREÇÃO"), sem '
+            "conteúdo normativo a transcrever. Conforme as regras, páginas com essas "
+            "características são ignoradas."
+        ),
+        # Closely related prompt-echo variants
+        "[Página 2 omitida — verso em branco]",
+        "[Rodapé omitido]",
+        "A página 3 é o verso da folha anterior.",
+        "Não há conteúdo normativo para transcrição nesta folha.",
+        "Página ignorada de acordo com as instruções.",
+        "Texto espelhado vazando do verso da folha.",
     ]
     for sample in refusal_samples:
         assert _detect_ocr_refusal(sample) is not None, f"Missed refusal: {sample!r}"
@@ -1218,6 +1252,18 @@ def test_ocr_refusal_detector_catches_refusals_and_avoids_legal_false_positives(
         "Art. 1º O valor [ilegível] constante da tabela do Anexo I fica atualizado.",
         "Art. 2º O registro não pode ser transcrito no livro auxiliar sem certidão.",
         "Art. 3º Fica aberto crédito adicional suplementar de R$ 100.000,00.",
+        # Real Brazilian legislation phrases verified against 4,226-doc corpus
+        (
+            "o contribuinte deverá creditar-se conforme as regras da restituição "
+            "de tributos previstas em portaria do Secretário de Estado da Fazenda."
+        ),
+        "no verso da Medalha do Mérito Salva-vidas estará estampada, em alto relevo, a inscrição.",
+        "autenticada mediante a aposição de carimbo sobre seu canto superior direito;",
+        "§ 3º No cabeçalho dos impressos e comunicações oficiais deverá constar o símbolo estadual.",
+        "- anotar e transcrever dados; coletar dados e elaborar relatórios de sua área;",
+        "O ato administrativo sem conteúdo normativo não produz efeitos gerais.",
+        "No verso em branco da cédula constará a rubrica do presidente da mesa.",
+        "a maioria absoluta de votos, não computados os em branco e os nulos.",
     ]
     for sample in legitimate_samples:
         assert _detect_ocr_refusal(sample) is None, f"False positive: {sample!r}"
@@ -1354,3 +1400,106 @@ async def test_ocr_strip_blank_sentinels_partial_batch_and_preserves_inline_text
         out = await ocr.pdf(_pdf_with_pages(2))
     assert out == "Art. 1º Norma válida.\n\n**CONFÚCIO AIRES MOURA**\nGovernador"
     assert "[EM BRANCO]" not in out
+
+
+async def test_ocr_strip_page_labeled_blank_sentinels_and_prompt_echo_retry() -> None:
+    from legisbr.core.ocr import _strip_blank_sentinels
+
+    # Page-labeled blank sentinel variants (including exact LC672.pdf leak format).
+    assert (
+        _strip_blank_sentinels(
+            "será proporcional aos\n\n**Página 1** — [EM BRANCO]\n\nanos de serviço"
+        )
+        == "será proporcional aos\n\nanos de serviço"
+    )
+    for variant in (
+        "**Página 1** — [EM BRANCO]",
+        "Página 1 — [EM BRANCO]",
+        "Página 1: [EM BRANCO]",
+        "**Página 1:** [EM BRANCO]",
+        "**Página 1**: [EM BRANCO]",
+        "**Página 1 — [EM BRANCO]**",
+        "## Página 2 — [EM BRANCO]",
+        "### Página 2: *[em branco]*",
+        "Página 2/5 - [EM BRANCO]",
+        "Pág. 3 de 5: **[EM BRANCO]**",
+        "[Página 1] — [EM BRANCO]",
+    ):
+        assert _strip_blank_sentinels(variant) == "", (
+            f"Failed solo variant: {variant!r}"
+        )
+        assert (
+            _strip_blank_sentinels(f"{variant}\n\n---\n\nArt. 1º Texto.")
+            == "Art. 1º Texto."
+        ), f"Failed leading variant: {variant!r}"
+        assert (
+            _strip_blank_sentinels(f"Art. 1º Texto.\n\n---\n\n{variant}")
+            == "Art. 1º Texto."
+        ), f"Failed trailing variant: {variant!r}"
+
+    # Legitimate prose and non-blank headings are untouched.
+    for keep in (
+        "Página 1 do formulário: deixar o campo [em branco] para assinatura.",
+        "## Página 1\n\nArt. 1º Texto válido.",
+        "**Página 1** — [EM BRANCO] com texto adicional",
+    ):
+        assert _strip_blank_sentinels(keep) == keep
+
+    # End-to-end: page-labeled sentinel alone alongside real text strips on attempt 1 (no retry).
+    ocr = OCR("test", batch_size=5, concurrency=1)
+    calls_clean = 0
+
+    async def respond_labeled_blank(messages, info):
+        nonlocal calls_clean
+        calls_clean += 1
+        return ModelResponse(
+            parts=[TextPart("**Página 1** — [EM BRANCO]\n\nArt. 1º Vigente.")]
+        )
+
+    with ocr.agent.override(model=FunctionModel(respond_labeled_blank)):
+        assert await ocr.pdf(_pdf_with_pages(2)) == "Art. 1º Vigente."
+    assert calls_clean == 1
+
+    # End-to-end: prompt-echo verso commentary triggers retry and recovers cleanly.
+    calls_echo = 0
+
+    async def respond_echo_then_clean(messages, info):
+        nonlocal calls_echo
+        calls_echo += 1
+        if calls_echo == 1:
+            return ModelResponse(
+                parts=[
+                    TextPart(
+                        "Esta página contém apenas carimbos administrativos manuscritos "
+                        '("PUBLICADO NO DIÁRIO OFICIAL"), sem conteúdo normativo a '
+                        "transcrever. Conforme as regras, páginas com essas "
+                        "características são ignoradas."
+                    )
+                ]
+            )
+        return ModelResponse(parts=[TextPart("[EM BRANCO]")])
+
+    with ocr.agent.override(model=FunctionModel(respond_echo_then_clean)):
+        assert await ocr.pdf(_pdf_with_pages(1)) == ""
+    assert calls_echo == 2
+
+    # End-to-end: LC664-style bracketed header-omitted echo triggers retry and recovers.
+    calls_bracket = 0
+
+    async def respond_bracket_then_clean(messages, info):
+        nonlocal calls_bracket
+        calls_bracket += 1
+        if calls_bracket == 1:
+            return ModelResponse(
+                parts=[
+                    TextPart(
+                        "[Cabeçalho omitido — a página 2 é verso com carimbo e foi ignorada]"
+                        "\n\n## LEI COMPLEMENTAR Nº 664"
+                    )
+                ]
+            )
+        return ModelResponse(parts=[TextPart("## LEI COMPLEMENTAR Nº 664")])
+
+    with ocr.agent.override(model=FunctionModel(respond_bracket_then_clean)):
+        assert await ocr.pdf(_pdf_with_pages(2)) == "## LEI COMPLEMENTAR Nº 664"
+    assert calls_bracket == 2
