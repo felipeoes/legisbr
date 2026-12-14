@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from legisbr.registry import Source, SourceInfo, sources
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 __all__ = [
     "ArchiveIndex",
     "AsyncArchiveIndex",
